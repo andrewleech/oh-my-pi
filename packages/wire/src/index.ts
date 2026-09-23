@@ -118,10 +118,30 @@ export interface SessionHeader {
 	cwd: string;
 }
 
+/**
+ * A value the host trimmed from an entry before sending it (clipped string or
+ * array, stripped image, or the whole entry). The visible placeholder keeps
+ * its ordinary type; this record lets a guest fetch the original with
+ * `fetch-value`.
+ */
+export interface CollabElided {
+	/** Path into the original entry; `[]` is the whole entry. */
+	path: (string | number)[];
+	kind: "string" | "array" | "image" | "entry";
+	/** UTF-8 bytes of `JSON.stringify` of the original value. */
+	bytes: number;
+	/** Hex hash of that JSON; the host re-checks it on fetch. */
+	hash: string;
+	/** Images only. */
+	mimeType?: string;
+}
+
 export interface EntryBase {
 	id: string;
 	parentId: string | null;
 	timestamp: string;
+	/** Present when the host trimmed part of this entry for the wire. */
+	collabElided?: CollabElided[];
 }
 
 export interface MessageEntry extends EntryBase {
@@ -186,6 +206,9 @@ export type SessionEntry =
 
 /** customType of collab guest prompts injected on the host. */
 export const COLLAB_PROMPT_MESSAGE_TYPE = "collab-prompt";
+
+/** `customType` of the entry a guest receives in place of one too large to replicate. */
+export const COLLAB_ENTRY_OMITTED_CUSTOM_TYPE = "collab-entry-too-large";
 
 /** `details` shape of `custom_message` entries with `customType === "collab-prompt"`. */
 export interface CollabPromptDetails {
@@ -410,6 +433,12 @@ export type GuestFrame =
 			 * read-only and rejects their mutating frames.
 			 */
 			writeToken?: string;
+			/**
+			 * Ask for only the recent end of the active branch. Hosts that don't
+			 * support it ignore the field and send the full snapshot; hosts that do
+			 * answer with `welcome.history`.
+			 */
+			snapshot?: TailSnapshotRequest;
 	  }
 	/** `followUp`: wait for the running turn to finish instead of steering it (the TUI's Ctrl+Enter). */
 	| { t: "prompt"; text: string; images?: ImageContent[]; followUp?: true }
@@ -435,7 +464,20 @@ export type GuestFrame =
 			file?: TranscriptFileIdentity;
 	  }
 	| { t: "rewind"; reqId: number; entryId: string }
-	| { t: "fork"; reqId: number; entryId: string; name: string };
+	| { t: "fork"; reqId: number; entryId: string; name: string }
+	| { t: "fetch-history"; reqId: number; before: string; maxBytes?: number }
+	| { t: "fetch-value"; reqId: number; entryId: string; path: (string | number)[]; hash: string; offset: number };
+
+export interface TailSnapshotRequest {
+	mode: "tail";
+	maxBytes?: number;
+}
+
+export interface HistoryWindow {
+	v: 1;
+	startId: string | null;
+	hasEarlier: boolean;
+}
 
 /** EventBus channels mirrored to guests (task subagent traffic only). */
 export type BusChannel = "task:subagent:progress" | "task:subagent:lifecycle";
@@ -460,6 +502,12 @@ export type HostFrame =
 			leafId?: string | null;
 			/** Guest tree navigation is available on writable links. */
 			rewind?: true;
+			/**
+			 * Present only when the host honoured `hello.snapshot`: the chunks
+			 * that follow are the tail of the active branch, and `fetch-history`
+			 * and `fetch-value` are available.
+			 */
+			history?: HistoryWindow;
 	  }
 	/**
 	 * Targeted snapshot fragment delivered after `welcome`. Hosts split the
@@ -492,6 +540,8 @@ export type HostFrame =
 	 * `file`: the identity of the file read, absent on an error or a start-over.
 	 */
 	| { t: "transcript"; reqId: number; text: string; newSize: number; error?: string; file?: TranscriptFileIdentity }
+	| { t: "history"; reqId: number; entries: SessionEntry[]; final: boolean; startId?: string | null; hasEarlier?: boolean; error?: string }
+	| { t: "value"; reqId: number; offset: number; data: string; total: number; final: boolean; error?: string }
 	| { t: "bye"; reason: string }
 	/** `resync`: the host no longer counts this guest as joined; the guest should send `hello` again. */
 	| { t: "error"; message: string; resync?: true };
@@ -510,6 +560,11 @@ export type WireFrame = GuestFrame | HostFrame;
  *   answered by the `ui-response` guest frame. Guests that predate the
  *   grammar would silently drop `ui-request` (asks hang forever on the
  *   host), so they must be rejected at hello.
+ *
+ * Tail-first snapshots (`hello.snapshot`, `welcome.history`, `fetch-history`,
+ * `fetch-value`, `collabElided`) extend version 3 without a bump: every field
+ * is optional, old hosts ignore the request and old guests the extra fields,
+ * and a guest uses the new frames only after `welcome.history` says it may.
  */
 export const COLLAB_PROTO = 3;
 
