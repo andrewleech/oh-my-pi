@@ -12,6 +12,8 @@ import type {
 	BusChannel,
 	CollabUiRequest,
 	GuestFrame,
+	HistoryWindow,
+	ParsedCollabLink,
 	Participant,
 	TranscriptFileIdentity,
 	AgentSnapshot as WireAgentSnapshot,
@@ -29,11 +31,13 @@ import type { AgentSessionEvent } from "../session/agent-session";
 import type { SessionEntry, SessionHeader } from "../session/session-entries";
 
 export type {
+	CollabElided,
 	CollabPromptDetails,
 	CollabUiRequest,
 	CollabUiRequestDraft,
 	CollabUiResponseValue,
 	CollabUiSelectItem,
+	HistoryWindow,
 	ParsedCollabLink,
 	RelayControlMessage,
 	RelayControlToGuest,
@@ -81,6 +85,8 @@ export type CollabFrame =
 			entryCount: number;
 			/** True when this peer joined through a read-only (view) link. */
 			readOnly?: boolean;
+			/** Present only when the host honoured `hello.snapshot` (tail mode). */
+			history?: HistoryWindow;
 	  }
 	/**
 	 * Targeted snapshot fragment delivered after `welcome`. Splits a large
@@ -100,11 +106,10 @@ export type CollabFrame =
 	| { t: "agents"; agents: AgentSnapshot[] }
 	| { t: "ui-request"; request: CollabUiRequest }
 	| { t: "ui-request-end"; reqId: number }
-	/**
-	 * Targeted reply to fetch-transcript; `error` marks a terminal read failure that guests must surface without hot retrying.
-	 * `file`: the identity of the file read, absent on an error or a start-over.
-	 */
+	/** Targeted reply to fetch-transcript. */
 	| { t: "transcript"; reqId: number; text: string; newSize: number; error?: string; file?: TranscriptFileIdentity }
+	| { t: "history"; reqId: number; entries: SessionEntry[]; final: boolean; startId?: string | null; hasEarlier?: boolean; error?: string }
+	| { t: "value"; reqId: number; offset: number; data: string; total: number; final: boolean; error?: string }
 	| { t: "bye"; reason: string }
 	/** `resync`: the host no longer counts this guest as joined; the guest should send `hello` again. */
 	| { t: "error"; message: string; resync?: true };
