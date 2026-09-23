@@ -13,7 +13,6 @@ import type {
 	CollabUiRequest,
 	GuestFrame,
 	HistoryWindow,
-	ParsedCollabLink,
 	Participant,
 	TranscriptFileIdentity,
 	AgentSnapshot as WireAgentSnapshot,
