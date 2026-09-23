@@ -435,6 +435,12 @@ export type GuestFrame =
 	/** Empty Enter: interrupt a run that has queued input and continue it with that input. */
 	| { t: "deliver-queue" }
 	| { t: "agent-cmd"; cmd: "chat" | "kill" | "revive"; agentId: string; text?: string }
+	/**
+	 * `file`: the identity an earlier `transcript` reply named, sent with each read that continues from
+	 * it. When the transcript is now another file, the host answers `text: ""`, `newSize: 0`.
+	 * `atRecordStart`: a whole record the guest read ends right before `fromByte`. The host answers the
+	 * same way when none ends there any more (the transcript was rewritten).
+	 */
 	| { t: "fetch-transcript"; reqId: number; agentId: string; fromByte: number; atRecordStart?: true; file?: TranscriptFileIdentity }
 	| { t: "fetch-history"; reqId: number; before: string; maxBytes?: number }
 	| { t: "fetch-value"; reqId: number; entryId: string; path: (string | number)[]; hash: string; offset: number };
@@ -491,6 +497,10 @@ export type HostFrame =
 	| { t: "agents"; agents: AgentSnapshot[] }
 	| { t: "ui-request"; request: CollabUiRequest }
 	| { t: "ui-request-end"; reqId: number }
+	/**
+	 * Targeted reply to fetch-transcript; `text` is decoded JSONL from `fromByte`, `newSize` the next offset base.
+	 * `file`: the identity of the file read, absent on an error or a start-over.
+	 */
 	| { t: "transcript"; reqId: number; text: string; newSize: number; error?: string; file?: TranscriptFileIdentity }
 	| { t: "history"; reqId: number; entries: SessionEntry[]; final: boolean; startId?: string | null; hasEarlier?: boolean; error?: string }
 	| { t: "value"; reqId: number; offset: number; data: string; total: number; final: boolean; error?: string }

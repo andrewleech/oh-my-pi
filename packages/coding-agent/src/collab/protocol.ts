@@ -13,7 +13,6 @@ import type {
 	CollabUiRequest,
 	GuestFrame,
 	HistoryWindow,
-	ParsedCollabLink,
 	Participant,
 	TranscriptFileIdentity,
 	AgentSnapshot as WireAgentSnapshot,
@@ -106,7 +105,10 @@ export type CollabFrame =
 	| { t: "agents"; agents: AgentSnapshot[] }
 	| { t: "ui-request"; request: CollabUiRequest }
 	| { t: "ui-request-end"; reqId: number }
-	/** Targeted reply to fetch-transcript. */
+	/**
+	 * Targeted reply to fetch-transcript; `error` marks a terminal read failure that guests must surface without hot retrying.
+	 * `file`: the identity of the file read, absent on an error or a start-over.
+	 */
 	| { t: "transcript"; reqId: number; text: string; newSize: number; error?: string; file?: TranscriptFileIdentity }
 	| { t: "history"; reqId: number; entries: SessionEntry[]; final: boolean; startId?: string | null; hasEarlier?: boolean; error?: string }
 	| { t: "value"; reqId: number; offset: number; data: string; total: number; final: boolean; error?: string }
