@@ -1,7 +1,7 @@
 import { expect, it } from "bun:test";
 import type { KeyboardEvent } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { Composer, type ComposerProps, shouldSubmitOnEnter } from "../src/components/shell/Composer";
+import { Composer, type ComposerProps, type PastedData, partitionImageFiles, pastedFiles, shouldSubmitOnEnter } from "../src/components/shell/Composer";
 import { guestClient } from "./helpers/Ucollabweb1";
 
 function render(uiRequest: ComposerProps["uiRequest"]): string {
@@ -54,4 +54,38 @@ it.each([
 ])("submits %s with Shift=%s, native IME=%s, WebKit IME=%s: %s", (key, shiftKey, isComposing, webkit, submit) => {
 	const event = { key, shiftKey, nativeEvent: { isComposing } } as KeyboardEvent<HTMLTextAreaElement>;
 	expect(shouldSubmitOnEnter(event, webkit)).toBe(submit);
+});
+
+it.each([false, true])("shows attachment controls only for writable guests (readOnly=%s)", readOnly => {
+	const html = renderToStaticMarkup(
+		<Composer client={guestClient()} phase="live" readOnly={readOnly} uiRequest={null} working queuedMessageCount={0} />,
+	);
+	const found = { button: false, input: null as string | null };
+	new HTMLRewriter()
+		.on('button[aria-label="attach images"]', { element() { found.button = true; } })
+		.on('input[type="file"]', { element(el) { found.input = `${el.getAttribute("accept")}|${el.hasAttribute("multiple")}`; } })
+		.transform(html);
+	expect(found).toEqual(readOnly ? { button: false, input: null } : { button: true, input: "image/*|true" });
+});
+
+it("keeps image files and counts other files as ignored", () => {
+	const png = new File(["x"], "shot.png", { type: "image/png" });
+	const heic = new File(["x"], "photo.heic", { type: "image/heic" });
+	const pdf = new File(["x"], "doc.pdf", { type: "application/pdf" });
+	const unknown = new File(["x"], "blob");
+	expect(partitionImageFiles([pdf, png, unknown, heic])).toEqual({ images: [png, heic], ignored: 2 });
+});
+
+it("distinguishes pasted image files from text", () => {
+	const shot = new File(["x"], "image.png", { type: "image/png" });
+	const clipboard = (text: string, files: File[], items: File[] = []): PastedData => ({
+		files,
+		items: items.map(file => ({ kind: "file", getAsFile: () => file })),
+		getData: format => format === "text/plain" ? text : "",
+	});
+	expect(pastedFiles(clipboard("", [shot]))).toEqual([shot]);
+	expect(pastedFiles(clipboard("", [], [shot]))).toEqual([shot]);
+	expect(pastedFiles(clipboard("A1\tB1", [shot], [shot]))).toEqual([]);
+	expect(pastedFiles(clipboard("https://example.com/a.png", [shot]))).toEqual([shot]);
+	expect(pastedFiles(clipboard("see https://example.com/a.png", [shot]))).toEqual([]);
 });
