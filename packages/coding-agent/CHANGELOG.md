@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Writable collab guests can run supported slash commands on the host and receive their text output.
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed
