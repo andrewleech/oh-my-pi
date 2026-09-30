@@ -13,6 +13,8 @@ function render(uiRequest: ComposerProps["uiRequest"]): string {
 			uiRequest={uiRequest}
 			working
 			queuedMessageCount={0}
+			commands={null}
+			command={null}
 		/>,
 	);
 }

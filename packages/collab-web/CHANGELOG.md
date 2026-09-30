@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Writable guests can use slash command autocomplete and see command results from the host.
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed
