@@ -10,6 +10,7 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type {
 	BusChannel,
+	CollabCommand,
 	CollabUiRequest,
 	GuestFrame,
 	Participant,
@@ -29,6 +30,8 @@ import type { AgentSessionEvent } from "../session/agent-session";
 import type { SessionEntry, SessionHeader } from "../session/session-entries";
 
 export type {
+	CollabCommand,
+	CollabCommandSource,
 	CollabPromptDetails,
 	CollabUiRequest,
 	CollabUiRequestDraft,
@@ -118,6 +121,10 @@ export type CollabFrame =
 			error?: string;
 	  }
 	| { t: "fork-result"; reqId: number; error?: string }
+	/** Slash commands a writable guest may run; targeted after its welcome and re-sent when the set changes. */
+	| { t: "commands"; commands: CollabCommand[] }
+	/** Targeted reply to a guest `command`: exactly one per request, `error` on refusal or failure. */
+	| { t: "command-result"; reqId: number; output?: string; error?: string }
 	| { t: "bye"; reason: string }
 	/** `resync`: the host no longer counts this guest as joined; the guest should send `hello` again. */
 	| { t: "error"; message: string; resync?: true };

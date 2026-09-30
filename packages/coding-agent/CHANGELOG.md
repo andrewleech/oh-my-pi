@@ -17,6 +17,7 @@
 - Collab guests can fork a prior transcript entry while the host turn continues, without interrupting the source session
 - Retrying a turn from a terminal Collab guest sends the prompt again once the host confirms the rewind, and Fork from the transcript menu explains that it is not available in a shared session instead of forking the guest's local copy
 - A Collab host no longer sends the result of a rewind or fork to a guest that rejoined after requesting it, and a rejoined guest's fork is no longer blocked by its earlier connection's fork
+- Writable collab guests can run supported slash commands on the host and receive their text output.
 
 ## [19.8.8] - 2026-12-21
 
