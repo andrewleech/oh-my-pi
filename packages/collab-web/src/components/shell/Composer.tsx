@@ -1,10 +1,12 @@
 import type { CollabUiRequest, ImageContent } from "@oh-my-pi/pi-wire";
 import { ImagePlus, SendHorizontal, Square, X } from "lucide-react";
 import type { ClipboardEvent, DragEvent, KeyboardEvent, ReactNode, RefObject } from "react";
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { ConnectionPhase, GuestClient } from "../../lib/client";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { ConnectionPhase, GuestClient, GuestSnapshot } from "../../lib/client";
+import { type CommandSuggestion, commandSuggestions, matchCommand } from "../../lib/commands";
 import { canDecodeImage, decidePromptSend, type PrepareResult, prepareImageFiles } from "../../lib/prompt-images";
 import { AskOptions } from "./AskOptions";
+import { CommandResultPanel, CommandSuggestionList } from "./CommandUi";
 
 export interface ComposerProps {
 	client: GuestClient;
@@ -17,6 +19,8 @@ export interface ComposerProps {
 	/** Prompts queued behind the running turn. */
 	queuedMessageCount: number;
 	rewindDraft?: { id: number; text?: string; images?: ImageContent[] };
+	commands: GuestSnapshot["commands"];
+	command: GuestSnapshot["command"];
 }
 
 /** Textarea metrics: line-height 20px + 8px vertical padding × 2 (kept in sync with shell.css). */
@@ -202,12 +206,15 @@ export const Composer = memo(function Composer({
 	working,
 	queuedMessageCount,
 	rewindDraft,
+	commands,
+	command,
 }: ComposerProps): ReactNode {
 	const [text, setText] = useState("");
+	const [highlight, setHighlight] = useState<number | null>(null);
+	const [dismissedAt, setDismissedAt] = useState<string | null>(null);
 	const [attachments, setAttachments] = useState<readonly Attachment[]>([]);
 	const [attachNotice, setAttachNotice] = useState<string | null>(null);
 	const [preparing, setPreparing] = useState(false);
-	/** Batches of added files still being probed for decodability; sending waits for them. */
 	const [checking, setChecking] = useState(0);
 	const [dragging, setDragging] = useState(false);
 	const taRef = useRef<HTMLTextAreaElement | null>(null);
@@ -221,6 +228,7 @@ export const Composer = memo(function Composer({
 		setRewindImages(rewindDraft.images ?? []);
 		taRef.current?.focus();
 	}, [rewindDraft]);
+	const listId = useId();
 	const fileRef = useRef<HTMLInputElement | null>(null);
 	const attachmentSeq = useRef(0);
 	const liveUrls = useRef(new Set<string>());
@@ -228,16 +236,40 @@ export const Composer = memo(function Composer({
 	const { composingRef, onCompositionStart, onCompositionEnd } = useCompositionGuard();
 
 	const live = phase === "live";
+	const commandRunning = command?.status === "running";
 	const canPrompt = live && !readOnly;
 	const canAttach = canPrompt && !preparing;
 	const busy = working;
 	const queued = queuedMessageCount;
-	const hasContent = hasPromptContent(text, attachments.length + rewindImages.length);
-	const canSend = canPrompt && !preparing && checking === 0 && hasContent;
+	const trimmed = text.trim();
+	const hasImages = attachments.length > 0 || rewindImages.length > 0;
+	const matched = !hasImages && commands ? matchCommand(commands, trimmed) : undefined;
+	const canSend =
+		canPrompt &&
+		!preparing &&
+		checking === 0 &&
+		hasPromptContent(text, attachments.length + rewindImages.length) &&
+		!(matched && commandRunning);
+	const suggestions = useMemo(
+		() => (!hasImages && commands && text.startsWith("/") ? commandSuggestions(commands, text) : []),
+		[commands, hasImages, text],
+	);
+	const listOpen = canPrompt && suggestions.length > 0 && dismissedAt !== text;
+	const active = Math.min(highlight ?? 0, suggestions.length - 1);
 
 	useLayoutEffect(() => {
 		autosize(taRef.current);
 	}, [text, uiRequest?.reqId]);
+	const updateText = (next: string): void => {
+		setText(next);
+		setHighlight(null);
+		setDismissedAt(null);
+	};
+
+	const applySuggestion = (suggestion: CommandSuggestion): void => {
+		updateText(suggestion.replacement);
+		taRef.current?.focus();
+	};
 
 	useEffect(() => {
 		const urls = liveUrls.current;
@@ -288,11 +320,14 @@ export const Composer = memo(function Composer({
 	}, []);
 
 	const send = useCallback(async (): Promise<void> => {
-		const trimmed = text.trim();
+		if (!canSend) return;
+		if (matched) {
+			client.sendCommand(trimmed);
+			setText("");
+			return;
+		}
 		const sent = attachments;
 		const restored = rewindImages;
-		if (!live || readOnly || preparing || checking > 0) return;
-		if (!hasPromptContent(text, sent.length + restored.length)) return;
 		let images: ImageContent[] | undefined;
 		if (sent.length > 0 || restored.length > 0) {
 			setPreparing(true);
@@ -319,9 +354,43 @@ export const Composer = memo(function Composer({
 		}
 		setAttachments([]);
 		setAttachNotice(null);
-	}, [attachments, checking, client, live, preparing, readOnly, rewindImages, text]);
+	}, [attachments, canSend, client, matched, rewindImages, trimmed]);
 
 	const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>): void => {
+		const composing = e.nativeEvent.isComposing || composingRef.current;
+		if (listOpen && !composing) {
+			const suggestion = suggestions[active]!;
+			switch (e.key) {
+				case "ArrowDown":
+					e.preventDefault();
+					setHighlight((active + 1) % suggestions.length);
+					return;
+				case "ArrowUp":
+					e.preventDefault();
+					setHighlight((active - 1 + suggestions.length) % suggestions.length);
+					return;
+				case "Tab":
+					e.preventDefault();
+					applySuggestion(suggestion);
+					return;
+				case "Escape":
+					e.preventDefault();
+					setDismissedAt(text);
+					return;
+				case "Enter": {
+					// Enter completes only when that changes the command line, and not
+					// right after a typed space unless a row was picked: `/model ` + Enter
+					// runs `/model` rather than its first subcommand.
+					const changes = suggestion.replacement.trimEnd() !== text.trimEnd();
+					if (!e.shiftKey && changes && (highlight !== null || !/\s$/.test(text))) {
+						e.preventDefault();
+						applySuggestion(suggestion);
+						return;
+					}
+					break;
+				}
+			}
+		}
 		if (shouldSubmitOnEnter(e, composingRef.current)) {
 			e.preventDefault();
 			void send();
@@ -401,126 +470,140 @@ export const Composer = memo(function Composer({
 			onDragLeave={onDragLeave}
 			onDrop={onDrop}
 		>
-			{!readOnly && (attachments.length > 0 || trayNotice) && (
-				<div className="sh-attach-tray">
-					{attachments.length > 0 && (
-						<ul className="sh-attachments" aria-label="attached images">
-							{attachments.map(attachment => (
-								<li key={attachment.id} className="sh-attachment">
-									<img src={attachment.url} alt={attachment.file.name} className="sh-attachment-thumb" />
-									<button
-										type="button"
-										className="sh-attachment-remove"
-										onClick={() => removeAttachment(attachment)}
-										disabled={preparing}
-										title="remove image"
-										aria-label={`remove ${attachment.file.name || "image"}`}
-									>
-										<X size={11} />
-									</button>
-								</li>
-							))}
-						</ul>
-					)}
-					{trayNotice && (
-						<div className="sh-attach-notice" role="status">
-							{trayNotice}
-						</div>
-					)}
-				</div>
-			)}
-			<div className="sh-composer-inner">
-				{rewindImages.length > 0 && (
-					<div className="sh-rewind-images" aria-label="Images restored from the selected prompt">
-						{rewindImages.map((image, index) => (
-							<div className="sh-rewind-image" key={`${index}-${image.mimeType}`}>
-								<img src={`data:${image.mimeType};base64,${image.data}`} alt={`Restored image ${index + 1}`} />
-								<button
-									type="button"
-									onClick={() => setRewindImages(current => current.filter((_, i) => i !== index))}
-									disabled={preparing}
-									aria-label={`Remove restored image ${index + 1}`}
-								>
-									×
-								</button>
+			{command && <CommandResultPanel run={command} onDismiss={() => client.dismissCommand()} />}
+			<div className="sh-composer-field">
+				{listOpen && (
+					<CommandSuggestionList id={listId} suggestions={suggestions} active={active} onApply={applySuggestion} />
+				)}
+				{!readOnly && (attachments.length > 0 || trayNotice) && (
+					<div className="sh-attach-tray">
+						{attachments.length > 0 && (
+							<ul className="sh-attachments" aria-label="attached images">
+								{attachments.map(attachment => (
+									<li key={attachment.id} className="sh-attachment">
+										<img src={attachment.url} alt={attachment.file.name} className="sh-attachment-thumb" />
+										<button
+											type="button"
+											className="sh-attachment-remove"
+											onClick={() => removeAttachment(attachment)}
+											disabled={preparing}
+											title="remove image"
+											aria-label={`remove ${attachment.file.name || "image"}`}
+										>
+											<X size={11} />
+										</button>
+									</li>
+								))}
+							</ul>
+						)}
+						{trayNotice && (
+							<div className="sh-attach-notice" role="status">
+								{trayNotice}
 							</div>
-						))}
+						)}
 					</div>
 				)}
-				<textarea
-					ref={taRef}
-					className="sh-composer-input"
-					value={text}
-					onChange={e => setText(e.target.value)}
-					onKeyDown={onKeyDown}
-					onPaste={onPaste}
-					onCompositionStart={onCompositionStart}
-					onCompositionEnd={onCompositionEnd}
-					placeholder={
-						readOnly
-							? "Read-only session — watching only"
-							: !live
-								? "Waiting for the session…"
-								: attachments.length > 0
-									? "Add a message, or send the images alone…"
-									: "Prompt the host agent…"
-					}
-					disabled={!canPrompt}
-					readOnly={preparing}
-					rows={1}
-					spellCheck={false}
-				/>
-				<div className="sh-composer-actions">
-					{busy && queued > 0 && (
-						<span className="sh-queued">
-							<span className="sh-queued-label">queued </span>×{queued}
-						</span>
+				<div className="sh-composer-inner">
+					{rewindImages.length > 0 && (
+						<div className="sh-rewind-images" aria-label="Images restored from the selected prompt">
+							{rewindImages.map((image, index) => (
+								<div className="sh-rewind-image" key={`${index}-${image.mimeType}`}>
+									<img
+										src={`data:${image.mimeType};base64,${image.data}`}
+										alt={`Restored image ${index + 1}`}
+									/>
+									<button
+										type="button"
+										onClick={() => setRewindImages(current => current.filter((_, i) => i !== index))}
+										disabled={preparing}
+										aria-label={`Remove restored image ${index + 1}`}
+									>
+										×
+									</button>
+								</div>
+							))}
+						</div>
 					)}
-					{busy && !readOnly && (
-						<button
-							type="button"
-							className="sh-btn sh-btn-stop"
-							onClick={() => client.sendAbort()}
-							disabled={!live}
-							title="stop the current turn"
-						>
-							<Square size={11} /> <span className="sh-btn-label">Stop</span>
-						</button>
-					)}
-					{!readOnly && (
-						<>
-							<input
-								ref={fileRef}
-								type="file"
-								accept="image/*"
-								multiple
-								hidden
-								onChange={e => {
-									void addFiles([...(e.target.files ?? [])]);
-									e.target.value = "";
-								}}
-							/>
+					<textarea
+						ref={taRef}
+						className="sh-composer-input"
+						value={text}
+						onChange={e => updateText(e.target.value)}
+						onKeyDown={onKeyDown}
+						onPaste={onPaste}
+						onCompositionStart={onCompositionStart}
+						onCompositionEnd={onCompositionEnd}
+						placeholder={
+							readOnly
+								? "Read-only session — watching only"
+								: live
+									? attachments.length > 0
+										? "Add a message, or send the images alone…"
+										: commands
+											? "Prompt the host agent, or / for commands…"
+											: "Prompt the host agent…"
+									: "Waiting for the session…"
+						}
+						disabled={!canPrompt}
+						readOnly={preparing}
+						rows={1}
+						spellCheck={false}
+						aria-autocomplete={commands && !hasImages ? "list" : undefined}
+						aria-controls={listOpen ? listId : undefined}
+						aria-activedescendant={listOpen ? `${listId}-${active}` : undefined}
+					/>
+					<div className="sh-composer-actions">
+						{busy && queued > 0 && (
+							<span className="sh-queued">
+								<span className="sh-queued-label">queued </span>×{queued}
+							</span>
+						)}
+						{busy && !readOnly && (
 							<button
 								type="button"
-								className="sh-btn sh-btn-icon"
-								onClick={() => fileRef.current?.click()}
-								disabled={!canAttach}
-								title="attach images"
-								aria-label="attach images"
+								className="sh-btn sh-btn-stop"
+								onClick={() => client.sendAbort()}
+								disabled={!live}
+								title="stop the current turn"
 							>
-								<ImagePlus size={12} />
+								<Square size={11} /> <span className="sh-btn-label">Stop</span>
 							</button>
-						</>
-					)}
-					<button
-						type="button"
-						className="sh-btn sh-btn-primary"
-						onClick={() => void send()}
-						disabled={!canSend}
-						title="send (Enter)"
-					>
-						<SendHorizontal size={12} /> <span className="sh-btn-label">Send</span>
-					</button>
+						)}
+						{!readOnly && (
+							<>
+								<input
+									ref={fileRef}
+									type="file"
+									accept="image/*"
+									multiple
+									hidden
+									onChange={e => {
+										void addFiles([...(e.target.files ?? [])]);
+										e.target.value = "";
+									}}
+								/>
+								<button
+									type="button"
+									className="sh-btn sh-btn-icon"
+									onClick={() => fileRef.current?.click()}
+									disabled={!canAttach}
+									title="attach images"
+									aria-label="attach images"
+								>
+									<ImagePlus size={12} />
+								</button>
+							</>
+						)}
+						<button
+							type="button"
+							className="sh-btn sh-btn-primary"
+							onClick={() => void send()}
+							disabled={!canSend}
+							title="send (Enter)"
+						>
+							<SendHorizontal size={12} /> <span className="sh-btn-label">Send</span>
+						</button>
+					</div>
 				</div>
 			</div>
 		</div>

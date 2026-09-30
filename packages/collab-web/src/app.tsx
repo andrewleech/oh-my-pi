@@ -225,6 +225,8 @@ function Session({ client, onLeave, onRejoin }: SessionProps): ReactNode {
 						working={snap.working}
 						queuedMessageCount={snap.state?.queuedMessageCount ?? 0}
 						rewindDraft={rewindDraft}
+						commands={snap.commands}
+						command={snap.command}
 					/>
 					{actionError !== null && (
 						<div className="sh-action-error" role="alert">
