@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from "bun:test";
 import type {
 	AgentSnapshot,
+
 	GuestFrame,
 	HostFrame,
 	SessionEntry,
