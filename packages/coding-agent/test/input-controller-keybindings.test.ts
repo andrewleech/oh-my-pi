@@ -1150,6 +1150,46 @@ describe("InputController global editor actions", () => {
 	});
 });
 
+describe("InputController collab guest double-Escape", () => {
+	let settingsState: SettingsTestState | undefined;
+
+	beforeEach(async () => {
+		settingsState = beginSettingsTest();
+		await Settings.init({ inMemory: true });
+	});
+
+	afterEach(() => {
+		restoreSettingsTestState(settingsState);
+		settingsState = undefined;
+	});
+
+	it("opens rewind on idle guest double-Escape without rewinding during a host turn", () => {
+		const guest = { state: { isStreaming: false }, sendAbort: vi.fn() };
+		const t = wired({ ctx: { collabGuest: guest } });
+		const clock = vi.spyOn(Date, "now").mockReturnValue(42_000);
+		try {
+			t.press("escape");
+			expect(t.fn.showUserMessageSelector).not.toHaveBeenCalled();
+			t.press("escape");
+			expect(t.fn.showUserMessageSelector).toHaveBeenCalledTimes(1);
+
+			guest.state.isStreaming = true;
+			t.press("escape");
+			t.press("escape");
+			expect(guest.sendAbort).toHaveBeenCalledTimes(2);
+			expect(t.fn.showUserMessageSelector).toHaveBeenCalledTimes(1);
+
+			guest.state.isStreaming = false;
+			t.press("escape");
+			expect(t.fn.showUserMessageSelector).toHaveBeenCalledTimes(1);
+			t.press("escape");
+			expect(t.fn.showUserMessageSelector).toHaveBeenCalledTimes(2);
+		} finally {
+			clock.mockRestore();
+		}
+	});
+});
+
 describe("InputController global tool-output expand (ctrl+o)", () => {
 	it("toggles tool-output expansion from the editor and when a non-editor prompt holds focus (#7837)", () => {
 		const t = wired();
