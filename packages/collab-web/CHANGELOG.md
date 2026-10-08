@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added up/down prompt history from transcript user messages, with keyboard and swipe navigation that restores an unsent draft.
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed
