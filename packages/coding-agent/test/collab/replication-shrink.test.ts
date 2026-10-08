@@ -139,9 +139,11 @@ async function snapshotTrain(source: SessionManager | readonly SessionEntry[]) {
 			: {
 					getSessionId: () => "sess-big",
 					getCwd: () => "/tmp",
+					getLeafId: () => source.at(-1)?.id ?? null,
 					getEntry: (id: string) => source.find(entry => entry.id === id),
 					snapshotForReplication: () => ({ header: sessionHeader("sess-big"), entries: source }),
 					onEntryAppended: undefined,
+					onLeafChanged: undefined,
 				};
 	const host = await startHost(
 		hostContext({ sessionManager, showStatus: (msg: string) => statusMessages.push(msg) }),

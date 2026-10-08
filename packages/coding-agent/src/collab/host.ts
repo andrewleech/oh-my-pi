@@ -322,6 +322,8 @@ export class CollabHost {
 	#agentsDebounce: Timer | null = null;
 	#busUnsubscribers: (() => void)[] = [];
 	#registryUnsubscribe?: () => void;
+	#guestLeafId: string | null = null;
+	#leafSyncScheduled = false;
 	/** Set the moment `stop()` begins; `#stopped` follows once teardown has run. */
 	#stopping = false;
 	/** The in-flight or finished `stop()`; concurrent callers share it. */
@@ -674,11 +676,14 @@ export class CollabHost {
 					this.#send({ t: "event", event: oversizedEntryNotice(entry.type) });
 				}
 				this.#socket?.send(encodeEntryFrame(bounded.json));
+				this.#guestLeafId = entry.id;
 			}
 			// Model/thinking/title changes land as entries while idle; refresh
 			// guest state promptly (debounce + JSON diff dedupe).
+			this.#scheduleLeafSync();
 			this.#scheduleStateBroadcast();
 		};
+		this.#ctx.sessionManager.onLeafChanged = () => this.#scheduleLeafSync();
 		this.#updateStatusSegment();
 
 		// Publish to the local host registry only after the relay connection
@@ -766,6 +771,7 @@ export class CollabHost {
 				.catch(err => logger.warn("Collab host registry withdrawal failed", { error: String(err) }));
 		}
 		this.#ctx.sessionManager.onEntryAppended = undefined;
+		this.#ctx.sessionManager.onLeafChanged = undefined;
 		this.#unsubscribe?.();
 		this.#unsubscribe = undefined;
 		for (const unsubscribe of this.#busUnsubscribers) unsubscribe();
@@ -873,6 +879,21 @@ export class CollabHost {
 		// provisional /resume that later rolls back. All other traffic stays gated.
 		if (this.#sendSuppressed(frame)) return;
 		this.#socket?.send(frame, toPeer);
+	}
+
+	#scheduleLeafSync(): void {
+		if (this.#leafSyncScheduled) return;
+		this.#leafSyncScheduled = true;
+		queueMicrotask(() => {
+			this.#leafSyncScheduled = false;
+			if (this.ending) return;
+			const leafId = wireAncestorId(this.#ctx.sessionManager.getLeafId(), id =>
+				this.#ctx.sessionManager.getEntry(id),
+			);
+			if (leafId === this.#guestLeafId) return;
+			this.#guestLeafId = leafId;
+			this.#send({ t: "leaf", leafId });
+		});
 	}
 
 	#sendSuppressed(frame: CollabFrame | EncodedFrame): boolean {
@@ -1033,6 +1054,9 @@ export class CollabHost {
 		// copy. Chunk frames are assembled from these strings only as the
 		// transport drains.
 		const snapshot = this.#ctx.sessionManager.snapshotForReplication();
+		const leafId = wireAncestorId(this.#ctx.sessionManager.getLeafId(), id =>
+			this.#ctx.sessionManager.getEntry(id),
+		);
 		const snapshotEntries = this.#serializeSnapshotEntries(
 			snapshot.entries
 				.filter(isWireSessionEntry)
@@ -1047,6 +1071,7 @@ export class CollabHost {
 			agents: this.#snapshotAgents(),
 			entryCount: snapshotEntries.json.length,
 			readOnly: canWrite ? undefined : true,
+			leafId,
 		});
 		// Welcome, chunks and replayed asks are one queue entry: up to
 		// MAX_PENDING_UI_REQUESTS asks would exceed the peer's share on their own.
@@ -1066,6 +1091,7 @@ export class CollabHost {
 		// may predate this welcome; with no other peer to keep current, the welcome
 		// becomes the baseline.
 		if (firstPeer) this.#lastStateJson = JSON.stringify(state);
+		this.#guestLeafId = leafId;
 		if (canWrite) {
 			for (const pending of replayed) pending.recipients.add(fromPeer);
 		} else {

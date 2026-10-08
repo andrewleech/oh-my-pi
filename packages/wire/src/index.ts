@@ -135,6 +135,8 @@ export interface CustomMessageEntry extends EntryBase {
 	content: string | (TextContent | ImageContent)[];
 	details?: unknown;
 	display: boolean;
+	/** Identifies user-authored skill prompts without exposing runtime message types. */
+	attribution?: "user" | "agent";
 }
 
 /** Bookkeeping in raw subagent transcripts; not broadcast as live collab entries. */
@@ -431,7 +433,9 @@ export type GuestFrame =
 			fromByte: number;
 			atRecordStart?: true;
 			file?: TranscriptFileIdentity;
-	  };
+	  }
+	| { t: "rewind"; reqId: number; entryId: string }
+	| { t: "fork"; reqId: number; entryId: string; name: string };
 
 /** EventBus channels mirrored to guests (task subagent traffic only). */
 export type BusChannel = "task:subagent:progress" | "task:subagent:lifecycle";
@@ -452,6 +456,10 @@ export type HostFrame =
 			entryCount: number;
 			/** True when this peer joined through a read-only (view) link. */
 			readOnly?: boolean;
+			/** Host leaf within the entries sent to this guest. */
+			leafId?: string | null;
+			/** Guest tree navigation is available on writable links. */
+			rewind?: true;
 	  }
 	/**
 	 * Targeted snapshot fragment delivered after `welcome`. Hosts split the
@@ -468,6 +476,17 @@ export type HostFrame =
 	| { t: "agents"; agents: AgentSnapshot[] }
 	| { t: "ui-request"; request: CollabUiRequest }
 	| { t: "ui-request-end"; reqId: number }
+	/** A host-side move to a different active branch. */
+	| { t: "leaf"; leafId: string | null }
+	| {
+			t: "rewind-result";
+			reqId: number;
+			draft?: string;
+			images?: ImageContent[];
+			replaceDraft?: boolean;
+			error?: string;
+	  }
+	| { t: "fork-result"; reqId: number; error?: string }
 	/**
 	 * Targeted reply to fetch-transcript; `text` is decoded JSONL from `fromByte`, `newSize` the next offset base.
 	 * `file`: the identity of the file read, absent on an error or a start-over.

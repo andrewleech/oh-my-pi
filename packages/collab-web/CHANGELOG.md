@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Collab web guests now render only the host's active session branch and follow later leaf changes
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed

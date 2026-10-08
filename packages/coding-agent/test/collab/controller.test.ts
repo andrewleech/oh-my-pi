@@ -104,6 +104,8 @@ function makeControllerContext(over: { autoStart?: "off" | "view" | "control"; r
 	const ctx = hostContext({
 		settings: state.settings,
 		sessionManager: {
+			getLeafId: () => null,
+			getEntry: () => undefined,
 			getSessionId: () => state.sessionId,
 			getCwd: () => CWD,
 			snapshotForReplication: () => ({ header: sessionHeader(state.sessionId, CWD), entries: [] }),
@@ -111,6 +113,7 @@ function makeControllerContext(over: { autoStart?: "off" | "view" | "control"; r
 				state.sessionMoveCallbacks.add(cb);
 				return () => state.sessionMoveCallbacks.delete(cb);
 			},
+			onLeafChanged: undefined,
 		},
 		session: {
 			get isSessionTransitioning() {

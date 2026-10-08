@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Collab guests stay on the host's active branch: the host sends its leaf with the snapshot and on every branch change, and guests rebuild their transcript and model context to match
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed

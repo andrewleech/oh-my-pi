@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the host's active-branch leaf (`leafId` on `welcome`, and a `leaf` frame) and `rewind`/`fork` request and result frames to the collab wire protocol
+
 ## [19.8.7] - 2026-12-21
 
 ### Added
