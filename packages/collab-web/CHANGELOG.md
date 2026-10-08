@@ -6,6 +6,11 @@
 
 - Collab web guests now render only the host's active session branch and follow later leaf changes.
 
+### Added
+
+- Added desktop and touch context menus to rewind from an active prompt or fork it into a separate session.
+- Writable guests can fork from prompt or reply menus while the host is busy; rewind remains disabled until the turn ends.
+
 ## [18.18.3] - 2026-11-09
 
 ### Changed
