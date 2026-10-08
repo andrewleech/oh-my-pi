@@ -10,6 +10,7 @@ function render(uiRequest: ComposerProps["uiRequest"]): string {
 			client={guestClient()}
 			phase="live"
 			readOnly={false}
+			entries={[]}
 			uiRequest={uiRequest}
 			working
 			queuedMessageCount={0}
