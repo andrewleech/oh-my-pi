@@ -10,6 +10,8 @@
 ### Fixed
 
 - Fixed touch prompt action menus closing when releasing a long press.
+- Fixed idle native Collab guests ignoring the double-Escape rewind shortcut.
+- Collab guests can fork a prior transcript entry while the host turn continues, without interrupting the source session.
 
 ## [18.18.6] - 2026-11-09
 
