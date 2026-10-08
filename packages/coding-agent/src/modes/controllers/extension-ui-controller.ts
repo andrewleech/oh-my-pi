@@ -1,10 +1,11 @@
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, type ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { createRoot, effect, type JSXNode, onCleanup, type Signal, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { bubblePaste, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { decodeInput } from "@oh-my-pi/pi-tui/driver/input/decoder";
 import { widgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage } from "@oh-my-pi/pi-utils";
+import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { CollabUiRequestDraft, CollabUiSelectItem } from "@oh-my-pi/pi-wire";
 import type { CollabHost } from "../../collab/host";
 import type {
@@ -365,6 +366,17 @@ export class ExtensionUiController {
 			getSystemPrompt: () => session.systemPrompt,
 			runEphemeralTurn: args => session.runEphemeralTurn(args),
 			startLive: options => this.ctx.startRemoteLive(options),
+			modelRoleActions: {
+				setModel: (model, role, options) =>
+					this.ctx.session.setModel(model, role, {
+						...options,
+						thinkingLevel: options.thinkingLevel as ThinkingLevel | undefined,
+					}),
+				setThinkingLevel: (level, persist) =>
+					this.ctx.session.setThinkingLevel(level as ConfiguredThinkingLevel, persist),
+				getAvailableModels: () => this.ctx.session.getAvailableModels(),
+				getScopedModels: () => this.ctx.session.scopedModels,
+			},
 		};
 		const commandActions: ExtensionCommandContextActions = {
 			getContextUsage: () => session.getContextUsage(),

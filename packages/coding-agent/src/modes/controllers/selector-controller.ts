@@ -22,13 +22,13 @@ import type { AdvisorConfigScope } from "../../advisor/advisor-config-types";
 import { showGitOverlay } from "../../cli/git-tui";
 import { formatLoginIdentity, loginFollowUps } from "../../cli/oauth-terminal";
 import {
-	acquireModelRoleMutation,
 	applyModelPreset,
 	formatModelPresetSwitch,
 	isCleanModelPresetSwitch,
 	modelPresetSavedMessage,
 	roleModelCandidates,
 	saveModelPreset,
+	acquireModelRoleMutation,
 } from "../../config/model-presets";
 import { resolveAdvisorRoleSelection, resolveModelRoleValue } from "../../config/model-resolver";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
@@ -337,10 +337,6 @@ export class SelectorController {
 		this.focusActiveEditorArea();
 	}
 
-	/**
-	 * Serialize default-role mutations with `/modelpreset switch`, which holds the
-	 * same shared tail in `config/model-presets.ts` for its whole apply.
-	 */
 	async #acquireDefaultRoleMutation(): Promise<() => void> {
 		return acquireModelRoleMutation();
 	}
