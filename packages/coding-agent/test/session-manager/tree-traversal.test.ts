@@ -1,6 +1,29 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { assistantMsg, userMsg } from "../utilities";
+import { TempDir } from "@oh-my-pi/pi-utils";
+function userMsg(text: string) {
+	return { role: "user" as const, content: text, timestamp: Date.now() };
+}
+
+function assistantMsg(text: string) {
+	return {
+		role: "assistant" as const,
+		content: [{ type: "text" as const, text }],
+		api: "anthropic-messages" as const,
+		provider: "anthropic",
+		model: "test",
+		usage: {
+			input: 1,
+			output: 1,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 2,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop" as const,
+		timestamp: Date.now(),
+	};
+}
 
 /** Appends alternating user/assistant messages; returns their ids. */
 function appendAlternating(session: SessionManager, ...texts: string[]): string[] {
@@ -155,5 +178,61 @@ describe("createBranchedSession", () => {
 		expect(session.titleSource).toBe("user");
 		expect(await session.setSessionName("automatic", "auto")).toBe(false);
 		expect(session.getSessionName()).toBe("new-ds");
+	});
+});
+
+describe("createForkedBranchSessionFile", () => {
+	it("writes a selected branch without changing the source and copies artifacts", async () => {
+		const tempDir = TempDir.createSync("@omp-branched-session-file-");
+		const source = SessionManager.create(tempDir.path(), tempDir.path());
+		let branched: SessionManager | undefined;
+		try {
+			const rootId = source.appendMessage(userMsg("root"));
+			const selectedId = source.appendMessage(assistantMsg("selected"));
+			const inactiveId = source.appendMessage(userMsg("inactive continuation"));
+			source.branch(selectedId);
+			const activeLeafId = source.appendMessage(userMsg("active leaf"));
+			const artifactId = await source.saveArtifact("artifact body", "read");
+			if (!artifactId) throw new Error("Expected a persisted artifact");
+
+			const sourceFile = source.getSessionFile();
+			await expect(source.createForkedBranchSessionFile(inactiveId)).rejects.toThrow("not on the active branch");
+			const destinationFile = await source.createForkedBranchSessionFile(selectedId, { copyArtifacts: true });
+
+			expect(destinationFile).toBeDefined();
+			expect(destinationFile).not.toBe(sourceFile);
+			expect(source.getSessionFile()).toBe(sourceFile);
+			expect(source.getLeafId()).toBe(activeLeafId);
+			expect(source.getBranch().map(entry => entry.id)).toEqual([rootId, selectedId, activeLeafId]);
+			expect(source.getEntries().map(entry => entry.id)).toEqual([rootId, selectedId, inactiveId, activeLeafId]);
+
+			branched = await SessionManager.open(destinationFile, undefined, undefined, { suppressBreadcrumb: true });
+			expect(branched.getBranch().map(entry => entry.id)).toEqual([rootId, selectedId]);
+			expect(branched.getHeader()?.parentSession).toBe(sourceFile);
+			expect(await Bun.file(`${destinationFile!.slice(0, -6)}/${artifactId}.read.log`).text()).toBe("artifact body");
+		} finally {
+			await branched?.close();
+			await source.close();
+			tempDir.removeSync();
+		}
+	});
+
+	it("rejects non-persistent sessions and unknown entries", async () => {
+		const session = SessionManager.inMemory();
+		const entryId = session.appendMessage(userMsg("in memory"));
+		await expect(session.createForkedBranchSessionFile(entryId)).rejects.toThrow("non-persistent");
+		await expect(session.createForkedBranchSessionFile("missing")).rejects.toThrow("Entry missing not found");
+		await session.close();
+
+		const tempDir = TempDir.createSync("@omp-branched-session-invalid-");
+		const persistent = SessionManager.create(tempDir.path(), tempDir.path());
+		try {
+			persistent.appendMessage(userMsg("persisted"));
+			await expect(persistent.createForkedBranchSessionFile("missing")).rejects.toThrow("Entry missing not found");
+			expect(persistent.getSessionFile()).toBeDefined();
+		} finally {
+			await persistent.close();
+			tempDir.removeSync();
+		}
 	});
 });

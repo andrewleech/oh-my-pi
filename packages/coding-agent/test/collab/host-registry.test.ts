@@ -27,12 +27,14 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	hostContext,
 	joinRawGuest,
 	joinWelcomed,
 	linkWriteToken,
+	type RawGuest,
 	RELAY_URL,
 	runDeferred,
 	sessionHeader,
@@ -50,6 +52,13 @@ interface HostState {
 	transition?: Promise<void>;
 	showStatus: string[];
 	prompts: string[];
+	notices: string[];
+	/** Drafts the host's own composer was given. */
+	drafts: string[];
+	entries: SessionEntry[];
+	branchEntries: SessionEntry[];
+	leafId: string | null;
+	focusedAgentId?: string;
 	subscribed: SessionListener | null;
 	/** Invoked on every `getSessionId()` read, i.e. each time the host checks the session it mirrors. */
 	onSessionIdRead: (() => void) | undefined;
@@ -63,6 +72,11 @@ function makeHostContext(): { ctx: InteractiveModeContext; state: HostState } {
 		isStreaming: false,
 		showStatus: [],
 		prompts: [],
+		notices: [],
+		drafts: [],
+		entries: [],
+		branchEntries: [],
+		leafId: null,
 		subscribed: null,
 		onSessionIdRead: undefined,
 		tornDown: Promise.withResolvers(),
@@ -73,7 +87,10 @@ function makeHostContext(): { ctx: InteractiveModeContext; state: HostState } {
 				state.onSessionIdRead?.();
 				return state.sessionId;
 			},
-			snapshotForReplication: () => ({ header: sessionHeader(state.sessionId), entries: [] }),
+			getEntry: (id: string) => state.entries.find(entry => entry.id === id),
+			getBranch: () => state.branchEntries,
+			getLeafId: () => state.leafId,
+			snapshotForReplication: () => ({ header: sessionHeader(state.sessionId), entries: state.entries }),
 		},
 		session: {
 			get isSessionTransitioning() {
@@ -89,11 +106,26 @@ function makeHostContext(): { ctx: InteractiveModeContext; state: HostState } {
 				state.subscribed = listener;
 				return () => {};
 			},
+			emitNotice: (_level: string, message: string) => {
+				state.notices.push(message);
+			},
 			promptCustomMessage: async (message: { content: unknown }) => {
 				state.prompts.push(String(message.content));
 			},
+			navigateTree: async (id: string) => {
+				state.leafId = state.entries.find(entry => entry.id === id)?.parentId ?? null;
+				ctx.sessionManager.onLeafChanged?.();
+				return { cancelled: false, editorText: "restore this prompt", editorImages: [] };
+			},
 		},
+		get focusedAgentId() {
+			return state.focusedAgentId;
+		},
+		composer: { text: () => "", pendingImages: [], setDraft: (text: string) => state.drafts.push(text) },
+		renderInitialMessages: async () => {},
+		reloadTodos: async () => {},
 		statusLine: {
+			refresh: () => {},
 			setCollabStatus: (status: unknown) => {
 				if (status === null) state.tornDown.resolve();
 			},
@@ -825,5 +857,201 @@ describe("collab host registry lifecycle (#6099)", () => {
 		expect(state.showStatus.some(m => /discovery unavailable/i.test(m))).toBe(true);
 		await host!.stop("done");
 		expect(await listed()).toEqual([]);
+	});
+});
+
+function transcriptEntry(id: string, role: "user" | "assistant"): SessionEntry {
+	return {
+		type: "message",
+		id,
+		parentId: null,
+		timestamp: "2026-07-20T00:00:00Z",
+		message: { role, content: `prompt ${id}`, timestamp: 1 },
+	} as SessionEntry;
+}
+
+/** A rewind request's targeted result, skipping the other directed frames the host sends first. */
+async function requestRewind(guest: RawGuest, reqId: number, entryId: string) {
+	guest.send({ t: "rewind", reqId, entryId });
+	for (;;) {
+		const result = await guest.until("rewind-result");
+		if (result.reqId === reqId) return result;
+	}
+}
+
+describe("host leaf protocol", () => {
+	it("advertises writable rewind capability in the welcome frame", async () => {
+		const { ctx } = makeHostContext();
+		await start(ctx);
+		const writer = await joinRawGuest(host!.link, { name: "writer" });
+		const welcome = await writer.expect("welcome");
+		expect(welcome.rewind).toBe(true);
+		expect(welcome.leafId).toBeNull();
+
+		const viewer = await joinRawGuest(host!.link, { name: "viewer", writeToken: null });
+		expect((await viewer.expect("welcome")).rewind).toBeUndefined();
+	});
+
+	it("forks a past prompt while streaming without changing the source session", async () => {
+		const { ctx, state } = makeHostContext();
+		const entry = transcriptEntry("fork-point", "user");
+		state.entries = [entry];
+		state.branchEntries = [entry];
+		state.leafId = entry.id;
+		state.isStreaming = true;
+		let forkedEntry: string | undefined;
+		Object.assign(ctx.sessionManager, {
+			createForkedBranchSessionFile: async (entryId: string) => {
+				forkedEntry = entryId;
+				return "/tmp/fork-session";
+			},
+		});
+		const spawn = spyOn(Bun, "spawn").mockReturnValue({
+			unref: () => {},
+			exited: Promise.resolve(0),
+			stderr: new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.close();
+				},
+			}),
+		} as never);
+		await start(ctx);
+		const writer = await joinWelcomed(host!.link, { name: "writer" });
+		writer.send({ t: "fork", reqId: 1, entryId: entry.id, name: "forked-session" });
+		const result = await writer.until("fork-result");
+		expect(result.error).toBeUndefined();
+		expect(forkedEntry).toBe(entry.id);
+		expect(spawn).toHaveBeenCalled();
+		expect(state.isStreaming).toBe(true);
+		expect(state.leafId).toBe(entry.id);
+		expect(state.entries).toEqual([entry]);
+		expect(state.branchEntries).toEqual([entry]);
+	});
+
+	it("rewinds the host branch and returns the selected user prompt as a draft", async () => {
+		const { ctx, state } = makeHostContext();
+		const entry = {
+			type: "message",
+			id: "selected-prompt",
+			parentId: null,
+			timestamp: "2026-07-20T00:00:00Z",
+			message: { role: "user", content: "restore this prompt", timestamp: 1 },
+		} as SessionEntry;
+		state.entries = [entry];
+		state.branchEntries = [entry];
+		state.leafId = entry.id;
+		let navigatedTo: string | undefined;
+		const navigate = ctx.session.navigateTree.bind(ctx.session);
+		Object.assign(ctx.session, {
+			navigateTree: async (id: string) => {
+				navigatedTo = id;
+				return navigate(id);
+			},
+		});
+		await start(ctx);
+		const writerFrames: CollabFrame[] = [];
+		const writer = await joinWelcomed(host!.link, { name: "writer", onFrame: frame => writerFrames.push(frame) });
+		const observerFrames: CollabFrame[] = [];
+		await joinWelcomed(host!.link, {
+			name: "observer",
+			writeToken: null,
+			onFrame: frame => observerFrames.push(frame),
+		});
+
+		const rewind = await requestRewind(writer, 1, entry.id);
+		expect(rewind.error).toBeUndefined();
+		expect(rewind.draft).toBe("restore this prompt");
+		expect(rewind.replaceDraft).toBe(true);
+		expect(navigatedTo).toBe(entry.id);
+		const leafIndex = writerFrames.findIndex(frame => frame.t === "leaf" && frame.leafId === null);
+		const resultIndex = writerFrames.findIndex(frame => frame.t === "rewind-result" && frame.reqId === 1);
+		expect(leafIndex).toBeGreaterThanOrEqual(0);
+		expect(leafIndex).toBeLessThan(resultIndex);
+		expect(observerFrames.filter(frame => frame.t === "leaf").map(frame => frame.leafId)).toEqual([null]);
+		expect(observerFrames.some(frame => frame.t === "rewind-result")).toBe(false);
+		expect(state.drafts).toEqual([]);
+		expect(state.notices).toContain("writer rewound the conversation");
+	});
+
+	it("returns targeted refusals for stale, read-only, unavailable, and concurrent rewind requests", async () => {
+		const { ctx, state } = makeHostContext();
+		const prompt = transcriptEntry("prompt", "user");
+		state.entries = [prompt];
+		state.branchEntries = [prompt];
+		state.leafId = prompt.id;
+		let actionsReady = true;
+		await start(ctx, { guestActionsReady: () => actionsReady });
+		const writer = await joinWelcomed(host!.link, { name: "writer" });
+		let reqId = 0;
+		const reset = (): void => {
+			actionsReady = true;
+			state.entries = [prompt];
+			state.branchEntries = [prompt];
+			state.leafId = prompt.id;
+			state.isStreaming = false;
+			state.transition = undefined;
+			state.focusedAgentId = undefined;
+		};
+		const expectRefusal = async (entryId: string, expected: string): Promise<void> => {
+			const leafBefore = state.leafId;
+			const result = await requestRewind(writer, ++reqId, entryId);
+			expect(result.error).toContain(expected);
+			expect(state.leafId).toBe(leafBefore);
+		};
+
+		await expectRefusal("missing", "unknown or no longer on the active branch");
+
+		const summary = { ...prompt, id: "summary", type: "branch_summary" } as SessionEntry;
+		state.entries = [summary];
+		state.branchEntries = [summary];
+		state.leafId = summary.id;
+		await expectRefusal(summary.id, "unknown or no longer on the active branch");
+
+		reset();
+		state.branchEntries = [];
+		await expectRefusal(prompt.id, "unknown or no longer on the active branch");
+
+		const assistant = transcriptEntry("assistant-leaf", "assistant");
+		state.entries = [assistant];
+		state.branchEntries = [assistant];
+		state.leafId = assistant.id;
+		await expectRefusal(assistant.id, "already at this point");
+
+		reset();
+		actionsReady = false;
+		await expectRefusal(prompt.id, "host finishes starting up");
+
+		reset();
+		state.isStreaming = true;
+		await expectRefusal(prompt.id, "while a turn is running");
+
+		reset();
+		state.transition = Promise.resolve();
+		await expectRefusal(prompt.id, "during a session transition");
+
+		reset();
+		state.focusedAgentId = "subagent";
+		await expectRefusal(prompt.id, "while viewing a subagent");
+
+		reset();
+		const viewer = await joinWelcomed(host!.link, { name: "viewer", writeToken: null });
+		expect((await requestRewind(viewer, ++reqId, prompt.id)).error).toContain("read-only link");
+
+		reset();
+		const secondWriter = await joinWelcomed(host!.link, { name: "second writer" });
+		const reached = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		Object.assign(ctx.session, {
+			navigateTree: async () => {
+				reached.resolve();
+				await release.promise;
+				return { cancelled: false, editorText: "restore prompt", editorImages: [] };
+			},
+		});
+		const firstRewind = requestRewind(writer, ++reqId, prompt.id);
+		await reached.promise;
+		expect((await requestRewind(secondWriter, ++reqId, prompt.id)).error).toContain("another rewind is still running");
+		release.resolve();
+		expect((await firstRewind).error).toBeUndefined();
 	});
 });
