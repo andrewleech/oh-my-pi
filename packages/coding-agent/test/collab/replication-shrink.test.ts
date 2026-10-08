@@ -21,7 +21,7 @@ import {
 	replicationByteLength,
 	serializeReplicatedEntry,
 	serializeReplicatedEvent,
-	shrinkReplicatedEntry,
+
 } from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -247,6 +247,15 @@ describe("serializeReplicatedEntry (#11433)", () => {
 		expect(serialized).not.toContain(COLLAB_ENTRY_OMITTED_CUSTOM_TYPE);
 	});
 
+	it("clamps a single giant string under the ceiling with an elision marker", () => {
+		const entry = userMessage("m1", null, "x".repeat(5 * MiB));
+		const shrunk = bound(entry);
+		expect(shrunk).not.toBe(entry);
+		expectBounded(shrunk);
+		if (shrunk.type !== "message" || shrunk.message.role !== "user") throw new Error("expected user message");
+		expect(shrunk.message.content).toContain("chars elided for collab session");
+	});
+
 	it("clips a payload of many short strings by eliding array items", () => {
 		// No individual string crosses the final pass's floor, so the array itself must be clipped.
 		const content = Array.from({ length: 100_000 }, (_, i) => ({ type: "text", text: `block-${i}` }));
@@ -304,6 +313,14 @@ describe("serializeReplicatedEntry (#11433)", () => {
 			id: "m5",
 			message: { blob: { id: "m5", self: expect.stringContaining("cyclic reference elided for collab session") } },
 		});
+	});
+
+	it("keeps the guest's branch connected across an omitted entry", () => {
+		const manager = SessionManager.inMemory();
+		manager.ingestReplicatedEntry(userMessage("prior", null, "before"));
+		manager.ingestReplicatedEntry(bound(blobEntry("omitted", "prior", giantKeyBlob())));
+		manager.ingestReplicatedEntry(userMessage("successor", "omitted", "after"));
+		expect(manager.getBranch().map(entry => entry.id)).toEqual(["prior", "omitted", "successor"]);
 	});
 });
 
@@ -392,7 +409,7 @@ describe("collabElided: every trimmed value stays fetchable (#9469)", () => {
 	it("lists every clipped fixture string at its path in the original entry", () => {
 		const entry = fixture.sessionManager.getEntry(fixture.ids.clippedString) as ReplicatedEntry;
 		const before = JSON.stringify(entry);
-		const shrunk = shrinkReplicatedEntry(entry);
+		const shrunk = serializeReplicatedEntry(entry).value;
 		expectBounded(shrunk);
 		const records = shrunk.collabElided ?? [];
 		expect(records.map(r => [r.kind, r.path])).toEqual(
@@ -412,7 +429,7 @@ describe("collabElided: every trimmed value stays fetchable (#9469)", () => {
 			{ type: "text", text: "ok" },
 			{ type: "text", text },
 		]);
-		const shrunk = shrinkReplicatedEntry(entry);
+		const shrunk = serializeReplicatedEntry(entry).value;
 		expectBounded(shrunk);
 		const [record, ...rest] = shrunk.collabElided ?? [];
 		if (!record) throw new Error("expected a string record");
@@ -430,7 +447,7 @@ describe("collabElided: every trimmed value stays fetchable (#9469)", () => {
 			{ type: "text", text: "b" },
 			{ type: "text", text: "c", items },
 		]);
-		const shrunk = shrinkReplicatedEntry(entry);
+		const shrunk = serializeReplicatedEntry(entry).value;
 		expectBounded(shrunk);
 		const records = shrunk.collabElided ?? [];
 		expect(records.map(r => [r.kind, r.path])).toEqual([["array", ["message", "content", 2, "items"]]]);
@@ -442,7 +459,7 @@ describe("collabElided: every trimmed value stays fetchable (#9469)", () => {
 
 	it("gives the whole-entry placeholder one entry-level record of the original", () => {
 		const entry = fixture.sessionManager.getEntry(fixture.ids.keyHeavy) as ReplicatedEntry;
-		const shrunk = shrinkReplicatedEntry(entry);
+		const shrunk = serializeReplicatedEntry(entry).value;
 		expectBounded(shrunk);
 		if (shrunk.type !== "custom_message") throw new Error("expected the typed placeholder");
 		expect(shrunk.customType).toBe(COLLAB_ENTRY_OMITTED_CUSTOM_TYPE);
@@ -456,14 +473,14 @@ describe("collabElided: every trimmed value stays fetchable (#9469)", () => {
 
 	it("returns an entry that already fits by reference, without metadata", () => {
 		const entry = userMessage("fits", null, "hi");
-		const shrunk = shrinkReplicatedEntry(entry);
+		const shrunk = serializeReplicatedEntry(entry).value;
 		expect(shrunk).toBe(entry);
 		expect(shrunk.collabElided).toBeUndefined();
 	});
 
 	it("ships an oversized screenshot as an image record, not as clipped base64", () => {
 		const entry = fixture.sessionManager.getEntry(fixture.ids.toolImage) as ReplicatedEntry;
-		const shrunk = shrinkReplicatedEntry(entry);
+		const shrunk = serializeReplicatedEntry(entry).value;
 		expectBounded(shrunk);
 		expect(valueAtPath(shrunk, ["message", "content", 1])).toEqual({
 			type: "text",
@@ -485,7 +502,7 @@ describe("collabElided: every trimmed value stays fetchable (#9469)", () => {
 		const copy = structuredClone(original);
 		expect(placeholdImagesForReplication(copy)).toBe(1);
 		const imageRecords = structuredClone(copy.collabElided);
-		const shrunk = shrinkReplicatedEntry(copy);
+		const shrunk = serializeReplicatedEntry(copy).value;
 		expectBounded(shrunk);
 		const records = shrunk.collabElided ?? [];
 		expect(records.map(r => [r.kind, r.path])).toEqual([
@@ -508,7 +525,7 @@ describe("collabElided: every trimmed value stays fetchable (#9469)", () => {
 		const hostPlaceholdered = structuredClone(original);
 		placeholdImagesForReplication(hostPlaceholdered);
 		for (const input of [original, hostPlaceholdered]) {
-			const shrunk = shrinkReplicatedEntry(input);
+			const shrunk = serializeReplicatedEntry(input).value;
 			expectBounded(shrunk);
 			const records = shrunk.collabElided ?? [];
 			expect(records.map(r => [r.kind, r.path])).toEqual([
@@ -553,7 +570,7 @@ describe("collabElided: every trimmed value stays fetchable (#9469)", () => {
 			const hostPlaceholdered = structuredClone(original);
 			expect(placeholdImagesForReplication(hostPlaceholdered)).toBe(1);
 			for (const input of [original, hostPlaceholdered]) {
-				const shrunk = shrinkReplicatedEntry(input);
+				const shrunk = serializeReplicatedEntry(input).value;
 				expectBounded(shrunk);
 				const records = shrunk.collabElided ?? [];
 				expect(records.map(r => [r.kind, r.path])).toEqual(expected);
@@ -567,7 +584,7 @@ describe("collabElided: every trimmed value stays fetchable (#9469)", () => {
 			"many",
 			Array.from({ length: 70 }, (_, i) => ({ type: "text", text: `${i}`.padEnd(20_000, "s") })),
 		);
-		const shrunk = shrinkReplicatedEntry(entry);
+		const shrunk = serializeReplicatedEntry(entry).value;
 		expectBounded(shrunk);
 		expect(shrunk.type).toBe("message");
 		const records = shrunk.collabElided ?? [];
@@ -585,7 +602,7 @@ describe("collabElided: every trimmed value stays fetchable (#9469)", () => {
 		const hostPlaceholdered = structuredClone(original);
 		expect(placeholdImagesForReplication(hostPlaceholdered)).toBe(70);
 		for (const input of [original, hostPlaceholdered]) {
-			const shrunk = shrinkReplicatedEntry(input);
+			const shrunk = serializeReplicatedEntry(input).value;
 			expectBounded(shrunk);
 			const records = shrunk.collabElided ?? [];
 			expect(records.map(r => [r.kind, r.path])).toEqual([["entry", []]]);
