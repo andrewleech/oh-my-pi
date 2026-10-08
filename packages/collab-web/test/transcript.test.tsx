@@ -1,9 +1,15 @@
 import { expect, it } from "bun:test";
+import type { SessionEntry } from "@oh-my-pi/pi-wire";
 import { renderToStaticMarkup } from "react-dom/server";
 import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE } from "../../coding-agent/src/session/compaction/labels";
 import { SHAKE_DELTA_TYPE } from "../../coding-agent/src/session/compaction/types";
 import "./transcript-dom-shim";
-import { followTranscriptTail, Transcript, updateTranscriptTailLock } from "../src/components/transcript/Transcript";
+import {
+	followTranscriptTail,
+	Transcript,
+	transcriptActionAvailability,
+	updateTranscriptTailLock,
+} from "../src/components/transcript/Transcript";
 import type { ActiveTool } from "../src/lib/client";
 import { assistant, message, TIMESTAMP, userEntry } from "./helpers/Ucollabweb1";
 
@@ -24,6 +30,61 @@ function countElements(html: string, selector: string): number {
 		.transform(html);
 	return count;
 }
+
+it("keeps fork available while busy and leaves rewind disabled; hides fork on a read-only link", () => {
+	expect(
+		transcriptActionAvailability({
+			canRewind: true,
+			actionsEnabled: false,
+			forkEnabled: true,
+			onRewind: async () => {},
+			onFork: async () => {},
+		}),
+	).toEqual({ rewind: false, fork: true });
+	expect(
+		transcriptActionAvailability({ canRewind: false, actionsEnabled: false, forkEnabled: false, onFork: async () => {} }),
+	).toEqual({ rewind: false, fork: false });
+});
+
+it("exposes context actions only on user prompt rows when rewind is available", () => {
+	const userSkill: SessionEntry = {
+		type: "custom_message",
+		id: "skill-user",
+		parentId: "prompt-1",
+		timestamp: TIMESTAMP,
+		customType: "skill-prompt",
+		content: "skill:review",
+		display: true,
+		attribution: "user",
+	};
+	const agentSkill: SessionEntry = { ...userSkill, id: "skill-agent", attribution: "agent" };
+	const html = render({
+		entries: [
+			userEntry("prompt-1", "prompt"),
+			userSkill,
+			agentSkill,
+			message("answer-1", assistant([{ type: "text", text: "answer" }])),
+		],
+		forkEnabled: true,
+		canRewind: true,
+		actionsEnabled: true,
+		onRewind: async () => {},
+		onFork: async () => {},
+	});
+	const row = (from: string, to?: string) =>
+		html.slice(html.indexOf(`data-entry-id="${from}"`), to === undefined ? undefined : html.indexOf(`data-entry-id="${to}"`));
+	const promptRow = row("prompt-1", "skill-user");
+	const userSkillRow = row("skill-user", "skill-agent");
+	const agentSkillRow = row("skill-agent", "answer-1");
+	const answerRow = row("answer-1");
+	expect(promptRow).toContain('aria-haspopup="menu"');
+	expect(promptRow).toContain('tabindex="0"');
+	expect(userSkillRow).toContain('tabindex="0"');
+	expect(userSkillRow).toContain('aria-haspopup="menu"');
+	expect(agentSkillRow).not.toContain('tabindex="0"');
+	expect(agentSkillRow).not.toContain('aria-haspopup="menu"');
+	expect(answerRow).not.toContain('aria-haspopup="menu"');
+});
 
 it("uses active args for a single running card, replacing the working shimmer", () => {
 	const call = { type: "toolCall", id: "call", name: "probe_tool", arguments: { target: "stale-target" } } as const;

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added Collab guest rewind requests that use the host's transcript rewind path and restore the selected prompt in the guest editor
+- Added forked-session copies that preserve the original session and write to a separate session file
+
 ### Fixed
 
 - Collab guests stay on the host's active branch: the host sends its leaf with the snapshot and on every branch change, and guests rebuild their transcript and model context to match
