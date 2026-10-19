@@ -1131,3 +1131,69 @@ describe("host leaf protocol", () => {
 		expect(calls).toBe(2);
 	});
 });
+
+describe("host rewind and fork to any message", () => {
+	async function requestFork(guest: RawGuest, reqId: number, entryId: string) {
+		guest.send({ t: "fork", reqId, entryId, name: "forked" });
+		for (;;) {
+			const result = await guest.until("fork-result");
+			if (result.reqId === reqId) return result;
+		}
+	}
+
+	it("rewinds to an assistant message without replacing the guest draft", async () => {
+		const { ctx, state } = makeHostContext();
+		const prompt = transcriptEntry("prompt", "user");
+		const reply = transcriptEntry("reply", "assistant");
+		const next = transcriptEntry("next", "user");
+		state.entries = [prompt, reply, next];
+		state.branchEntries = [prompt, reply, next];
+		state.leafId = next.id;
+		let navigatedTo: string | undefined;
+		Object.assign(ctx.session, {
+			navigateTree: async (id: string) => {
+				navigatedTo = id;
+				state.leafId = id;
+				return { cancelled: false, editorText: undefined, editorImages: undefined };
+			},
+		});
+		await start(ctx);
+		const writer = await joinWelcomed(host!.link, { name: "writer" });
+		const result = await requestRewind(writer, 1, reply.id);
+		expect(result.error).toBeUndefined();
+		expect(result.draft).toBeUndefined();
+		expect(result.replaceDraft).toBe(false);
+		expect(navigatedTo).toBe(reply.id);
+	});
+
+	it("forks from an assistant message and refuses unknown, off-branch, and marker entries", async () => {
+		const { ctx, state } = makeHostContext();
+		const prompt = transcriptEntry("prompt", "user");
+		const reply = transcriptEntry("reply", "assistant");
+		const marker = { ...prompt, id: "marker", type: "model_change" } as unknown as SessionEntry;
+		const offBranch = transcriptEntry("off-branch", "assistant");
+		state.entries = [prompt, reply, marker, offBranch];
+		state.branchEntries = [prompt, reply, marker];
+		state.leafId = marker.id;
+		const forked: string[] = [];
+		Object.assign(ctx.sessionManager, {
+			createForkedBranchSessionFile: async (id: string) => {
+				forked.push(id);
+				return "/tmp/forked-session.jsonl";
+			},
+		});
+		spyOn(Bun, "spawn").mockReturnValue({
+			unref: () => {},
+			exited: Promise.resolve(0),
+			stderr: new Response("").body,
+		} as never);
+		await start(ctx);
+		const writer = await joinWelcomed(host!.link, { name: "writer" });
+		expect((await requestFork(writer, 1, reply.id)).error).toBeUndefined();
+		expect(forked).toEqual([reply.id]);
+		expect((await requestFork(writer, 2, "missing")).error).toContain("unknown or no longer on the active branch");
+		expect((await requestFork(writer, 3, offBranch.id)).error).toContain("unknown or no longer on the active branch");
+		expect((await requestFork(writer, 4, marker.id)).error).toContain("unknown or no longer on the active branch");
+		expect(forked).toEqual([reply.id]);
+	});
+});
