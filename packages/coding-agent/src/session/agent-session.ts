@@ -1269,11 +1269,6 @@ function isEvalActivity(message: AgentMessage): boolean {
 	);
 }
 
-/** True for context-reset entries that end a tool-call batch's cut resolution. */
-function isBatchBoundary(entry: SessionEntry): boolean {
-	return entry.type === "reset_boundary" || entry.type === "compaction" || entry.type === "branch_summary";
-}
-
 /**
  * Whether a dispose for `reason` ends the process under a running turn (an exit, the
  * host's SIGTERM or SIGHUP, a crash) rather than the user stopping it (a quit, Ctrl+C,
@@ -15636,7 +15631,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * transcript message, inclusive, plus the artifacts, and the transition runs like
 	 * {@link branch} (`session_before_branch`/`session_branch` hooks with reason `"fork"`,
 	 * agent messages rebuilt from the cut). A cut inside an assistant tool-call batch is
-	 * extended through the batch's recorded tool results (see {@link #resolveCutLeaf}), and
+	 * extended through the batch's recorded tool results (see {@link SessionManager.resolveCutLeaf}), and
 	 * the hook's `entryId` is that last kept entry. An entry fork always requires an idle
 	 * session; `options.requireIdle` applies the same rule to the whole-session fork.
 	 * Either refusal throws {@link SessionBusyError} before any session state is discarded.
@@ -15653,7 +15648,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!target || !isTranscriptEntry(target)) {
 				throw new Error(`Invalid entry ID for forking: ${entryId}`);
 			}
-			const leafId = this.#resolveCutLeaf(entryId);
+			const leafId = this.sessionManager.resolveCutLeaf(entryId);
 			// Await inside the `using` scope so the transition stays open until it settles.
 			// Kept tool results may cite `local://N.log`, so the fork carries the spills too.
 			return await this.#branchIntoNewSession("fork", leafId, leafId, {
@@ -15748,7 +15743,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#appendCutCopy(entryId: string, message: AssistantMessage, keepPart: number): string {
 		// The recorded results of the message's calls, in session order.
-		const path = this.sessionManager.getBranch(this.#resolveCutLeaf(entryId));
+		const path = this.sessionManager.getBranch(this.sessionManager.resolveCutLeaf(entryId));
 		const results = new Map<string, ToolResultMessage>();
 		for (const entry of path.slice(path.findIndex(item => item.id === entryId) + 1)) {
 			if (entry.type === "message" && entry.message.role === "toolResult")
@@ -15769,64 +15764,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			leafId = this.sessionManager.appendMessageToBranch(results.get(part.id)!, leafId, {
 				preserveActiveLeaf: false,
 			});
-		}
-		return leafId;
-	}
-
-	/**
-	 * Extend `entryId` through its batch's tool results on the selected branch, never
-	 * beyond the active leaf ({@link fork}, {@link navigateTree} onto a non-user entry).
-	 * Off that branch no answer is authoritative: follow the newest recorded result rather
-	 * than replay answered calls as unanswered. Bookkeeping entries are kept
-	 * only when a later matching result follows them.
-	 */
-	#resolveCutLeaf(entryId: string): string {
-		const answered = new Set<string>();
-		let batch: AssistantMessage | undefined;
-		const path = this.sessionManager.getBranch(entryId);
-		for (let index = path.length - 1; index >= 0; index--) {
-			const entry = path[index];
-			if (isBatchBoundary(entry)) break;
-			if (entry.type !== "message") continue;
-			if (entry.message.role === "toolResult") {
-				answered.add(entry.message.toolCallId);
-				continue;
-			}
-			if (entry.message.role === "assistant") batch = entry.message;
-			break;
-		}
-		const pending = new Set<string>();
-		for (const block of batch?.content ?? []) {
-			if (block.type === "toolCall" && !answered.has(block.id)) pending.add(block.id);
-		}
-
-		if (pending.size === 0) return entryId;
-		const active = this.sessionManager.getBranchView();
-		const onActivePath = active[path.length - 1]?.id === entryId;
-		let index = path.length;
-		let leafId = entryId;
-		let cursor = entryId;
-		while (pending.size > 0) {
-			// The active path, including its leaf, is authoritative: never pick a sibling
-			// answer there. Off it, the newest result beats replaying calls as unanswered.
-			let next: SessionEntry | undefined;
-			if (onActivePath) next = active[index++];
-			else {
-				const children = this.sessionManager.getChildren(cursor);
-				next =
-					children.findLast(
-						child =>
-							child.type === "message" &&
-							child.message.role === "toolResult" &&
-							pending.has(child.message.toolCallId),
-					) ?? (children.length === 1 ? children[0] : undefined);
-			}
-			if (!next) break;
-			if (next.type === "message") {
-				if (next.message.role !== "toolResult" || !pending.delete(next.message.toolCallId)) break;
-				leafId = next.id;
-			} else if (isBatchBoundary(next)) break;
-			cursor = next.id;
 		}
 		return leafId;
 	}
@@ -18665,7 +18602,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * A user request (prompt, user-invoked skill/collab prompt) rewinds past itself: the leaf
 	 * moves to its parent and its draft comes back as `editorText`/`editorImages`. Any other
 	 * entry is kept, extended through its tool-call batch's recorded results
-	 * ({@link #resolveCutLeaf}).
+	 * ({@link SessionManager.resolveCutLeaf}).
 	 *
 	 * @param targetId The entry ID to navigate to
 	 * @param options.summarize Whether user wants to summarize abandoned branch
@@ -18738,7 +18675,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			? targetId
 			: cutMessage
 				? (targetEntry.parentId ?? targetId)
-				: this.#resolveCutLeaf(targetId);
+				: this.sessionManager.resolveCutLeaf(targetId);
 
 		// No-op if already at target — except for a user request, which always
 		// rewinds PAST itself (leaf → parent, text → editor), so a leaf user

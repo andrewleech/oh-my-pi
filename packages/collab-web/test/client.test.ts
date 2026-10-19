@@ -128,6 +128,17 @@ it("sends rewind and resolves the host-provided text and images", async () => {
 	await expect(result).resolves.toEqual({ draft: "unfinished", images: [image], replaceDraft: true });
 });
 
+it("sends rewind to an assistant entry and leaves the draft alone when the host does not replace it", async () => {
+	const { sent } = captureSent();
+	const { client, apply, welcome } = guest(false);
+	welcome(0, false, { rewind: true });
+	const result = client.sendRewind("tool-result-2");
+	const request = sent.find((frame): frame is Extract<GuestFrame, { t: "rewind" }> => frame.t === "rewind");
+	expect(request).toMatchObject({ t: "rewind", entryId: "tool-result-2" });
+	apply({ t: "rewind-result", reqId: request!.reqId, replaceDraft: false });
+	await expect(result).resolves.toEqual({ draft: undefined, images: undefined, replaceDraft: false });
+});
+
 it("rejects rewind when the host does not advertise writable rewind support", async () => {
 	const { client } = guest();
 	await expect(client.sendRewind("prompt-1")).rejects.toThrow("does not support rewind");
