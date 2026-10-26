@@ -283,18 +283,19 @@ describe("CollabSocket send budget", () => {
 		expect(closes).toEqual([]);
 	});
 
-	it("delivers more than 256 lazy snapshot chunks in order before live traffic through a slow transport", async () => {
+	it("delivers live traffic ahead of lazy snapshot chunks through a slow transport", async () => {
 		const { socket, ws, key } = await openSocket({ real: true });
 		let generated = 0;
 		socket.sendBatch(
 			snapshotChunks(300, 1024, () => generated++),
 			7,
 			0,
+			false,
 		);
-		socket.send({ t: "bye", reason: "after snapshot" }, 7);
+		socket.send({ t: "bye", reason: "live" }, 7);
 		await Bun.sleep(30);
-		// A backpressured batch materializes exactly one chunk ahead of what it can send.
-		expect(generated).toBe(1);
+		// The batch stays lazy while the transport is backpressured.
+		expect(generated).toBe(0);
 		await pump(ws, () => ws.sent.length >= 301, 30);
 		const received: CollabFrame[] = [];
 		for (const bytes of ws.sent) {
@@ -302,12 +303,13 @@ describe("CollabSocket send budget", () => {
 			expect(envelope.peerId).toBe(7);
 			received.push(await open(key, envelope.payload));
 		}
+		// The live frame overtakes the snapshot; the chunks stay in order.
+		expect(received[0]).toEqual({ t: "bye", reason: "live" });
 		const snapshot = received.filter(frame => frame.t === "snapshot-chunk");
 		expect(snapshot.flatMap(frame => frame.entries.map(entry => entry.id))).toEqual(
 			Array.from({ length: 300 }, (_, i) => `e${i}`),
 		);
 		expect(snapshot.filter(frame => frame.final)).toEqual([snapshot[299]!]);
-		expect(received.at(-1)).toEqual({ t: "bye", reason: "after snapshot" });
 	});
 
 	it("keeps no flush bookkeeping for sends it refused behind a blocked head", async () => {
