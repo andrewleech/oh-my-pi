@@ -45,6 +45,7 @@ export type {
 export {
 	COLLAB_PROMPT_MESSAGE_TYPE,
 	COLLAB_PROTO,
+	collabProtoFallback,
 	formatCollabLink,
 	generateRoomId,
 	packEnvelope,
