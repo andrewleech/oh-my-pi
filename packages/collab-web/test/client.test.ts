@@ -316,6 +316,53 @@ it("repeats hello after a malformed welcome and ignores its snapshot chunks", ()
 	expect(snap()).toMatchObject({ phase: "live", entries: [FIRST, SECOND] });
 });
 
+describe("hello fallback for v3 hosts", () => {
+	/** A client whose socket opens on connect(), recording every hello it sends. */
+	function openedClient() {
+		const sent: GuestFrame[] = [];
+		vi.spyOn(CollabSocket.prototype, "send").mockImplementation(frame => {
+			sent.push(frame);
+		});
+		vi.spyOn(CollabSocket.prototype, "connect").mockImplementation(function (this: CollabSocket) {
+			this.onOpen?.();
+		});
+		const client = guestClient();
+		clients.push(client);
+		client.connect();
+		const hellos = () => sent.filter((frame): frame is Extract<GuestFrame, { t: "hello" }> => frame.t === "hello");
+		return { client, hellos };
+	}
+	const refusal = (host: number) =>
+		({ t: "error", message: `protocol mismatch: host speaks v${host}, guest sent v${COLLAB_PROTO}` }) as const;
+
+	it("says hello again as v3 when a v3 host refuses v4, then joins", () => {
+		const { client, hellos } = openedClient();
+		client.applyFrameForTest(refusal(3));
+		const [first, second] = hellos();
+		expect(hellos()).toHaveLength(2);
+		expect(first).toMatchObject({ proto: COLLAB_PROTO, name: "tester" });
+		expect(second).toEqual({ ...first!, proto: 3 });
+		expect(client.getSnapshot().phase).not.toBe("ended");
+		client.applyFrameForTest({ ...WELCOME, proto: 3 } as HostFrame);
+		expect(client.getSnapshot().phase).toBe("live");
+	});
+
+	it("ends on a refusal from a host version it does not fall back to", () => {
+		const { client, hellos } = openedClient();
+		client.applyFrameForTest(refusal(2));
+		expect(hellos()).toHaveLength(1);
+		expect(client.getSnapshot().endedReason).toContain("host speaks v2");
+	});
+
+	it("falls back once per connection", () => {
+		const { client, hellos } = openedClient();
+		client.applyFrameForTest(refusal(3));
+		client.applyFrameForTest(refusal(3));
+		expect(hellos()).toHaveLength(2);
+		expect(client.getSnapshot().phase).toBe("ended");
+	});
+});
+
 it("queues overlapping host UI requests until the host ends one or the guest answers", () => {
 	const { sent } = captureSent();
 	const { client, apply, snap } = guest();
