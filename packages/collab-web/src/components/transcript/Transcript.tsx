@@ -15,7 +15,7 @@ import type { ToolRenderHost } from "../../tool-render";
 import { Markdown, StreamingMarkdown } from "./Markdown";
 import { ThinkingBlock } from "./ThinkingBlock";
 import { ToolCard } from "./ToolCard";
-import { isPromptMenuTarget, type PromptMenuTarget, promptMenuTarget } from "./rewind-target";
+import { isPromptMenuTarget, type PromptMenuTarget, promptMenuActions, promptMenuTarget } from "./rewind-target";
 import "./transcript.css";
 
 export interface TranscriptProps {
@@ -34,6 +34,8 @@ export interface TranscriptProps {
 	forkEnabled?: boolean;
 	onRewind?: (entryId: string) => Promise<void>;
 	onFork?: (entryId: string, name: string) => Promise<void>;
+	/** Copies a reference to the entry; read-only, so it is offered regardless of `canRewind` and host activity. */
+	onCopyReference?: (entryId: string) => void;
 }
 
 export function transcriptActionAvailability(
@@ -382,7 +384,10 @@ export function Transcript(props: TranscriptProps): ReactNode {
 	const touchOrigin = useRef<{ x: number; y: number } | null>(null);
 	const lastPointerType = useRef("");
 	const { rewind: rewindEnabled, fork: forkEnabled } = transcriptActionAvailability(props);
-	const actionsEnabled = rewindEnabled || forkEnabled;
+	const copyEnabled = props.onCopyReference !== undefined;
+	const actionsEnabled = rewindEnabled || forkEnabled || copyEnabled;
+	const menuActions =
+		promptMenu === null ? null : promptMenuActions(promptMenu, { rewindEnabled, forkEnabled, copyEnabled });
 	const openPromptMenu = (entryId: string, x: number, y: number): void => {
 		const target = promptMenuTarget(props.entries, entryId);
 		if (target !== null) setPromptMenu({ ...target, x, y });
@@ -606,7 +611,7 @@ export function Transcript(props: TranscriptProps): ReactNode {
 					<div className="tr-shimmer">thinking…</div>
 				</Row>
 			)}
-			{promptMenu !== null && actionsEnabled && (
+			{promptMenu !== null && menuActions !== null && (
 				<div
 					className="tr-prompt-menu"
 					role="menu"
@@ -616,7 +621,7 @@ export function Transcript(props: TranscriptProps): ReactNode {
 						if (event.key === "Escape") setPromptMenu(null);
 					}}
 				>
-					{rewindEnabled && promptMenu.canRewind && (
+					{menuActions.rewind && (
 						<button
 							type="button"
 							role="menuitem"
@@ -628,7 +633,7 @@ export function Transcript(props: TranscriptProps): ReactNode {
 							{promptMenu.kind === "prompt" ? "Rewind to before this prompt" : "Rewind to after this reply"}
 						</button>
 					)}
-					{forkEnabled && (
+					{menuActions.fork && (
 						<button
 							type="button"
 							role="menuitem"
@@ -639,6 +644,18 @@ export function Transcript(props: TranscriptProps): ReactNode {
 							}}
 						>
 							{promptMenu.kind === "prompt" ? "Fork from this prompt" : "Fork after this reply"}
+						</button>
+					)}
+					{menuActions.copyReference && (
+						<button
+							type="button"
+							role="menuitem"
+							onClick={() => {
+								setPromptMenu(null);
+								props.onCopyReference?.(promptMenu.entryId);
+							}}
+						>
+							Copy reference
 						</button>
 					)}
 				</div>
