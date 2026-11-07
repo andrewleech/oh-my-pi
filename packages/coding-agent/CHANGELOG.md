@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `history://current/entry/<id>` reads an entry of the current session with the entries around it, including ones before a compaction, via optional `session`, `leaf`, `before` and `after` query parameters; unlike `history://current/full` it does not need `compaction.experimentalContextManagement`
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed
