@@ -33,6 +33,8 @@ export interface TranscriptProps {
 	forkEnabled?: boolean;
 	onRewind?: (entryId: string) => Promise<void>;
 	onFork?: (entryId: string, name: string) => Promise<void>;
+	onSnapcompactFrom?: (entryId: string) => void;
+	snapcompactPending?: boolean;
 }
 
 export function transcriptActionAvailability(
@@ -378,7 +380,8 @@ export function Transcript(props: TranscriptProps): ReactNode {
 	const touchTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 	const touchOrigin = useRef<{ x: number; y: number } | null>(null);
 	const { rewind: rewindEnabled, fork: forkEnabled } = transcriptActionAvailability(props);
-	const actionsEnabled = rewindEnabled || forkEnabled;
+	const snapcompactEnabled = props.onSnapcompactFrom !== undefined;
+	const actionsEnabled = rewindEnabled || forkEnabled || snapcompactEnabled;
 	const openPromptMenu = (entryId: string, x: number, y: number): void => {
 		setPromptMenu({ entryId, x, y });
 	};
@@ -626,6 +629,19 @@ export function Transcript(props: TranscriptProps): ReactNode {
 							}}
 						>
 							Fork from here
+						</button>
+					)}
+					{snapcompactEnabled && (
+						<button
+							type="button"
+							role="menuitem"
+							disabled={props.snapcompactPending === true}
+							onClick={() => {
+								setPromptMenu(null);
+								props.onSnapcompactFrom?.(promptMenu.entryId);
+							}}
+						>
+							Snapcompact from here
 						</button>
 					)}
 				</div>

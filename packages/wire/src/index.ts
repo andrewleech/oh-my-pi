@@ -435,7 +435,8 @@ export type GuestFrame =
 			file?: TranscriptFileIdentity;
 	  }
 	| { t: "rewind"; reqId: number; entryId: string }
-	| { t: "fork"; reqId: number; entryId: string; name: string };
+	| { t: "fork"; reqId: number; entryId: string; name: string }
+	| { t: "snapcompact-from"; reqId: number; entryId: string };
 
 /** EventBus channels mirrored to guests (task subagent traffic only). */
 export type BusChannel = "task:subagent:progress" | "task:subagent:lifecycle";
@@ -460,6 +461,8 @@ export type HostFrame =
 			leafId?: string | null;
 			/** Guest tree navigation is available on writable links. */
 			rewind?: true;
+			/** The host accepts snapcompact requests from this peer. */
+			snapcompactFrom?: true;
 	  }
 	/**
 	 * Targeted snapshot fragment delivered after `welcome`. Hosts split the
@@ -492,6 +495,7 @@ export type HostFrame =
 	 * `file`: the identity of the file read, absent on an error or a start-over.
 	 */
 	| { t: "transcript"; reqId: number; text: string; newSize: number; error?: string; file?: TranscriptFileIdentity }
+	| { t: "snapcompact-from-result"; reqId: number; error?: string }
 	| { t: "bye"; reason: string }
 	/** `resync`: the host no longer counts this guest as joined; the guest should send `hello` again. */
 	| { t: "error"; message: string; resync?: true };

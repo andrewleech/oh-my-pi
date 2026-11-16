@@ -124,6 +124,29 @@ it("renders both host strings and guest text blocks as user Markdown", () => {
 	expect(countElements(html, ".tr-row--user .tr-md strong")).toBe(1);
 });
 
+it("exposes the prompt menu on user prompts only when Snapcompact is available", () => {
+	const entries: SessionEntry[] = [
+		userEntry("selected-prompt", "Select this prompt"),
+		{
+			type: "custom_message",
+			id: "guest-prompt",
+			parentId: "selected-prompt",
+			timestamp: TIMESTAMP,
+			customType: "collab-prompt",
+			content: "Guest prompt",
+			details: { from: "guest" },
+			display: true,
+		},
+		message("reply", assistant([{ type: "text", text: "Done" }])),
+	];
+
+	const unavailable = render({ entries });
+	const available = render({ entries, onSnapcompactFrom: () => {} });
+
+	expect(countElements(unavailable, '[aria-haspopup="menu"]')).toBe(0);
+	expect(countElements(available, '[aria-haspopup="menu"][tabindex="0"]')).toBe(2);
+});
+
 it("recomputes visible compaction titles from recorded metadata without displaying hidden custom messages", () => {
 	const base = { parentId: null, timestamp: TIMESTAMP };
 	const compact = {

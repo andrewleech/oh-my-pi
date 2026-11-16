@@ -83,6 +83,7 @@ export type CollabFrame =
 			readOnly?: boolean;
 			leafId?: string | null;
 			rewind?: true;
+			snapcompactFrom?: true;
 	  }
 	/**
 	 * Targeted snapshot fragment delivered after `welcome`. Splits a large
@@ -118,6 +119,7 @@ export type CollabFrame =
 			error?: string;
 	  }
 	| { t: "fork-result"; reqId: number; error?: string }
+	| { t: "snapcompact-from-result"; reqId: number; error?: string }
 	| { t: "bye"; reason: string }
 	/** `resync`: the host no longer counts this guest as joined; the guest should send `hello` again. */
 	| { t: "error"; message: string; resync?: true };

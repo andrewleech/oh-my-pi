@@ -78,6 +78,8 @@ export interface GuestSnapshot {
 	/** True when this guest joined through a read-only (view) link. */
 	readOnly: boolean;
 	canRewind: boolean;
+	/** Host supports snapcompact from a selected prompt. */
+	snapcompactFrom: boolean;
 	/** Pending host-side UI request (`ask` select/editor) this guest can answer. */
 	uiRequest: CollabUiRequest | null;
 	/** Capped at 50, newest last. */
@@ -146,6 +148,7 @@ export class GuestClient {
 	readonly #pendingTranscripts = new Map<number, PendingTranscript>();
 	readonly #pendingRewinds = new Map<number, PendingAction<RewindResult>>();
 	readonly #pendingForks = new Map<number, PendingAction<void>>();
+	#pendingSnapcompact: { reqId: number; reject: (error: Error) => void; resolve: () => void } | null = null;
 	#reqSeq = 0;
 	#noticeSeq = 0;
 	#everConnected = false;
@@ -181,6 +184,7 @@ export class GuestClient {
 	#canRewind = false;
 	#hasHostLeaf = false;
 	#hostLeafId: string | null = null;
+	#snapcompactFrom = false;
 	#uiRequest: CollabUiRequest | null = null;
 	#uiRequestQueue: CollabUiRequest[] = [];
 	#notices: readonly Notice[] = [];
@@ -227,6 +231,7 @@ export class GuestClient {
 	}
 
 	close(): void {
+		this.#failSnapcompact("Connection closed");
 		this.#clearWelcomeTimer();
 		this.#clearSnapshotProgressTimer();
 		this.#socket.close();
@@ -308,6 +313,25 @@ export class GuestClient {
 		this.#socket.send({ t: "agent-cmd", cmd, agentId, text });
 	}
 
+	snapcompactFrom(entryId: string): Promise<void> {
+		if (this.#phase !== "live" || this.#readOnly || !this.#snapcompactFrom) {
+			return Promise.reject(new Error("Snapcompact is not available"));
+		}
+		if (this.#pendingSnapcompact !== null) return Promise.reject(new Error("Snapcompact is already pending"));
+		const reqId = ++this.#reqSeq;
+		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		this.#pendingSnapcompact = { reqId, resolve, reject };
+		this.#socket.send({ t: "snapcompact-from", reqId, entryId });
+		return promise;
+	}
+
+	#failSnapcompact(message: string): void {
+		const pending = this.#pendingSnapcompact;
+		if (pending === null) return;
+		this.#pendingSnapcompact = null;
+		pending.reject(new Error(`${message}; snapcompact result is unknown`));
+	}
+
 	/**
 	 * Incremental subagent-transcript read. Resolves a {@link TranscriptResult}
 	 * (`rows` or terminal `error`), or `null` on transient failure (10s timeout,
@@ -354,6 +378,7 @@ export class GuestClient {
 			this.#end(message);
 			return;
 		}
+		this.#failSnapcompact("Host dropped this guest before snapcompact completed");
 		this.#clearSnapshotProgressTimer();
 		this.#pendingSnapshot = null;
 		// The host may have run a rewind or fork before it dropped this guest, and its result is gone.
@@ -376,6 +401,7 @@ export class GuestClient {
 	}
 
 	#handleClose(reason: string, willReconnect: boolean): void {
+		this.#failSnapcompact("Connection lost before snapcompact completed");
 		this.#clearSnapshotProgressTimer();
 		this.#failPendingActions("connection lost; try again");
 		if (this.#phase === "ended") return;
@@ -395,6 +421,7 @@ export class GuestClient {
 		if (this.#phase === "ended") return;
 		this.#clearWelcomeTimer();
 		this.#clearSnapshotProgressTimer();
+		this.#failSnapcompact(reason);
 		this.#phase = "ended";
 		this.#endedReason = reason;
 		this.#pendingSnapshot = null;
@@ -496,6 +523,7 @@ export class GuestClient {
 				this.#working = working;
 				this.#compactionRecord = undefined;
 				this.#readOnly = frame.readOnly === true;
+				this.#snapcompactFrom = frame.snapcompactFrom === true;
 				this.#clearUiRequests();
 				this.#welcomed = true;
 				this.#clearWelcomeTimer();
@@ -632,6 +660,15 @@ export class GuestClient {
 				clearTimeout(pending.timer);
 				if (frame.error !== undefined) pending.reject(new Error(frame.error));
 				else pending.resolve();
+				break;
+			}
+			case "snapcompact-from-result": {
+				const pending = this.#pendingSnapcompact;
+				if (pending?.reqId === frame.reqId) {
+					this.#pendingSnapcompact = null;
+					if (frame.error !== undefined) pending.reject(new Error(frame.error));
+					else pending.resolve();
+				}
 				break;
 			}
 			case "bye":
@@ -854,6 +891,7 @@ export class GuestClient {
 			working: this.#working,
 			readOnly: this.#readOnly,
 			canRewind: this.#canRewind,
+			snapcompactFrom: this.#snapcompactFrom,
 			uiRequest: this.#uiRequest,
 			notices: this.#notices,
 			loading: this.#pendingSnapshot && {
