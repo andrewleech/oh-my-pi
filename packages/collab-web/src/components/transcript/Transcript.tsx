@@ -22,6 +22,8 @@ export interface TranscriptProps {
 	host?: ToolRenderHost;
 	/** Main connection phase; absent for the agent drawer's compact transcript. */
 	phase?: ConnectionPhase;
+	onSnapcompactFrom?: (entryId: string) => void;
+	snapcompactPending?: boolean;
 }
 
 interface ScrollGeometry {
@@ -153,16 +155,132 @@ function AssistantBody({
 	);
 }
 
+function PromptActions({
+	entryId,
+	onSnapcompactFrom,
+	pending,
+	children,
+}: {
+	entryId: string;
+	onSnapcompactFrom: (entryId: string) => void;
+	pending: boolean;
+	children: ReactNode;
+}): ReactNode {
+	const [open, setOpen] = useState(false);
+	const root = useRef<HTMLDivElement | null>(null);
+	const timer = useRef<number | null>(null);
+	const start = useRef<{ x: number; y: number } | null>(null);
+	const cancel = (): void => {
+		if (timer.current !== null) window.clearTimeout(timer.current);
+		timer.current = null;
+		start.current = null;
+	};
+	useEffect(
+		() => () => {
+			if (timer.current !== null) window.clearTimeout(timer.current);
+		},
+		[],
+	);
+	useEffect(() => {
+		if (pending) setOpen(false);
+	}, [pending]);
+	useEffect(() => {
+		if (!open) return;
+		const onPointerDown = (event: PointerEvent): void => {
+			if (!root.current?.contains(event.target as Node)) setOpen(false);
+		};
+		const onKeyDown = (event: KeyboardEvent): void => {
+			if (event.key !== "Escape") return;
+			if (root.current?.contains(document.activeElement)) root.current.focus();
+			setOpen(false);
+		};
+		document.addEventListener("pointerdown", onPointerDown);
+		document.addEventListener("keydown", onKeyDown);
+		return () => {
+			document.removeEventListener("pointerdown", onPointerDown);
+			document.removeEventListener("keydown", onKeyDown);
+		};
+	}, [open]);
+
+	return (
+		<div
+			ref={root}
+			className="tr-prompt-actions"
+			tabIndex={0}
+			aria-label="Prompt actions"
+			onContextMenu={event => {
+				if (pending || (event.target as Element).closest("a, button, input")) return;
+				event.preventDefault();
+				cancel();
+				setOpen(true);
+			}}
+			onKeyDown={event => {
+				if (
+					!pending &&
+					event.target === event.currentTarget &&
+					(event.key === "ContextMenu" || (event.shiftKey && event.key === "F10"))
+				) {
+					event.preventDefault();
+					setOpen(true);
+				}
+			}}
+			onBlur={event => {
+				if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+			}}
+			onPointerDown={event => {
+				if (event.pointerType !== "touch" || pending || (event.target as Element).closest("a, button, input"))
+					return;
+				cancel();
+				start.current = { x: event.clientX, y: event.clientY };
+				timer.current = window.setTimeout(() => {
+					timer.current = null;
+					start.current = null;
+					setOpen(true);
+				}, 600);
+			}}
+			onPointerMove={event => {
+				if (start.current && Math.hypot(event.clientX - start.current.x, event.clientY - start.current.y) > 10)
+					cancel();
+			}}
+			onPointerUp={cancel}
+			onPointerCancel={cancel}
+		>
+			{children}
+			{open && (
+				<div className="tr-prompt-menu">
+					<button
+						type="button"
+						onClick={() => {
+							setOpen(false);
+							onSnapcompactFrom(entryId);
+						}}
+					>
+						Snapcompact from here
+					</button>
+				</div>
+			)}
+		</div>
+	);
+}
+
 interface EntryRowProps {
 	entry: SessionEntry;
 	results: ReadonlyMap<string, ToolResultMessage>;
 	active: ReadonlyMap<string, ActiveTool>;
 	host?: ToolRenderHost;
+	onSnapcompactFrom?: (entryId: string) => void;
+	snapcompactPending?: boolean;
 }
 
 /** Re-render only when the entry itself or one of its tool pairings changed. */
 function entryRowEqual(prev: EntryRowProps, next: EntryRowProps): boolean {
-	if (prev.entry !== next.entry || prev.host !== next.host) return false;
+	if (
+		prev.entry !== next.entry ||
+		prev.host !== next.host ||
+		prev.onSnapcompactFrom !== next.onSnapcompactFrom ||
+		prev.snapcompactPending !== next.snapcompactPending
+	)
+		return false;
 	const e = next.entry;
 	if (e.type !== "message" || e.message.role !== "assistant") return true;
 	for (const block of e.message.content) {
@@ -173,7 +291,14 @@ function entryRowEqual(prev: EntryRowProps, next: EntryRowProps): boolean {
 	return true;
 }
 
-const EntryRow = memo(function EntryRow({ entry, results, active, host }: EntryRowProps): ReactNode {
+const EntryRow = memo(function EntryRow({
+	entry,
+	results,
+	active,
+	host,
+	onSnapcompactFrom,
+	snapcompactPending,
+}: EntryRowProps): ReactNode {
 	const compaction = compactionEntryLabel(entry, portableCompactionSymbols);
 	if (compaction && !(entry.type === "custom_message" && entry.customType === "handoff")) {
 		if (entry.type === "custom_message" && !entry.display) return null;
@@ -195,12 +320,24 @@ const EntryRow = memo(function EntryRow({ entry, results, active, host }: EntryR
 		case "message": {
 			const msg = entry.message;
 			switch (msg.role) {
-				case "user":
-					return (
+				case "user": {
+					const row = (
 						<Row kind="user" gutter="host" title={entry.timestamp}>
 							<MsgContent content={msg.content} />
 						</Row>
 					);
+					return onSnapcompactFrom ? (
+						<PromptActions
+							entryId={entry.id}
+							onSnapcompactFrom={onSnapcompactFrom}
+							pending={snapcompactPending === true}
+						>
+							{row}
+						</PromptActions>
+					) : (
+						row
+					);
+				}
 				case "assistant":
 					return (
 						<Row kind="assistant" gutter="agent" title={entry.timestamp}>
@@ -221,10 +358,21 @@ const EntryRow = memo(function EntryRow({ entry, results, active, host }: EntryR
 					typeof (details as Record<string, unknown>).from === "string"
 						? ((details as Record<string, unknown>).from as string)
 						: "guest";
-				return (
+				const row = (
 					<Row kind="user" gutter={<span className="tr-badge">{from}</span>} title={entry.timestamp}>
 						<MsgContent content={entry.content} />
 					</Row>
+				);
+				return onSnapcompactFrom ? (
+					<PromptActions
+						entryId={entry.id}
+						onSnapcompactFrom={onSnapcompactFrom}
+						pending={snapcompactPending === true}
+					>
+						{row}
+					</PromptActions>
+				) : (
+					row
 				);
 			}
 			if (!entry.display) return null;
@@ -271,7 +419,18 @@ const WINDOW = 100;
 const EARLIER_TRIGGER_PX = 200;
 
 export function Transcript(props: TranscriptProps): ReactNode {
-	const { entries, stream, streamDone, activeTools, working, compact, host, phase } = props;
+	const {
+		entries,
+		stream,
+		streamDone,
+		activeTools,
+		working,
+		compact,
+		host,
+		phase,
+		onSnapcompactFrom,
+		snapcompactPending,
+	} = props;
 
 	// null follows the tail. A number pins the first mounted entry while the
 	// reader is scrolled away from the bottom, so appended entries never
@@ -393,7 +552,15 @@ export function Transcript(props: TranscriptProps): ReactNode {
 				</button>
 			)}
 			{visible.map(entry => (
-				<EntryRow key={entry.id} entry={entry} results={results} active={activeTools} host={host} />
+				<EntryRow
+					key={entry.id}
+					entry={entry}
+					results={results}
+					active={activeTools}
+					host={host}
+					onSnapcompactFrom={onSnapcompactFrom}
+					snapcompactPending={snapcompactPending}
+				/>
 			))}
 			{stream !== null && (
 				<Row kind="assistant" gutter="agent">

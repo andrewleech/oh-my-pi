@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Collab hosts accept a Snapcompact-from-here request from a writable guest, archiving the selected prompt through the active leaf while earlier messages leave the model context
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed

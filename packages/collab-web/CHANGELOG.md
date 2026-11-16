@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Web guests with write access can choose "Snapcompact from here" on a prompt in the transcript when the host supports it
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed

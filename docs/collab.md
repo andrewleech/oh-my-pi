@@ -138,6 +138,9 @@ Guests with a full link can:
 - interrupt the agent (Esc),
 - use [Agent Hub](./agent-hub.md) against the host's subagents: live table and progress, chat (steers the host's subagent), kill, revive, and transcript viewing (fetched from the host on demand).
 - answer host interactive `select` and `editor` requests. The host broadcasts each pending request only to writable guests; the first submitted or cancelled response settles it and dismisses the other presentations.
+- use Snapcompact from here on a user prompt in the web transcript when the host advertises support.
+
+Snapcompact from here keeps the same session and archives the selected prompt through the active leaf captured for the operation. Earlier messages and any older archive are excluded from the new archive and from the active model context, including after reload. Original journal entries can remain on disk. The host rejects requests from read-only guests, while busy, or when the selected prompt is not on the active branch.
 
 Guests with a view-only link can read everything live — back-transcript, streaming text, tool cards, subagent transcripts — but the host rejects prompting, interrupting, and agent control from them.
 
@@ -199,6 +202,7 @@ Hub topology — the host is authoritative, guests never peer:
 5. `bus` frames — mirrored task-subagent lifecycle/progress EventBus traffic, republished on the guest's local bus so the subagent HUD and status-line count work natively.
 6. `agents` frames — agent-registry snapshots feeding a guest-local registry, so the Agent Hub table renders host subagents.
 7. `ui-request` / `ui-request-end` frames — host select/editor prompts presented to full-control guests and dismissed everywhere once settled. Guests answer with `ui-response`.
+8. A writable host may advertise `snapcompactFrom: true` in `welcome`. A guest requests the action with `{ t: "snapcompact-from", reqId, entryId }`; the host replies to that guest with `{ t: "snapcompact-from-result", reqId, error? }`. Guests must not offer the action when the capability is absent.
 
 An open plan review is one such prompt. Writers see the plan text and the host's enabled choices, including Refine when there is feedback. Approving uses the tier selected on the host; edits in the review and tier changes replace the pending request. Save writes the plan under its default file name on the host and leaves the review open. The first decision from a writer, the terminal or an extension wins. View-only guests do not receive the prompt.
 

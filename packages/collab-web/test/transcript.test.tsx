@@ -1,4 +1,5 @@
 import { expect, it } from "bun:test";
+import type { SessionEntry } from "@oh-my-pi/pi-wire";
 import { renderToStaticMarkup } from "react-dom/server";
 import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE } from "../../coding-agent/src/session/compaction/labels";
 import { SHAKE_DELTA_TYPE } from "../../coding-agent/src/session/compaction/types";
@@ -61,6 +62,29 @@ it("renders both host strings and guest text blocks as user Markdown", () => {
 	});
 	expect(countElements(html, ".tr-row--user .tr-md code")).toBe(1);
 	expect(countElements(html, ".tr-row--user .tr-md strong")).toBe(1);
+});
+
+it("offers prompt actions on user prompts only when the host supports them", () => {
+	const entries: SessionEntry[] = [
+		userEntry("selected-prompt", "Select this prompt"),
+		{
+			type: "custom_message",
+			id: "guest-prompt",
+			parentId: "selected-prompt",
+			timestamp: TIMESTAMP,
+			customType: "collab-prompt",
+			content: "Guest prompt",
+			details: { from: "guest" },
+			display: true,
+		},
+		message("reply", assistant([{ type: "text", text: "Done" }])),
+	];
+
+	const unavailable = render({ entries });
+	const available = render({ entries, onSnapcompactFrom: () => {} });
+
+	expect(countElements(unavailable, '[aria-label="Prompt actions"]')).toBe(0);
+	expect(countElements(available, '[aria-label="Prompt actions"][tabindex="0"]')).toBe(2);
 });
 
 it("recomputes visible compaction titles from recorded metadata without displaying hidden custom messages", () => {

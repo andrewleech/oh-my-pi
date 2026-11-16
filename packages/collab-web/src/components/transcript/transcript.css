@@ -57,6 +57,36 @@
 	box-shadow: var(--shadow-card);
 }
 
+.tr-prompt-actions {
+	position: relative;
+}
+
+.tr-prompt-actions:focus-visible {
+	outline: 2px solid var(--fg-muted);
+	outline-offset: -2px;
+}
+
+.tr-prompt-menu {
+	position: absolute;
+	right: 12px;
+	top: 100%;
+	z-index: 5;
+}
+
+.tr-prompt-menu button {
+	padding: 8px 12px;
+	border: 1px solid var(--fg-muted);
+	border-radius: 6px;
+	background: var(--bg-raised);
+	color: var(--fg);
+	cursor: pointer;
+}
+
+.tr-snapcompact-status {
+	padding: 6px 12px;
+	color: var(--fg-muted);
+}
+
 .tr-body {
 	min-width: 0;
 	display: flex;

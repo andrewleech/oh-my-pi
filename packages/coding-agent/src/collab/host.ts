@@ -310,6 +310,7 @@ export class CollabHost {
 	 */
 	#uiReqSeq = 0;
 	#pendingUi = new Map<number, PendingCollabUiRequest>();
+	#snapcompactInProgress = false;
 	#lastStateJson = "";
 	#stateDebounce: Timer | null = null;
 	/** An end edge was seen whose settled snapshot has not gone out yet; see `#scheduleStateBroadcast`. */
@@ -877,7 +878,9 @@ export class CollabHost {
 
 	#sendSuppressed(frame: CollabFrame | EncodedFrame): boolean {
 		return (
-			this.ending || (!this.#sessionStillCurrent() && (typeof frame === "string" || frame.t !== "ui-request-end"))
+			this.ending ||
+			(!this.#sessionStillCurrent() &&
+				(typeof frame === "string" || (frame.t !== "ui-request-end" && frame.t !== "snapcompact-from-result")))
 		);
 	}
 
@@ -935,6 +938,10 @@ export class CollabHost {
 		// another session. The response handler owns that bounded deferral.
 		if (frame.t === "ui-response") {
 			this.#handleUiResponse(frame.reqId, frame.value, fromPeer);
+			return;
+		}
+		if (frame.t === "snapcompact-from") {
+			void this.#handleSnapcompactFrom(frame.reqId, frame.entryId, fromPeer);
 			return;
 		}
 		// Inbound frames act on the mirrored session (join snapshots, prompts,
@@ -1047,6 +1054,7 @@ export class CollabHost {
 			agents: this.#snapshotAgents(),
 			entryCount: snapshotEntries.json.length,
 			readOnly: canWrite ? undefined : true,
+			snapcompactFrom: canWrite ? true : undefined,
 		});
 		// Welcome, chunks and replayed asks are one queue entry: up to
 		// MAX_PENDING_UI_REQUESTS asks would exceed the peer's share on their own.
@@ -1253,6 +1261,59 @@ export class CollabHost {
 			pending.settle({ kind: "unavailable" });
 		} finally {
 			pending.responsePending = false;
+		}
+	}
+
+	async #handleSnapcompactFrom(reqId: number, entryId: string, fromPeer: number): Promise<void> {
+		const peer = this.#peers.get(fromPeer);
+		const reply = (error?: string): void => {
+			if (this.#peers.get(fromPeer) === peer) {
+				this.#send({ t: "snapcompact-from-result", reqId, error }, fromPeer);
+			}
+		};
+		if (!peer?.canWrite) {
+			reply("Snapcompact is disabled on a read-only link");
+			return;
+		}
+		const session = this.#ctx.session;
+		if (!this.#guestTrafficAllowed() || !this.#guestActionsReady()) {
+			reply("Host is not ready");
+			return;
+		}
+		if (
+			this.#snapcompactInProgress ||
+			session.isStreaming ||
+			session.isCompacting ||
+			session.isAborting ||
+			session.isSessionTransitioning ||
+			session.isRetrying
+		) {
+			reply("Session is busy");
+			return;
+		}
+		if (
+			typeof entryId !== "string" ||
+			!this.#ctx.sessionManager.getBranchView().some(entry => entry.id === entryId)
+		) {
+			reply("Entry is not on the active branch");
+			return;
+		}
+		this.#snapcompactInProgress = true;
+		try {
+			await session.snapcompactFrom(entryId);
+			if (this.#guestTrafficAllowed()) {
+				this.#ctx.lastAssistantUsage = undefined;
+				this.#ctx.rebuildChatFromMessages();
+				// Rebuilding resets the transcript's emission ledger.
+				this.#ctx.shell.host?.replayHistory({ preserveDock: true });
+				this.#ctx.statusLine.refresh();
+				this.#scheduleStateBroadcast();
+			}
+			reply();
+		} catch (error) {
+			reply(error instanceof Error ? error.message : String(error));
+		} finally {
+			this.#snapcompactInProgress = false;
 		}
 	}
 

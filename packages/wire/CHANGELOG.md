@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `snapcompact-from` and `snapcompact-from-result` frames, and a `snapcompactFrom` capability flag on `welcome`
+
 ## [19.8.7] - 2026-12-21
 
 ### Added
