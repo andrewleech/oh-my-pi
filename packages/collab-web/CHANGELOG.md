@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Hid the host's collab join notice in the web guest.
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed
