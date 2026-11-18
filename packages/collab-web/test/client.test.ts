@@ -381,6 +381,19 @@ it("queues overlapping host UI requests until the host ends one or the guest ans
 	expect(snap().uiRequest).toBeNull();
 });
 
+it("does not restore a settled replay after a multi-chunk welcome or resync", () => {
+	const { welcome, chunk, apply, snap } = guest(false);
+	for (let i = 0; i < 2; i++) {
+		welcome(2);
+		apply({ t: "ui-request", request: { reqId: i + 1, kind: "editor", title: "Ask" } });
+		apply({ t: "ui-request-end", reqId: i + 1 });
+		chunk([FIRST], false);
+		chunk([SECOND]);
+		expect(snap().uiRequest).toBeNull();
+		expect(snap().entries).toEqual([FIRST, SECOND]);
+	}
+});
+
 it("reuses published entries on non-entry frames but not when a new entry lands", () => {
 	const { snap, apply, entry } = guest();
 	const before = snap();

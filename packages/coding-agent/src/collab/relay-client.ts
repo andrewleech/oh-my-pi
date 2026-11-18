@@ -99,6 +99,8 @@ interface PendingSend {
 	lazy: boolean;
 	/** Whether the welcome frame has been sent. */
 	started?: boolean;
+	/** Frames at the start of a snapshot that must precede later regular traffic. */
+	prefixRemaining?: number;
 	/** Carries no replica state (notice mirrors, `state`, `agents`), so it is dropped under pressure. */
 	advisory: boolean;
 	cancelled: boolean;
@@ -335,6 +337,7 @@ export class CollabSocket {
 		targetPeer: number,
 		retainedBytes: number,
 		supersede = true,
+		prefix = 1,
 	): boolean {
 		if (this.#closed) return false;
 		return this.#enqueueSend({
@@ -342,6 +345,7 @@ export class CollabSocket {
 			targetPeer,
 			bytes: retainedBytes,
 			lazy: supersede,
+			prefixRemaining: supersede ? prefix : 0,
 			advisory: false,
 			cancelled: false,
 			eager: false,
@@ -436,13 +440,13 @@ export class CollabSocket {
 			}
 			// Decided against the queue the supersede would leave, so a refused batch
 			// keeps the peer's queued one instead of leaving it with neither.
-			if (!this.#fits(entry.bytes, false, superseded)) return this.#refuse(entry);
+			if (!this.#fits(entry, false, superseded)) return this.#refuse(entry);
 			if (superseded) this.#discardWhere(superseded);
 		}
-		if (!this.#fits(entry.bytes, true)) {
+		if (!this.#fits(entry, true)) {
 			if (entry.advisory) return this.#refuse(entry);
 			this.#discardWhere(pending => pending.advisory);
-			while (!this.#fits(entry.bytes, true)) {
+			while (!this.#fits(entry, true)) {
 				if (this.#shedHeaviestPeer()) continue;
 				this.#failOverload();
 				return this.#refuse(entry);
@@ -460,20 +464,30 @@ export class CollabSocket {
 	}
 
 	/**
-	 * Whether {@link bytes} more fits after the selected entries are excluded.
-	 * One draining entry is not charged, so a large snapshot can drain.
+	 * Whether the entry fits after the selected entries are excluded. Reserve the
+	 * waiver for one snapshot when present, including an incoming snapshot.
 	 */
-	#fits(bytes: number, withAdvisories: boolean, without?: (pending: PendingSend) => boolean): boolean {
-		let count = 0;
+	#fits(entry: PendingSend, withAdvisories: boolean, without?: (pending: PendingSend) => boolean): boolean {
+		const eligible = this.#pendingSends.filter(pending => (withAdvisories || !pending.advisory) && !without?.(pending));
+		return this.#chargedBytes(eligible, entry) <= MAX_PENDING_SEND_BYTES;
+	}
+
+	/**
+	 * What the queue holds, plus {@link entry}, less the one waived entry: a welcome
+	 * already draining, else any queued welcome, else the incoming welcome, else the
+	 * first entry. Draining entries rotate through the queue, so the waiver follows
+	 * the welcome rather than the queue's position.
+	 */
+	#chargedBytes(eligible: PendingSend[], entry: PendingSend): number {
+		const waived =
+			eligible.find(pending => pending.lazy && pending.started) ??
+			eligible.find(pending => pending.lazy) ??
+			(entry.lazy ? entry : (eligible[0] ?? entry));
 		let charged = 0;
-		const waived = this.#pendingSends.find(pending => pending.lazy && pending.started && !without?.(pending))
-			?? this.#pendingSends[0];
-		for (const pending of this.#pendingSends) {
-			if ((!withAdvisories && pending.advisory) || without?.(pending)) continue;
-			count++;
+		for (const pending of [...eligible, entry]) {
 			if (pending !== waived) charged += pending.bytes + PENDING_SEND_OVERHEAD_BYTES;
 		}
-		return count === 0 || charged + bytes + PENDING_SEND_OVERHEAD_BYTES <= MAX_PENDING_SEND_BYTES;
+		return charged;
 	}
 
 	#pendingForPeer(peerId: number, without?: (pending: PendingSend) => boolean): number {
@@ -560,14 +574,14 @@ export class CollabSocket {
 			});
 	}
 
-	/** Order each welcome before later live traffic, then share capacity with snapshots. */
+	/** Order each snapshot's prefix before later live traffic, then share capacity. */
 	#nextPending(): PendingSend | undefined {
 		const regular = this.#pendingSends.find(pending => pending.eager);
-		let welcome: PendingSend | undefined;
+		let prefix: PendingSend | undefined;
 		for (const pending of this.#pendingSends) {
-			if (pending.snapshot && !pending.started && (!welcome || pending.seq < welcome.seq)) welcome = pending;
+			if ((pending.prefixRemaining ?? 0) > 0 && (!prefix || pending.seq < prefix.seq)) prefix = pending;
 		}
-		if (welcome && (!regular || welcome.seq < regular.seq)) return welcome;
+		if (prefix && (!regular || prefix.seq < regular.seq)) return prefix;
 		const batch = this.#pendingSends.find(pending => !pending.eager && (!regular || pending.seq < regular.seq));
 		if (!regular || !batch) return regular ?? batch;
 		if (batch.lazy && !batch.started) return batch;
@@ -617,6 +631,7 @@ export class CollabSocket {
 			if (outcome === "stop") return;
 			if (outcome === "sent" && !pending.cancelled) {
 				pending.started = true;
+				if (pending.prefixRemaining) pending.prefixRemaining--;
 				pending.preparedEnvelope = undefined;
 				if (pending.eager) {
 					this.#regularBytesSinceBatch += envelope.byteLength;
