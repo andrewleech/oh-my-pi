@@ -9,6 +9,7 @@ import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-ind
 import { findSessionFiles } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { tryAcquireSessionLease } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	lastSessionTransfer,
 	markSessionMoved,
@@ -17,6 +18,7 @@ import {
 	type SessionTransferErrorCode,
 	unpackSession,
 } from "@oh-my-pi/pi-coding-agent/session/session-transfer";
+import { reserveSession } from "@oh-my-pi/pi-coding-agent/session/transfer-reservation";
 import { getBlobsDir, getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import { readArchiveEntries, writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { makeAssistantMessage } from "./session-manager/helpers";
@@ -413,6 +415,181 @@ describe("omp session strict transfer", () => {
 			expect(packed.children).toBe(0);
 			expect(packed.skippedSymlinks).toEqual([]);
 			expect(packed.externalReferences).toEqual([]);
+		});
+	});
+
+	describe("entries the session manager normalises on open", () => {
+		/** A copy of `archive` whose assistant messages lack the usage fields `SessionManager` completes on load. */
+		async function withIncompleteUsage(archive: string, target: string): Promise<void> {
+			const members = await readArchiveEntries({ path: archive, format: "tar" });
+			const lines = TEXT_DECODER.decode(members.get("session.jsonl"))
+				.split("\n")
+				.map(line => {
+					if (!line.includes('"role":"assistant"')) return line;
+					const entry = JSON.parse(line);
+					delete entry.message.usage.cost;
+					delete entry.message.usage.totalTokens;
+					return JSON.stringify(entry);
+				});
+			members.set("session.jsonl", TEXT_ENCODER.encode(lines.join("\n")));
+			await writeArchive(target, "tar", members);
+		}
+
+		it("treats a completed local copy as a prefix of an archive that still has incomplete usage", async () => {
+			const { file } = await sessionOnA();
+			await copyToB(file);
+			await appendTurn(file, "second");
+			const out = path.join(root, "out.tar");
+			await packSession(file, out);
+			const incomplete = path.join(root, "incomplete.tar");
+			await withIncompleteUsage(out, incomplete);
+			setAgentDir(agentB);
+
+			const result = await unpackSession(incomplete, { cwd: cwdB, strict: true, allowPrefixReplace: true });
+
+			expect(result.mode).toBe("replaced");
+			expect(userTexts(await loadEntriesFromFile(result.sessionFile))).toEqual(["first", "second"]);
+		});
+
+		it("replays a retry and accepts the session coming back after the destination rewrote it", async () => {
+			const { file, id } = await sessionOnA();
+			const out = path.join(root, "out.tar");
+			await packSession(file, out, { operationId: "op-1" });
+			await markSessionMoved(file, "host-b", { operationId: "op-1" });
+			const incomplete = path.join(root, "incomplete.tar");
+			await withIncompleteUsage(out, incomplete);
+
+			setAgentDir(agentB);
+			const onB = await unpackSession(incomplete, { cwd: cwdB, strict: true, operationId: "op-1" });
+			const retry = await unpackSession(incomplete, { cwd: cwdB, strict: true, operationId: "op-1" });
+			expect(retry).toEqual({ sessionFile: onB.sessionFile, id, mode: "replayed" });
+
+			await appendTurn(onB.sessionFile, "work on b");
+			const back = path.join(root, "back.tar");
+			await packSession(onB.sessionFile, back, { operationId: "op-2" });
+			setAgentDir(agentA);
+			const returned = await unpackSession(back, { cwd: cwdA, strict: true, operationId: "op-2" });
+			expect(returned.mode).toBe("replaced");
+			expect(userTexts(await loadEntriesFromFile(returned.sessionFile))).toEqual(["first", "work on b"]);
+		});
+	});
+
+	describe("reservation holder named only by operationId", () => {
+		it("lets unpack open the session its operation reserved, and still refuses another operation", async () => {
+			const { file, id } = await sessionOnA();
+			const out = path.join(root, "out.tar");
+			await packSession(file, out);
+			setAgentDir(agentB);
+			reserveSession(id, "op-1", "destination");
+
+			const placed = await unpackSession(out, { cwd: cwdB, strict: true, operationId: "op-1" });
+			expect(placed.mode).toBe("created");
+			await expectTransferError(unpackSession(out, { cwd: cwdB, strict: true, operationId: "op-2" }), "reserved");
+		});
+
+		it("lets markSessionMoved open the session its operation reserved, and still refuses another operation", async () => {
+			const { file, id } = await sessionOnA();
+			reserveSession(id, "op-1", "source");
+
+			await markSessionMoved(file, "host-b", { operationId: "op-1" });
+			expect(lastSessionTransfer(await loadEntriesFromFile(file))).toEqual({
+				kind: "departed",
+				to: "host-b",
+				operationId: "op-1",
+			});
+			await expectTransferError(markSessionMoved(file, "host-c", { operationId: "op-2" }), "reserved");
+		});
+	});
+
+	describe("copies owned by another process", () => {
+		it("refuses to replace one, before writing any blob", async () => {
+			const { file, id } = await sessionOnA();
+			const onB = await copyToB(file);
+			await appendTurn(file, "second", 9);
+			const out = path.join(root, "out.tar");
+			await packSession(file, out);
+			const incomingBlobs = await blobNames(out);
+			expect(incomingBlobs.length).toBeGreaterThan(0);
+			setAgentDir(agentB);
+			const bBefore = await Bun.file(onB).text();
+			const held = tryAcquireSessionLease(id);
+			expect(held).not.toBeNull();
+
+			try {
+				await expectTransferError(
+					unpackSession(out, { cwd: cwdB, strict: true, allowPrefixReplace: true }),
+					"live-owner",
+				);
+			} finally {
+				held?.release();
+			}
+
+			expect(await Bun.file(onB).text()).toBe(bBefore);
+			const blobs = new BlobStore(getBlobsDir());
+			for (const hash of incomingBlobs) expect(await blobs.has(hash)).toBe(false);
+			const result = await unpackSession(out, { cwd: cwdB, strict: true, allowPrefixReplace: true });
+			expect(result.mode).toBe("replaced");
+		});
+
+		it("still reports a replay while the session runs", async () => {
+			const { file, id } = await sessionOnA();
+			const out = path.join(root, "out.tar");
+			await packSession(file, out);
+			setAgentDir(agentB);
+			const placed = await unpackSession(out, { cwd: cwdB, strict: true, operationId: "op-1" });
+			const held = tryAcquireSessionLease(id);
+			expect(held).not.toBeNull();
+
+			try {
+				const replay = await unpackSession(out, { cwd: cwdB, strict: true, operationId: "op-1" });
+				expect(replay.mode).toBe("replayed");
+				expect(replay.sessionFile).toBe(placed.sessionFile);
+			} finally {
+				held?.release();
+			}
+		});
+	});
+
+	describe("backups left by an earlier unpack", () => {
+		it("are removed on replay when they lose nothing, and kept when they hold anything else", async () => {
+			const { file } = await sessionOnA();
+			const out = path.join(root, "out.tar");
+			await packSession(file, out);
+			setAgentDir(agentB);
+			const placed = await unpackSession(out, { cwd: cwdB, strict: true, operationId: "op-1" });
+			const stem = placed.sessionFile.slice(0, -".jsonl".length);
+			const prefixBackup = `${placed.sessionFile}.unpack-aaa111.bak`;
+			const prefixArtifacts = `${stem}.unpack-aaa111.bak`;
+			await fsp.copyFile(file, prefixBackup);
+			await Bun.write(path.join(prefixArtifacts, "1.bash.log"), "old output");
+			const divergedBackup = `${placed.sessionFile}.unpack-bbb222.bak`;
+			await Bun.write(divergedBackup, (await Bun.file(file).text()).replace('"first"', '"edited"'));
+			const unrelated = path.join(path.dirname(placed.sessionFile), "20250101T000000_other.jsonl.unpack-ccc333.bak");
+			await Bun.write(unrelated, "not a session");
+
+			const replay = await unpackSession(out, { cwd: cwdB, strict: true, operationId: "op-1" });
+
+			expect(replay.mode).toBe("replayed");
+			expect(fs.existsSync(prefixBackup)).toBe(false);
+			expect(fs.existsSync(prefixArtifacts)).toBe(false);
+			expect(fs.existsSync(divergedBackup)).toBe(true);
+			expect(fs.existsSync(unrelated)).toBe(true);
+		});
+
+		it("are removed by a later successful unpack", async () => {
+			const { file, id } = await sessionOnA();
+			const out = path.join(root, "out.tar");
+			await packSession(file, out);
+			setAgentDir(agentB);
+			const bucket = SessionManager.getDefaultSessionDir(cwdB);
+			const leftover = path.join(bucket, `20250101T000000_${id}.jsonl.unpack-aaa111.bak`);
+			await fsp.mkdir(bucket, { recursive: true });
+			await fsp.copyFile(file, leftover);
+
+			const result = await unpackSession(out, { cwd: cwdB, strict: true });
+
+			expect(result.mode).toBe("created");
+			expect(fs.existsSync(leftover)).toBe(false);
 		});
 	});
 });

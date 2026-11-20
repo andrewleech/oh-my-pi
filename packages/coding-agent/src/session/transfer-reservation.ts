@@ -35,10 +35,10 @@ const ROLES: readonly TransferReservationRole[] = ["source", "destination"];
 
 const ambientOperation = new AsyncLocalStorage<string>();
 
-/** How long {@link isTransferFenced} reuses a reading of a reservation file. */
-const FENCE_CACHE_MS = 250;
-const FENCE_CACHE_LIMIT = 32;
-const fenceCache = new Map<string, { checkedAt: number; status: TransferFence }>();
+/** Link attempts a reservation makes while other reservers create and release the same file. */
+const RESERVE_ATTEMPTS = 5;
+/** Staging files of a crashed reserver older than this are removed. */
+const STALE_STAGING_MS = 60 * 60 * 1000;
 
 /**
  * Run `fn` as transfer operation `operationId`: every {@link assertNotReserved}
@@ -156,6 +156,7 @@ export function reserveSession(
 
 	const dir = reservationsDir();
 	fs.mkdirSync(dir, { recursive: true });
+	sweepStagedFiles(dir, sessionId);
 	const reservation: TransferReservation = {
 		sessionId,
 		operationId,
@@ -173,18 +174,49 @@ export function reserveSession(
 		fs.closeSync(fd);
 	}
 	try {
-		fs.linkSync(staged, reservationFile(sessionId));
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+		for (let attempt = 0; attempt < RESERVE_ATTEMPTS; attempt++) {
+			try {
+				fs.linkSync(staged, reservationFile(sessionId));
+				return reservation;
+			} catch (error) {
+				if (!isEexist(error)) throw error;
+			}
+			// Lost the race: the same operation and role is idempotent, any other holder throws.
+			// A winner that already released leaves the session free, so link again.
 			const winner = claimExisting();
 			if (winner) return winner;
 		}
-		throw error;
 	} finally {
 		fs.rmSync(staged, { force: true });
 	}
-	fenceCache.delete(sessionId);
-	return reservation;
+	throw new SessionTransferError(
+		`Could not reserve session ${sessionId}: its reservation kept changing. Try again.`,
+		"reserved",
+	);
+}
+
+function isEexist(error: unknown): boolean {
+	return error instanceof Error && "code" in error && error.code === "EEXIST";
+}
+
+/**
+ * Remove leftover staging files for `sessionId`: this process's own (none can be
+ * in use between reserve calls) and any older than {@link STALE_STAGING_MS}. Best effort.
+ */
+function sweepStagedFiles(dir: string, sessionId: string): void {
+	const prefix = `.${sessionId}.`;
+	try {
+		for (const name of fs.readdirSync(dir)) {
+			if (!name.startsWith(prefix) || !name.endsWith(".tmp")) continue;
+			const file = path.join(dir, name);
+			const ownerPid = name.slice(prefix.length).split(".")[0];
+			if (ownerPid === String(process.pid) || Date.now() - fs.statSync(file).mtimeMs > STALE_STAGING_MS) {
+				fs.rmSync(file, { force: true });
+			}
+		}
+	} catch {
+		// A file that vanished or cannot be removed is another reserver's or not ours to clean.
+	}
 }
 
 /**
@@ -206,7 +238,6 @@ export function releaseSession(sessionId: string, operationId: string): boolean 
 		if (isEnoent(error)) return false;
 		throw error;
 	}
-	fenceCache.delete(sessionId);
 	return true;
 }
 
@@ -241,26 +272,19 @@ export interface TransferFence {
 }
 
 /**
- * Whether `sessionId` carries a `source` reservation. The answer is cached for
- * {@link FENCE_CACHE_MS}, so input entry points can ask on every call; reserving or
- * releasing in this process refreshes it at once. An unreadable reservation file
- * fences: the session is not known to be free.
+ * Whether `sessionId` carries a `source` reservation. Reads the reservation
+ * file on every call (one stat when none exists), so a reservation made by
+ * another process is seen at once. An unreadable reservation file fences: the
+ * session is not known to be free.
  */
 export function isTransferFenced(sessionId: string): TransferFence {
-	if (!SESSION_ID_RE.test(sessionId)) return { fenced: false };
-	const now = Date.now();
-	const cached = fenceCache.get(sessionId);
-	if (cached && now >= cached.checkedAt && now - cached.checkedAt < FENCE_CACHE_MS) return cached.status;
+	if (!SESSION_ID_RE.test(sessionId) || !fs.existsSync(reservationFile(sessionId))) return { fenced: false };
 	const current = inspect(sessionId);
-	let status: TransferFence;
-	if (current.kind === "free") status = { fenced: false };
-	else if (current.kind === "unreadable") status = { fenced: true };
-	else if (current.reservation.role === "source")
-		status = { fenced: true, operationId: current.reservation.operationId };
-	else status = { fenced: false };
-	if (fenceCache.size >= FENCE_CACHE_LIMIT) fenceCache.clear();
-	fenceCache.set(sessionId, { checkedAt: now, status });
-	return status;
+	if (current.kind === "unreadable") return { fenced: true };
+	if (current.kind === "held" && current.reservation.role === "source") {
+		return { fenced: true, operationId: current.reservation.operationId };
+	}
+	return { fenced: false };
 }
 
 /** Throw code `reserved` ("session is being transferred (operation <id>)") when {@link isTransferFenced} reports `sessionId` fenced. */

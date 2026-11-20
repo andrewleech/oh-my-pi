@@ -27,17 +27,25 @@ import {
 	VERSION,
 } from "@oh-my-pi/pi-utils";
 import type * as Archive from "@oh-my-pi/pi-utils/ar";
+import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import transferArrivedTemplate from "../prompts/session/transfer-arrived.md" with { type: "text" };
 import transferDepartedTemplate from "../prompts/session/transfer-departed.md" with { type: "text" };
 import transferStaleForkTemplate from "../prompts/session/transfer-stale-fork.md" with { type: "text" };
 import { replaceFileAtomically } from "../utils/atomic-file";
 import { BLOB_HASH_RE, BlobStore } from "./blob-store";
-import type { FileEntry, SessionEntry, SessionHeader } from "./session-entries";
+import { sanitizeRehydratedOpenAIResponsesAssistantMessage } from "./messages";
+import { CURRENT_SESSION_VERSION, type FileEntry, type SessionEntry, type SessionHeader } from "./session-entries";
 import { findSessionFiles } from "./session-listing";
-import { loadEntriesFromFile, parseSessionContent, readSessionHeaderId } from "./session-loader";
+import {
+	loadEntriesFromFile,
+	normalizeAssistantUsage,
+	parseSessionContent,
+	readSessionHeaderId,
+} from "./session-loader";
 import { SessionManager } from "./session-manager";
+import { migrateToCurrentVersion } from "./session-migrations";
 import { FileSessionStorage } from "./session-storage";
-import { assertNotReserved } from "./transfer-reservation";
+import { assertNotReserved, withReservationOperation } from "./transfer-reservation";
 
 /** Archive format version written by {@link packSession} and the only one {@link unpackSession} reads. */
 export const SESSION_ARCHIVE_VERSION = 1;
@@ -271,6 +279,13 @@ async function requireSessionId(file: string): Promise<string> {
 	return id;
 }
 
+function liveOwnerError(file: string, action: string): SessionTransferError {
+	return new SessionTransferError(
+		`Cannot ${action} ${file}: another live omp process writes this session. Exit it first. Nothing was changed.`,
+		"live-owner",
+	);
+}
+
 /**
  * Take this process's ownership lease on session `id` at `file` — the check
  * {@link SessionManager.moveTo} uses — or refuse while another live omp process
@@ -278,12 +293,7 @@ async function requireSessionId(file: string): Promise<string> {
  */
 function claimSessionOrRefuse(id: string, file: string, action: string): () => void {
 	const release = new FileSessionStorage().claimSession(id, file);
-	if (!release) {
-		throw new SessionTransferError(
-			`Cannot ${action} ${file}: another live omp process writes this session. Exit it first. Nothing was changed.`,
-			"live-owner",
-		);
-	}
+	if (!release) throw liveOwnerError(file, action);
 	return release;
 }
 
@@ -611,6 +621,29 @@ function sameEntryContent(local: SessionEntry, incoming: SessionEntry): boolean 
 	return local.id === incoming.id && canonicalJson(local) === canonicalJson(incoming);
 }
 
+/**
+ * Body entries of a journal as {@link SessionManager} holds them once it has
+ * opened it: migrated to the current version, with incomplete assistant usage
+ * completed and stale OpenAI Responses replay metadata stripped. A copy placed
+ * by an earlier unpack was rewritten that way, so both sides of a content
+ * comparison go through it. Inputs are not mutated.
+ */
+function comparableBody(header: FileEntry | undefined, body: readonly SessionEntry[]): SessionEntry[] {
+	let entries = [...body];
+	if (header?.type === "session" && (header.version ?? 1) < CURRENT_SESSION_VERSION) {
+		const migrated = structuredClone<FileEntry[]>([header, ...body]);
+		migrateToCurrentVersion(migrated);
+		entries = migrated.filter(isBodyEntry);
+	}
+	return entries.map(entry => {
+		if (entry.type !== "message" || entry.message.role !== "assistant") return entry;
+		const message = structuredClone(entry.message);
+		if (message.role !== "assistant") return entry;
+		normalizeAssistantUsage(message);
+		return { ...entry, message: sanitizeRehydratedOpenAIResponsesAssistantMessage(message) };
+	});
+}
+
 /** How a local transcript lines up with the incoming one. */
 interface PrefixMatch {
 	/** Leading incoming entries the local copy holds. */
@@ -701,6 +734,59 @@ function checkStrictLocalCopies(
 		);
 	}
 	return undefined;
+}
+
+const LEFTOVER_JOURNAL_BACKUP_RE = /^(.+)\.jsonl(\.unpack-[A-Za-z0-9]+\.bak)$/;
+
+/**
+ * Remove journal backups (and their artifacts directory backups) an earlier
+ * unpack of session `id` set aside and did not delete, from `dirs` and, with
+ * `allBuckets`, from every project bucket. A backup goes only when its body is
+ * a content-equal prefix of `incoming`, so nothing it holds is missing from
+ * the placed copy. Best effort: failures are logged.
+ */
+async function removeLeftoverBackups(
+	id: string,
+	dirs: Iterable<string>,
+	incoming: readonly SessionEntry[],
+	allBuckets: boolean,
+): Promise<void> {
+	try {
+		const searched = new Set(dirs);
+		if (allBuckets) {
+			const sessionsRoot = getSessionsDir();
+			try {
+				for (const bucket of await fs.promises.readdir(sessionsRoot, { withFileTypes: true })) {
+					if (bucket.isDirectory()) searched.add(path.join(sessionsRoot, bucket.name));
+				}
+			} catch (error) {
+				if (!isEnoent(error) && !isEnotdir(error)) throw error;
+			}
+		}
+		for (const dir of searched) {
+			let names: string[];
+			try {
+				names = await fs.promises.readdir(dir);
+			} catch (error) {
+				if (isEnoent(error) || isEnotdir(error)) continue;
+				throw error;
+			}
+			for (const name of names) {
+				const match = LEFTOVER_JOURNAL_BACKUP_RE.exec(name);
+				if (!match || !match[1].endsWith(`_${id}`)) continue;
+				const backup = path.join(dir, name);
+				if ((await readSessionHeaderId(backup)) !== id) continue;
+				const loaded = await loadEntriesFromFile(backup);
+				const body = comparableBody(loaded[0], loaded.filter(isBodyEntry));
+				if (!matchTranscriptPrefix(body, incoming, sameEntryContent)) continue;
+				await fs.promises.rm(backup, { force: true });
+				await fs.promises.rm(path.join(dir, `${match[1]}${match[2]}`), { recursive: true, force: true });
+				logger.info("Removed a session backup left by an earlier unpack", { id, backup });
+			}
+		}
+	} catch (error) {
+		logger.warn("Failed to remove session backups left by an earlier unpack", { id, error: String(error) });
+	}
 }
 
 /** Top-level session files holding session `id`: every project bucket, plus `sessionDir` when it lies elsewhere. */
@@ -823,8 +909,18 @@ async function placeSession(
  * `allowPrefixReplace`, and an archive this `operationId` already unpacked is
  * reported as `replayed` without touching anything. All checks run before any
  * blob or journal is written.
+ *
+ * A given `options.operationId` is the reservation holder for the whole
+ * unpack, including the session opens inside it. Ownership leases on every
+ * local copy are taken before any copy is read, so no other omp process can
+ * append between the comparison and the replacement.
  */
 export async function unpackSession(archivePath: string, options: UnpackSessionOptions): Promise<UnpackSessionResult> {
+	if (!options.operationId) return unpackSessionAsHolder(archivePath, options);
+	return withReservationOperation(options.operationId, () => unpackSessionAsHolder(archivePath, options));
+}
+
+async function unpackSessionAsHolder(archivePath: string, options: UnpackSessionOptions): Promise<UnpackSessionResult> {
 	const archive = path.resolve(archivePath);
 	const cwd = path.resolve(options.cwd);
 	await requireDirectory(cwd);
@@ -840,53 +936,77 @@ export async function unpackSession(archivePath: string, options: UnpackSessionO
 		cwd,
 		...(options.operationId ? { operationId: options.operationId } : {}),
 	};
+	let comparableIncoming: SessionEntry[] | undefined;
+	const incomingBody = (): SessionEntry[] => {
+		comparableIncoming ??= comparableBody(header, contents.entries);
+		return comparableIncoming;
+	};
 
 	const localCopies = await findLocalCopies(id, sessionDir);
-	const localBodies: LocalCopy[] = [];
-	for (const file of localCopies) {
-		localBodies.push({ file, entries: (await loadEntriesFromFile(file)).filter(isBodyEntry) });
-	}
-	let diverged = false;
-	if (options.strict) {
-		const replayed = checkStrictLocalCopies(localBodies, contents.entries, options);
-		if (replayed) {
-			logger.info("Session already unpacked by this operation", { id, sessionFile: replayed });
-			return { sessionFile: replayed, id, mode: "replayed" };
-		}
-	} else {
-		diverged = localBodies.some(
-			copy => !matchTranscriptPrefix(copy.entries, contents.entries, (local, incoming) => local.id === incoming.id),
-		);
-	}
-
-	// Blobs first: the loader hydrates image refs while the journal is opened.
-	// Content-addressed and verified, so an aborted unpack leaves nothing wrong.
-	const blobStore = new BlobStore(getBlobsDir());
-	for (const [hash, bytes] of contents.blobs) {
-		await blobStore.put(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), { hash });
-	}
-
-	const staging = await TempDir.create("omp-session-unpack-");
+	const storage = new FileSessionStorage();
+	const releases: (() => void)[] = [];
+	// Copies another live omp process owns: they cannot be replaced.
+	const unclaimed: string[] = [];
 	try {
-		const stagedFile = staging.join(`${header.timestamp.replace(/[^\w-]/g, "-")}_${id}.jsonl`);
-		await Bun.write(stagedFile, contents.journal);
-		const stagedArtifacts = stagedFile.slice(0, -".jsonl".length);
-		for (const [relative, bytes] of contents.artifacts) {
-			await Bun.write(path.join(stagedArtifacts, ...relative.split("/")), bytes);
+		for (const file of localCopies) {
+			const release = storage.claimSession(id, file);
+			if (release) releases.push(release);
+			else unclaimed.push(file);
 		}
-
-		if (diverged) {
-			const placed = await placeSession(
-				() => SessionManager.forkFrom(stagedFile, cwd, sessionDir, undefined, { trigger: "transfer" }),
-				arrival,
+		const localBodies: LocalCopy[] = [];
+		for (const file of localCopies) {
+			const loaded = await loadEntriesFromFile(file);
+			const body = loaded.filter(isBodyEntry);
+			localBodies.push({ file, entries: options.strict ? comparableBody(loaded[0], body) : body });
+		}
+		let diverged = false;
+		if (options.strict) {
+			const replayed = checkStrictLocalCopies(localBodies, incomingBody(), options);
+			if (replayed) {
+				if (unclaimed.length === 0) {
+					await removeLeftoverBackups(
+						id,
+						[sessionDir, path.dirname(replayed), ...localCopies.map(file => path.dirname(file))],
+						incomingBody(),
+						true,
+					);
+				}
+				logger.info("Session already unpacked by this operation", { id, sessionFile: replayed });
+				return { sessionFile: replayed, id, mode: "replayed" };
+			}
+		} else {
+			diverged = localBodies.some(
+				copy =>
+					!matchTranscriptPrefix(copy.entries, contents.entries, (local, incoming) => local.id === incoming.id),
 			);
-			logger.info("Unpacked session as a fork of a diverged local copy", { parent: id, ...placed });
-			return { ...placed, mode: "forked" };
+		}
+		if (!diverged && unclaimed.length > 0) throw liveOwnerError(unclaimed[0], "replace");
+
+		// Blobs first: the loader hydrates image refs while the journal is opened.
+		// Content-addressed and verified, so an aborted unpack leaves nothing wrong.
+		const blobStore = new BlobStore(getBlobsDir());
+		for (const [hash, bytes] of contents.blobs) {
+			await blobStore.put(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), { hash });
 		}
 
-		const releases: (() => void)[] = [];
+		const staging = await TempDir.create("omp-session-unpack-");
 		try {
-			for (const file of localCopies) releases.push(claimSessionOrRefuse(id, file, "replace"));
+			const stagedFile = staging.join(`${header.timestamp.replace(/[^\w-]/g, "-")}_${id}.jsonl`);
+			await Bun.write(stagedFile, contents.journal);
+			const stagedArtifacts = stagedFile.slice(0, -".jsonl".length);
+			for (const [relative, bytes] of contents.artifacts) {
+				await Bun.write(path.join(stagedArtifacts, ...relative.split("/")), bytes);
+			}
+
+			if (diverged) {
+				const placed = await placeSession(
+					() => SessionManager.forkFrom(stagedFile, cwd, sessionDir, undefined, { trigger: "transfer" }),
+					arrival,
+				);
+				logger.info("Unpacked session as a fork of a diverged local copy", { parent: id, ...placed });
+				return { ...placed, mode: "forked" };
+			}
+
 			const aside = await setAside(localCopies);
 			let placed: { sessionFile: string; id: string };
 			try {
@@ -899,19 +1019,25 @@ export async function unpackSession(archivePath: string, options: UnpackSessionO
 				throw error;
 			}
 			for (const { backup } of aside) await fs.promises.rm(backup, { recursive: true, force: true });
+			await removeLeftoverBackups(
+				id,
+				[sessionDir, ...localCopies.map(file => path.dirname(file))],
+				incomingBody(),
+				false,
+			);
 			const mode: UnpackMode = localCopies.length > 0 ? "replaced" : "created";
 			logger.info("Unpacked session", { mode, replaced: localCopies, ...placed });
 			return { ...placed, mode };
 		} finally {
-			for (const release of releases) release();
+			await staging.remove().catch(error => {
+				logger.warn("Failed to remove session unpack staging directory", {
+					dir: staging.path(),
+					error: String(error),
+				});
+			});
 		}
 	} finally {
-		await staging.remove().catch(error => {
-			logger.warn("Failed to remove session unpack staging directory", {
-				dir: staging.path(),
-				error: String(error),
-			});
-		});
+		for (const release of releases) release();
 	}
 }
 
@@ -924,11 +1050,21 @@ export interface MarkSessionMovedOptions {
 /**
  * Append a `departed` marker to `sessionFile`: the session moved to `label`
  * and this copy is stale. Refuses a session another live omp process writes.
+ * A given `options.operationId` is the reservation holder for the whole call.
  */
 export async function markSessionMoved(
 	sessionFile: string,
 	label: string,
 	options: MarkSessionMovedOptions = {},
+): Promise<void> {
+	if (!options.operationId) return markSessionMovedAsHolder(sessionFile, label, options);
+	return withReservationOperation(options.operationId, () => markSessionMovedAsHolder(sessionFile, label, options));
+}
+
+async function markSessionMovedAsHolder(
+	sessionFile: string,
+	label: string,
+	options: MarkSessionMovedOptions,
 ): Promise<void> {
 	const target = path.resolve(sessionFile);
 	const to = label.trim();

@@ -693,8 +693,9 @@ import {
 	type SkillVisibilitySnapshot,
 } from "./session-tools";
 import { resolveWebsocketPreference } from "./settings-stream-fn";
+import { readSessionHeaderId } from "./session-loader";
 import { ToolChoiceQueue } from "./tool-choice-queue";
-import { assertNotTransferFenced, isTransferFenced } from "./transfer-reservation";
+import { assertNotReserved, assertNotTransferFenced, isTransferFenced } from "./transfer-reservation";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { type TextOutputSink, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
 import { type IdleDelivery, YieldQueue, yieldQueueStaleMessage } from "./yield-queue";
@@ -4906,8 +4907,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Refuse new user-originated input while a transfer holds this session as its
-	 * source. Agent-attributed input, queued work and the turn in flight are not
-	 * affected, so the session still drains, flushes and shuts down normally.
+	 * source. Agent-attributed input (IRC wakes, async job results, subagent
+	 * returns, extension messages without `attribution: "user"`), queued work and
+	 * the turn in flight are exempt, so the session still drains, flushes and
+	 * shuts down normally.
 	 * @throws {SessionTransferError} code `reserved`: "session is being transferred (operation <id>)".
 	 */
 	#assertAcceptsUserInput(attribution?: MessageAttribution): void {
@@ -13871,6 +13874,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			| undefined,
 		outcome: PromptDispatchOutcome,
 	): Promise<boolean> {
+		// A user-attributed custom message that starts, queues into or steers a turn is new user input.
+		if (options?.triggerTurn === true || (options?.deliverAs !== undefined && options.deliverAs !== "nextTurn")) {
+			this.#assertAcceptsUserInput(normalizeCustomMessagePayload<T>(message).attribution);
+		}
 		// Captured before the awaits below — see #sessionGeneration's doc comment.
 		const sessionGeneration = this.#sessionGeneration;
 		// A turn-triggering message waits out context replacement; plain appends do not.
@@ -16960,6 +16967,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Retry the last failed assistant turn when the session is idle. */
 	retry(): Promise<boolean> {
+		this.#assertAcceptsUserInput();
 		return this.#retry();
 	}
 
@@ -16990,6 +16998,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * a model, or with nothing left unfinished.
 	 */
 	async restoreInterruptedTurn(continuing: ContinuingSubagents = {}): Promise<boolean> {
+		this.#assertAcceptsUserInput();
 		const branch = this.sessionManager.getBranch();
 		if (this.isStreaming || !hasRestorableTurn(branch)) return false;
 		const model = this.model;
@@ -17848,6 +17857,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throw new Error(`No API key for ${explicitModel.provider}/${explicitModel.id}`);
 		}
 		using _transition = this.#beginSessionTransition();
+		// A reserved target is refused before anything running is disturbed: no abort, no disconnect.
+		const targetId = await readSessionHeaderId(path.resolve(sessionPath));
+		if (targetId !== undefined) assertNotReserved(targetId);
 		const previousSessionFile = this.sessionManager.getSessionFile();
 		const switchingToDifferentSession = previousSessionFile
 			? path.resolve(previousSessionFile) !== path.resolve(sessionPath)

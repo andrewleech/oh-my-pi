@@ -17,6 +17,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionTransferError } from "@oh-my-pi/pi-coding-agent/session/session-transfer";
 import {
@@ -25,6 +26,19 @@ import {
 	reserveSession,
 } from "@oh-my-pi/pi-coding-agent/session/transfer-reservation";
 import { getConfigRootDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { makeAssistantMessage } from "./session-manager/helpers";
+
+/** A response that stalls until aborted; `started` resolves once the request is in flight. */
+function stalledResponse(): { handler: MockHandler; started: Promise<void> } {
+	const started = Promise.withResolvers<void>();
+	return {
+		started: started.promise,
+		handler: () => {
+			started.resolve();
+			return { content: ["too late"], delayMs: 60_000 };
+		},
+	};
+}
 
 /** The refusal an input entry point rejected with, or `undefined` when it was accepted. */
 async function refusal(work: () => Promise<unknown>): Promise<{ code: string; message: string } | undefined> {
@@ -112,6 +126,25 @@ describe("transfer input fence", () => {
 
 			expect(isTransferFenced("../escape")).toEqual({ fenced: false });
 		});
+
+		it("sees a reservation made or removed by another process on the very next call", () => {
+			expect(isTransferFenced("sess-live")).toEqual({ fenced: false });
+			const file = path.join(agentDir, "session-transfer", "reservations", "sess-live.json");
+			fs.mkdirSync(path.dirname(file), { recursive: true });
+			// What `omp session reserve` in another process leaves behind.
+			fs.writeFileSync(
+				file,
+				JSON.stringify({
+					sessionId: "sess-live",
+					operationId: "op-z",
+					role: "source",
+					createdAt: "2026-01-01T00:00:00Z",
+				}),
+			);
+			expect(isTransferFenced("sess-live")).toEqual({ fenced: true, operationId: "op-z" });
+			fs.rmSync(file);
+			expect(isTransferFenced("sess-live")).toEqual({ fenced: false });
+		});
 	});
 
 	describe("without a source reservation", () => {
@@ -147,6 +180,18 @@ describe("transfer input fence", () => {
 						display: true,
 						attribution: "user",
 					}),
+				retry: () => session.retry(),
+				restoreInterruptedTurn: () => session.restoreInterruptedTurn(),
+				sendCustomMessageUserTurn: () =>
+					session.sendCustomMessage(
+						{ customType: "ext-prompt", content: "hello", display: true, attribution: "user" },
+						{ triggerTurn: true },
+					),
+				sendCustomMessageUserSteer: () =>
+					session.sendCustomMessage(
+						{ customType: "ext-prompt", content: "hello", display: true, attribution: "user" },
+						{ deliverAs: "steer" },
+					),
 			};
 			for (const [name, work] of Object.entries(entryPoints)) {
 				expect({ name, ...(await refusal(work)) }).toEqual({
@@ -169,6 +214,30 @@ describe("transfer input fence", () => {
 			).toBeUndefined();
 			expect(session.agent.state.messages.map(message => message.role)).toEqual(["custom"]);
 			expect(await refusal(() => session.followUp("hidden", undefined, { synthetic: true }))).toBeUndefined();
+		});
+
+		it("lets an agent-attributed wake start a turn and a user-attributed append that starts none through", async () => {
+			const { session, mock, id } = createSession([{ content: ["woke"] }]);
+			reserveSession(id, "op-a", "source");
+
+			expect(
+				await refusal(() =>
+					session.sendCustomMessage(
+						{ customType: "ext-note", content: "fyi", display: false, attribution: "user" },
+						{ deliverAs: "nextTurn" },
+					),
+				),
+			).toBeUndefined();
+			expect(
+				await refusal(() =>
+					session.sendCustomMessage(
+						{ customType: "wake", content: "job done", display: false },
+						{ triggerTurn: true },
+					),
+				),
+			).toBeUndefined();
+			await session.waitForIdle();
+			expect(mock.calls).toHaveLength(1);
 		});
 
 		it("lets the turn in flight finish when the reservation lands mid-turn, then refuses the next prompt", async () => {
@@ -203,6 +272,36 @@ describe("transfer input fence", () => {
 			expect(await session.prompt("open")).toBe(true);
 			await session.waitForIdle();
 			expect(mock.calls).toHaveLength(1);
+		});
+	});
+
+	describe("switching sessions", () => {
+		it("refuses a reserved target before aborting the running turn", async () => {
+			const projectDir = path.join(agentDir, "project");
+			fs.mkdirSync(projectDir, { recursive: true });
+			const target = SessionManager.create(projectDir);
+			target.appendMessage({ role: "user", content: "hello", timestamp: 1 });
+			target.appendMessage(makeAssistantMessage());
+			await target.flush();
+			const targetFile = target.getSessionFile();
+			if (!targetFile) throw new Error("target has no session file");
+			const targetId = target.getSessionId();
+			await target.close();
+			reserveSession(targetId, "op-a", "destination");
+
+			const stall = stalledResponse();
+			const { session } = createSession([stall.handler]);
+			const running = session.prompt("work");
+			try {
+				await stall.started;
+				expect((await refusal(() => session.switchSession(targetFile)))?.code).toBe("reserved");
+				// The turn the switch would have aborted is still running.
+				expect(session.isStreaming).toBe(true);
+			} finally {
+				await session.abort();
+				await running;
+				closeSessionIndex();
+			}
 		});
 	});
 });

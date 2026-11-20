@@ -1,9 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { locateSessionFile } from "@oh-my-pi/pi-coding-agent/commands/session";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { createSessionManager } from "@oh-my-pi/pi-coding-agent/main";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { markSessionMoved, SessionTransferError } from "@oh-my-pi/pi-coding-agent/session/session-transfer";
@@ -141,6 +144,38 @@ describe("transfer reservations", () => {
 			// An id that cannot be reserved is never reported as reserved.
 			expect(failureCode(() => assertNotReserved("../escape"))).toBeUndefined();
 		});
+
+		it("links again when the session was reserved and released between the failed link and the re-read", () => {
+			// The first link fails as if another reserver had won; by the re-read that reserver has released.
+			const link = spyOn(fs, "linkSync").mockImplementationOnce(() => {
+				throw Object.assign(new Error("EEXIST: file already exists"), { code: "EEXIST" });
+			});
+			try {
+				expect(reserveSession("sess-flap", "op-a", "source").operationId).toBe("op-a");
+			} finally {
+				link.mockRestore();
+			}
+			expect(readReservation("sess-flap")?.operationId).toBe("op-a");
+		});
+
+		it("removes this process's and hour-old staging files for the session and keeps everyone else's", () => {
+			const dir = path.dirname(reservationPath("sess-s"));
+			fs.mkdirSync(dir, { recursive: true });
+			const own = path.join(dir, `.sess-s.${process.pid}.aaaa.tmp`);
+			const old = path.join(dir, ".sess-s.999999.bbbb.tmp");
+			const recentForeign = path.join(dir, ".sess-s.999998.cccc.tmp");
+			const otherSession = path.join(dir, `.sess-other.${process.pid}.dddd.tmp`);
+			for (const file of [own, old, recentForeign, otherSession]) fs.writeFileSync(file, "{}");
+			const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+			fs.utimesSync(old, twoHoursAgo, twoHoursAgo);
+
+			reserveSession("sess-s", "op-a", "source");
+
+			expect(fs.existsSync(own)).toBe(false);
+			expect(fs.existsSync(old)).toBe(false);
+			expect(fs.existsSync(recentForeign)).toBe(true);
+			expect(fs.existsSync(otherSession)).toBe(true);
+		});
 	});
 
 	describe("damaged reservation files", () => {
@@ -229,6 +264,33 @@ describe("transfer reservations", () => {
 			const reopened = await SessionManager.open(file);
 			expect(reopened.getEntries().some(entry => entry.type === "custom_message")).toBe(true);
 			await reopened.close();
+		});
+	});
+
+	describe("startup resume of a reserved session", () => {
+		it("lets implicit auto-resume start a new session with a warning, while explicit resume flags still fail", async () => {
+			const { file, id } = await savedSession();
+			reserveSession(id, "op-a", "source");
+
+			const stderr = spyOn(process.stderr, "write").mockImplementation(() => true);
+			let auto: SessionManager | undefined;
+			let warning = "";
+			try {
+				auto = await createSessionManager(parseArgs([]), cwd, Settings.isolated({ autoResume: true }));
+			} finally {
+				warning = stderr.mock.calls.map(call => String(call[0])).join("");
+				stderr.mockRestore();
+			}
+			expect(auto).toBeUndefined();
+			expect(warning).toContain("not auto-resuming");
+			expect(warning).toContain("operation op-a");
+
+			const isolated = Settings.isolated({});
+			expect(await rejectionCode(createSessionManager(parseArgs(["--continue"]), cwd, isolated))).toBe("reserved");
+			expect(await rejectionCode(createSessionManager(parseArgs(["--resume", file]), cwd, isolated))).toBe(
+				"reserved",
+			);
+			expect(await rejectionCode(createSessionManager(parseArgs(["--fork", file]), cwd, isolated))).toBe("reserved");
 		});
 	});
 

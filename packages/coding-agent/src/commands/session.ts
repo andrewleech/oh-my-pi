@@ -226,6 +226,19 @@ export default class Session extends Command {
 	];
 
 	async run(): Promise<void> {
+		try {
+			await this.#runAction();
+		} catch (error) {
+			// Options after `--` are session ids, so only an earlier --json asks for JSON.
+			const optionEnd = this.argv.indexOf("--");
+			const jsonRequested = this.argv.slice(0, optionEnd < 0 ? undefined : optionEnd).includes("--json");
+			if (!(error instanceof CliUsageError) || !jsonRequested) throw error;
+			process.stdout.write(`${JSON.stringify({ ok: false, code: "usage", message: error.message })}\n`);
+			process.exitCode = 1;
+		}
+	}
+
+	async #runAction(): Promise<void> {
 		const { args, flags, argv } = await this.parse(Session);
 		const action = args.action ?? "";
 		if (!isSessionAction(action)) throw new CliUsageError(`Unknown action: ${action}`);

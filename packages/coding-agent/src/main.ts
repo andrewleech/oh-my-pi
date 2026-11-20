@@ -1430,7 +1430,14 @@ export async function createSessionManager(
 	// Auto-resume behaves like --continue (marking it, so the session's model/thinking are restored);
 	// an explicit startup goal starts fresh.
 	if (parsed.goal === undefined && cfgAutoResume.get(activeSettings)) {
-		const manager = await continueRecent();
+		let manager: SessionManager;
+		try {
+			manager = await continueRecent();
+		} catch (error) {
+			if (!(error instanceof SessionTransferError && error.code === "reserved")) throw error;
+			process.stderr.write(`${chalk.yellow(`warning: not auto-resuming the latest session: ${error.message}`)}\n`);
+			return undefined;
+		}
 		if (manager.getEntries().length > 0) parsed.continue = true;
 		return manager;
 	}
