@@ -37,6 +37,7 @@ import { findSessionFiles } from "./session-listing";
 import { loadEntriesFromFile, parseSessionContent, readSessionHeaderId } from "./session-loader";
 import { SessionManager } from "./session-manager";
 import { FileSessionStorage } from "./session-storage";
+import { assertNotReserved } from "./transfer-reservation";
 
 /** Archive format version written by {@link packSession} and the only one {@link unpackSession} reads. */
 export const SESSION_ARCHIVE_VERSION = 1;
@@ -63,15 +64,37 @@ export interface SessionArchiveManifest {
  * - `forked` — a stale copy (`source`) was resumed, so it continued as a fork.
  */
 export type SessionTransferDetails =
-	| { kind: "arrived"; fromCwd: string; cwd: string }
-	| { kind: "departed"; to: string }
+	| { kind: "arrived"; fromCwd: string; cwd: string; operationId?: string }
+	| { kind: "departed"; to: string; operationId?: string }
 	| { kind: "forked"; source: string; to: string };
+
+/**
+ * Why a transfer step failed:
+ * - `diverged` — a strict unpack found a local copy that is not a content-equal prefix of the archive;
+ * - `prefix-replace-requires-confirmation` — a strict unpack would replace an older local copy and was not told to;
+ * - `reserved` — another transfer operation holds the session;
+ * - `live-owner` — another live omp process writes the session;
+ * - `invalid-archive` — the archive is malformed, tampered with, or of an unsupported version;
+ * - `missing-input` — an input file or directory is missing or unusable;
+ * - `other` — any other refusal.
+ */
+export type SessionTransferErrorCode =
+	| "diverged"
+	| "prefix-replace-requires-confirmation"
+	| "reserved"
+	| "live-owner"
+	| "invalid-archive"
+	| "missing-input"
+	| "other";
 
 /** User-facing failure of a pack, unpack, or move marker: missing input, bad archive, live owner. */
 export class SessionTransferError extends Error {
-	constructor(message: string) {
+	code: SessionTransferErrorCode;
+
+	constructor(message: string, code: SessionTransferErrorCode = "other") {
 		super(message);
 		this.name = "SessionTransferError";
+		this.code = code;
 	}
 }
 
@@ -83,6 +106,24 @@ export interface PackSessionResult {
 	id: string;
 	/** Blobs the transcripts reference that the local blob store no longer holds; the archive lacks them. */
 	missingBlobs: string[];
+	/** Child session journals (subagent transcripts) among the archived artifacts. */
+	children: number;
+	/** Size of the written archive in bytes. */
+	bytes: number;
+	/** Absolute paths of symlinks under the artifacts directory; they are not archived. */
+	skippedSymlinks: string[];
+	/**
+	 * Absolute paths named by the journal header or a child header
+	 * (`parentSession`, `previousSessionFiles`, `additionalDirectories`) that
+	 * lie outside the archived tree. They do not travel with the archive.
+	 */
+	externalReferences: string[];
+}
+
+/** Options for {@link packSession}. */
+export interface PackSessionOptions {
+	/** Transfer operation packing the session; a reservation it holds does not refuse the pack. */
+	operationId?: string;
 }
 
 /** Options for {@link unpackSession}. */
@@ -91,15 +132,26 @@ export interface UnpackSessionOptions {
 	cwd: string;
 	/** Session directory to land in; defaults to `cwd`'s session directory. */
 	sessionDir?: string;
+	/**
+	 * Never fork or silently change identity. Every local copy, in any project
+	 * bucket, must be a content-equal prefix of the archive, or the unpack is
+	 * refused before any blob or journal is written.
+	 */
+	strict?: boolean;
+	/** Transfer operation unpacking the session; recorded on the arrival marker and passes a reservation it holds. */
+	operationId?: string;
+	/** Strict only: allow replacing a local copy that holds fewer entries than the archive. */
+	allowPrefixReplace?: boolean;
 }
 
 /**
  * How {@link unpackSession} placed the session:
  * - `created` — no local copy existed;
  * - `replaced` — local copies were prefixes of the incoming transcript and were replaced;
- * - `forked` — a local copy diverged, so the incoming transcript became a fork with a new id.
+ * - `forked` — a local copy diverged, so the incoming transcript became a fork with a new id;
+ * - `replayed` — strict only: this operation already unpacked the archive; nothing changed.
  */
-export type UnpackMode = "created" | "replaced" | "forked";
+export type UnpackMode = "created" | "replaced" | "forked" | "replayed";
 
 /** Result of {@link unpackSession}. */
 export interface UnpackSessionResult {
@@ -133,10 +185,21 @@ export function sessionTransferDetails(entry: FileEntry): SessionTransferDetails
 	switch (details.kind) {
 		case "arrived":
 			return typeof details.fromCwd === "string" && typeof details.cwd === "string"
-				? { kind: "arrived", fromCwd: details.fromCwd, cwd: details.cwd }
+				? {
+						kind: "arrived",
+						fromCwd: details.fromCwd,
+						cwd: details.cwd,
+						...(typeof details.operationId === "string" ? { operationId: details.operationId } : {}),
+					}
 				: undefined;
 		case "departed":
-			return typeof details.to === "string" ? { kind: "departed", to: details.to } : undefined;
+			return typeof details.to === "string"
+				? {
+						kind: "departed",
+						to: details.to,
+						...(typeof details.operationId === "string" ? { operationId: details.operationId } : {}),
+					}
+				: undefined;
 		case "forked":
 			return typeof details.source === "string" && typeof details.to === "string"
 				? { kind: "forked", source: details.source, to: details.to }
@@ -177,10 +240,12 @@ async function requireFile(file: string, what: string): Promise<void> {
 	try {
 		stat = await fs.promises.stat(file);
 	} catch (error) {
-		if (isEnoent(error) || isEnotdir(error)) throw new SessionTransferError(`${what} not found: ${file}`);
+		if (isEnoent(error) || isEnotdir(error)) {
+			throw new SessionTransferError(`${what} not found: ${file}`, "missing-input");
+		}
 		throw error;
 	}
-	if (!stat.isFile()) throw new SessionTransferError(`${what} is not a file: ${file}`);
+	if (!stat.isFile()) throw new SessionTransferError(`${what} is not a file: ${file}`, "missing-input");
 }
 
 async function requireDirectory(dir: string): Promise<void> {
@@ -188,17 +253,21 @@ async function requireDirectory(dir: string): Promise<void> {
 	try {
 		stat = await fs.promises.stat(dir);
 	} catch (error) {
-		if (isEnoent(error) || isEnotdir(error)) throw new SessionTransferError(`Directory not found: ${dir}`);
+		if (isEnoent(error) || isEnotdir(error)) {
+			throw new SessionTransferError(`Directory not found: ${dir}`, "missing-input");
+		}
 		throw error;
 	}
-	if (!stat.isDirectory()) throw new SessionTransferError(`Not a directory: ${dir}`);
+	if (!stat.isDirectory()) throw new SessionTransferError(`Not a directory: ${dir}`, "missing-input");
 }
 
 /** The session id in `file`'s header; refuses anything that is not a session journal. */
 async function requireSessionId(file: string): Promise<string> {
 	await requireFile(file, "Session file");
 	const id = await readSessionHeaderId(file);
-	if (id === undefined) throw new SessionTransferError(`Not an omp session file (no session header): ${file}`);
+	if (id === undefined) {
+		throw new SessionTransferError(`Not an omp session file (no session header): ${file}`, "missing-input");
+	}
 	return id;
 }
 
@@ -212,6 +281,7 @@ function claimSessionOrRefuse(id: string, file: string, action: string): () => v
 	if (!release) {
 		throw new SessionTransferError(
 			`Cannot ${action} ${file}: another live omp process writes this session. Exit it first. Nothing was changed.`,
+			"live-owner",
 		);
 	}
 	return release;
@@ -221,8 +291,12 @@ function collectBlobHashes(text: string, into: Set<string>): void {
 	for (const match of text.matchAll(BLOB_REF_RE)) into.add(match[1]);
 }
 
-/** Files under `dir` as `/`-separated relative paths, sorted; empty when `dir` does not exist. Symlinks are skipped. */
-async function listFilesRecursive(dir: string): Promise<string[]> {
+/**
+ * Files under `dir` as `/`-separated relative paths, sorted; empty when `dir`
+ * does not exist. Symlinks are skipped; their absolute paths are added to
+ * `skippedSymlinks` when given.
+ */
+async function listFilesRecursive(dir: string, skippedSymlinks?: string[]): Promise<string[]> {
 	const files: string[] = [];
 	const walk = async (relative: string): Promise<void> => {
 		let entries: fs.Dirent[];
@@ -237,10 +311,43 @@ async function listFilesRecursive(dir: string): Promise<string[]> {
 			const child = relative ? `${relative}/${entry.name}` : entry.name;
 			if (entry.isDirectory()) await walk(child);
 			else if (entry.isFile()) files.push(child);
+			else if (entry.isSymbolicLink()) skippedSymlinks?.push(path.join(dir, ...child.split("/")));
 		}
 	};
 	await walk("");
 	return files;
+}
+
+/** The session header among the first two records of journal `text` (the first may be the title slot), if any. */
+function readJournalHeader(text: string): Record<string, unknown> | undefined {
+	let start = 0;
+	for (let line = 0; line < 2 && start < text.length; line++) {
+		let end = text.indexOf("\n", start);
+		if (end < 0) end = text.length;
+		try {
+			const record: unknown = JSON.parse(text.slice(start, end));
+			if (isRecord(record) && record.type === "session") return record;
+		} catch {}
+		start = end + 1;
+	}
+	return undefined;
+}
+
+/** Absolute paths a journal header names in its path-valued fields. */
+function headerPathReferences(header: {
+	parentSession?: unknown;
+	previousSessionFiles?: unknown;
+	additionalDirectories?: unknown;
+}): string[] {
+	const refs: string[] = [];
+	const add = (value: unknown): void => {
+		if (typeof value === "string" && path.isAbsolute(value)) refs.push(path.resolve(value));
+	};
+	add(header.parentSession);
+	for (const list of [header.previousSessionFiles, header.additionalDirectories]) {
+		if (Array.isArray(list)) for (const item of list) add(item);
+	}
+	return refs;
 }
 
 /** Write a tar to a sibling staging file and rename it over `target`, so a failure leaves no partial archive. */
@@ -262,12 +369,18 @@ async function writeArchiveAtomically(
 /**
  * Pack `sessionFile` with its artifacts and referenced blobs into the tar
  * `outPath` (written atomically). Refuses a session another live omp process
- * is writing; the ownership lease is held while the files are read.
+ * is writing or another transfer operation has reserved; the ownership lease
+ * is held while the files are read.
  */
-export async function packSession(sessionFile: string, outPath: string): Promise<PackSessionResult> {
+export async function packSession(
+	sessionFile: string,
+	outPath: string,
+	options: PackSessionOptions = {},
+): Promise<PackSessionResult> {
 	const source = path.resolve(sessionFile);
 	const archivePath = path.resolve(outPath);
 	const id = await requireSessionId(source);
+	assertNotReserved(id, { operationId: options.operationId });
 	try {
 		if ((await fs.promises.stat(archivePath)).isDirectory()) {
 			throw new SessionTransferError(`Output path is a directory: ${archivePath}`);
@@ -282,7 +395,7 @@ export async function packSession(sessionFile: string, outPath: string): Promise
 		const journalText = journal.toString("utf8");
 		const header = parseSessionContent(journalText).entries[0];
 		if (header?.type !== "session") {
-			throw new SessionTransferError(`Not an omp session file (no session header): ${source}`);
+			throw new SessionTransferError(`Not an omp session file (no session header): ${source}`, "missing-input");
 		}
 		const manifest: SessionArchiveManifest = {
 			version: SESSION_ARCHIVE_VERSION,
@@ -302,13 +415,31 @@ export async function packSession(sessionFile: string, outPath: string): Promise
 		try {
 			realSource = await fs.promises.realpath(source);
 		} catch {}
-		const artifactsDir = realSource.slice(0, -".jsonl".length);
-		if (realSource.endsWith(".jsonl")) {
-			for (const relative of await listFilesRecursive(artifactsDir)) {
+		const artifactsDir = realSource.endsWith(".jsonl") ? realSource.slice(0, -".jsonl".length) : undefined;
+		const inArchivedTree = (candidate: string): boolean =>
+			candidate === source ||
+			candidate === realSource ||
+			(artifactsDir !== undefined &&
+				(candidate === artifactsDir || candidate.startsWith(`${artifactsDir}${path.sep}`)));
+		const references = new Set<string>(headerPathReferences(header));
+
+		const skippedSymlinks: string[] = [];
+		let children = 0;
+		if (artifactsDir !== undefined) {
+			for (const relative of await listFilesRecursive(artifactsDir, skippedSymlinks)) {
 				const bytes = await fs.promises.readFile(path.join(artifactsDir, ...relative.split("/")));
 				members.push([`${ARTIFACTS_PREFIX}${relative}`, bytes]);
-				if (relative.endsWith(".jsonl")) collectBlobHashes(bytes.toString("utf8"), hashes);
+				if (!relative.endsWith(".jsonl")) continue;
+				const text = bytes.toString("utf8");
+				collectBlobHashes(text, hashes);
+				const childHeader = readJournalHeader(text);
+				if (!childHeader) continue;
+				children++;
+				for (const reference of headerPathReferences(childHeader)) references.add(reference);
 			}
+		}
+		if (skippedSymlinks.length > 0) {
+			logger.warn("Packing session without symlinks under its artifacts directory", { id, skippedSymlinks });
 		}
 
 		const blobs = new BlobStore(getBlobsDir());
@@ -323,7 +454,9 @@ export async function packSession(sessionFile: string, outPath: string): Promise
 		}
 
 		await writeArchiveAtomically(archivePath, members);
-		return { archivePath, id, missingBlobs };
+		const { size: bytes } = await fs.promises.stat(archivePath);
+		const externalReferences = [...references].filter(reference => !inArchivedTree(reference)).sort();
+		return { archivePath, id, missingBlobs, children, bytes, skippedSymlinks, externalReferences };
 	} finally {
 		release();
 	}
@@ -349,23 +482,36 @@ function parseManifest(bytes: Uint8Array, archive: string): SessionArchiveManife
 	try {
 		value = JSON.parse(TEXT_DECODER.decode(bytes));
 	} catch {
-		throw new SessionTransferError(`Bad session archive ${archive}: manifest.json is not valid JSON.`);
+		throw new SessionTransferError(
+			`Bad session archive ${archive}: manifest.json is not valid JSON.`,
+			"invalid-archive",
+		);
 	}
 	if (!isRecord(value)) {
-		throw new SessionTransferError(`Bad session archive ${archive}: manifest.json is not an object.`);
+		throw new SessionTransferError(
+			`Bad session archive ${archive}: manifest.json is not an object.`,
+			"invalid-archive",
+		);
 	}
 	const { version, id, cwd, omp } = value;
 	if (typeof version !== "number") {
-		throw new SessionTransferError(`Bad session archive ${archive}: manifest.json has no version.`);
+		throw new SessionTransferError(
+			`Bad session archive ${archive}: manifest.json has no version.`,
+			"invalid-archive",
+		);
 	}
 	if (version !== SESSION_ARCHIVE_VERSION) {
 		const hint = version > SESSION_ARCHIVE_VERSION ? " Update omp on this machine." : "";
 		throw new SessionTransferError(
 			`Unsupported session archive version ${version} in ${archive}: omp ${VERSION} reads version ${SESSION_ARCHIVE_VERSION}.${hint}`,
+			"invalid-archive",
 		);
 	}
 	if (typeof id !== "string" || typeof cwd !== "string" || typeof omp !== "string") {
-		throw new SessionTransferError(`Bad session archive ${archive}: manifest.json needs string id, cwd, and omp.`);
+		throw new SessionTransferError(
+			`Bad session archive ${archive}: manifest.json needs string id, cwd, and omp.`,
+			"invalid-archive",
+		);
 	}
 	return { version, id, cwd, omp };
 }
@@ -389,7 +535,7 @@ async function readSessionArchive(archive: string): Promise<SessionArchiveConten
 		);
 	} catch (error) {
 		if (error instanceof ArchiveError) {
-			throw new SessionTransferError(`Bad session archive ${archive}: ${error.message}`);
+			throw new SessionTransferError(`Bad session archive ${archive}: ${error.message}`, "invalid-archive");
 		}
 		throw error;
 	}
@@ -410,53 +556,151 @@ async function readSessionArchive(archive: string): Promise<SessionArchiveConten
 		} else {
 			throw new SessionTransferError(
 				`Bad session archive ${archive}: unexpected member "${formatArchivePathForError(name)}".`,
+				"invalid-archive",
 			);
 		}
 	}
-	if (!manifestBytes) throw new SessionTransferError(`Bad session archive ${archive}: no manifest.json.`);
+	if (!manifestBytes) {
+		throw new SessionTransferError(`Bad session archive ${archive}: no manifest.json.`, "invalid-archive");
+	}
 	const manifest = parseManifest(manifestBytes, archive);
-	if (!journal) throw new SessionTransferError(`Bad session archive ${archive}: no session.jsonl.`);
+	if (!journal) throw new SessionTransferError(`Bad session archive ${archive}: no session.jsonl.`, "invalid-archive");
 
 	const parsed = parseSessionContent(TEXT_DECODER.decode(journal));
 	const header = parsed.entries[0];
 	if (parsed.invalidHeader || header?.type !== "session") {
-		throw new SessionTransferError(`Bad session archive ${archive}: session.jsonl has no session header.`);
+		throw new SessionTransferError(
+			`Bad session archive ${archive}: session.jsonl has no session header.`,
+			"invalid-archive",
+		);
 	}
 	if (header.id !== manifest.id) {
 		throw new SessionTransferError(
 			`Bad session archive ${archive}: manifest id ${manifest.id} does not match session id ${header.id}.`,
+			"invalid-archive",
 		);
 	}
 	if (!SESSION_ID_RE.test(header.id)) {
-		throw new SessionTransferError(`Bad session archive ${archive}: invalid session id.`);
+		throw new SessionTransferError(`Bad session archive ${archive}: invalid session id.`, "invalid-archive");
 	}
 	for (const [hash, bytes] of blobs) {
 		const actual = new Bun.SHA256().update(bytes).digest("hex");
 		if (actual !== hash) {
 			throw new SessionTransferError(
 				`Bad session archive ${archive}: blob ${hash} fails its sha256 check (content hashes to ${actual}). Nothing was unpacked.`,
+				"invalid-archive",
 			);
 		}
 	}
 	return { manifest, journal, header, entries: parsed.entries.filter(isBodyEntry), artifacts, blobs };
 }
 
+/** Canonical JSON of `value`: object keys sorted at every depth, so key order never decides equality. */
+function canonicalJson(value: unknown): string {
+	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+	if (isRecord(value)) {
+		const keys = Object.keys(value)
+			.filter(key => value[key] !== undefined)
+			.sort();
+		return `{${keys.map(key => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
+	}
+	return JSON.stringify(value) ?? "null";
+}
+
+function sameEntryContent(local: SessionEntry, incoming: SessionEntry): boolean {
+	return local.id === incoming.id && canonicalJson(local) === canonicalJson(incoming);
+}
+
+/** How a local transcript lines up with the incoming one. */
+interface PrefixMatch {
+	/** Leading incoming entries the local copy holds. */
+	matched: number;
+	/** Whether the local copy holds `departed` markers the incoming transcript lacks. */
+	skippedDeparted: boolean;
+}
+
 /**
- * Whether `local` is a prefix of `incoming` by entry id. `departed` markers
- * only `local` has are skipped: they are appended to the copy left behind
- * after it was packed, so they never reach the copy that moved on.
+ * Whether `local` is a prefix of `incoming` under `same`, and how much of
+ * `incoming` it covers. `departed` markers only `local` has are skipped: they
+ * are appended to the copy left behind after it was packed, so they never
+ * reach the copy that moved on. `undefined` when `local` diverged.
  */
-function isTranscriptPrefix(local: readonly SessionEntry[], incoming: readonly SessionEntry[]): boolean {
+function matchTranscriptPrefix(
+	local: readonly SessionEntry[],
+	incoming: readonly SessionEntry[],
+	same: (local: SessionEntry, incoming: SessionEntry) => boolean,
+): PrefixMatch | undefined {
 	let next = 0;
+	let skippedDeparted = false;
 	for (const entry of local) {
-		if (next < incoming.length && incoming[next].id === entry.id) {
+		if (next < incoming.length && same(entry, incoming[next])) {
 			next++;
 			continue;
 		}
-		if (sessionTransferDetails(entry)?.kind === "departed") continue;
-		return false;
+		if (sessionTransferDetails(entry)?.kind === "departed") {
+			skippedDeparted = true;
+			continue;
+		}
+		return undefined;
 	}
-	return true;
+	return { matched: next, skippedDeparted };
+}
+
+/** A local copy of the session being unpacked: its file and body entries. */
+interface LocalCopy {
+	file: string;
+	entries: SessionEntry[];
+}
+
+/**
+ * Whether `local` is the incoming transcript, content for content, followed
+ * by the `arrived` marker operation `operationId` appended: that operation
+ * already unpacked this archive. Later entries are the session's own work.
+ */
+function isReplayOf(local: readonly SessionEntry[], incoming: readonly SessionEntry[], operationId: string): boolean {
+	if (local.length <= incoming.length) return false;
+	for (let index = 0; index < incoming.length; index++) {
+		if (!sameEntryContent(local[index], incoming[index])) return false;
+	}
+	const marker = sessionTransferDetails(local[incoming.length]);
+	return marker?.kind === "arrived" && marker.operationId === operationId;
+}
+
+/**
+ * Strict import rules over every local copy; throws before anything is
+ * written. Returns the file of a copy this operation already unpacked
+ * (nothing to do), or `undefined` when the unpack may go ahead.
+ *
+ * A copy that is the retained source of a completed handoff (it holds a
+ * local-only `departed` marker) is replaced without confirmation; any other
+ * copy shorter than the archive needs `allowPrefixReplace`.
+ */
+function checkStrictLocalCopies(
+	copies: readonly LocalCopy[],
+	incoming: readonly SessionEntry[],
+	options: UnpackSessionOptions,
+): string | undefined {
+	const diverged: string[] = [];
+	const behind: string[] = [];
+	for (const copy of copies) {
+		if (options.operationId && isReplayOf(copy.entries, incoming, options.operationId)) return copy.file;
+		const match = matchTranscriptPrefix(copy.entries, incoming, sameEntryContent);
+		if (!match) diverged.push(copy.file);
+		else if (match.matched < incoming.length && !match.skippedDeparted) behind.push(copy.file);
+	}
+	if (diverged.length > 0) {
+		throw new SessionTransferError(
+			`Cannot unpack: local copy ${diverged.join(", ")} is not a content-equal prefix of the archive. Nothing was changed.`,
+			"diverged",
+		);
+	}
+	if (behind.length > 0 && !options.allowPrefixReplace) {
+		throw new SessionTransferError(
+			`Cannot unpack: local copy ${behind.join(", ")} holds fewer entries than the archive and would be replaced. Confirm the replacement to continue. Nothing was changed.`,
+			"prefix-replace-requires-confirmation",
+		);
+	}
+	return undefined;
 }
 
 /** Top-level session files holding session `id`: every project bucket, plus `sessionDir` when it lies elsewhere. */
@@ -572,6 +816,13 @@ async function placeSession(
  * of the incoming ones are replaced (restored if placing fails); if any local
  * copy diverged, the incoming transcript lands as a fork with a new id whose
  * `parentSession` is the original id, and local copies stay untouched.
+ *
+ * With `options.strict` the session keeps its id: prefixes are compared by
+ * entry id and content across every project bucket, a diverged copy is
+ * refused, a copy shorter than the archive is refused unless
+ * `allowPrefixReplace`, and an archive this `operationId` already unpacked is
+ * reported as `replayed` without touching anything. All checks run before any
+ * blob or journal is written.
  */
 export async function unpackSession(archivePath: string, options: UnpackSessionOptions): Promise<UnpackSessionResult> {
 	const archive = path.resolve(archivePath);
@@ -580,9 +831,33 @@ export async function unpackSession(archivePath: string, options: UnpackSessionO
 	const contents = await readSessionArchive(archive);
 	const { header } = contents;
 	const id = header.id;
+	assertNotReserved(id, { operationId: options.operationId });
 	const recordedCwd = header.cwd || contents.manifest.cwd;
 	const sessionDir = options.sessionDir ? path.resolve(options.sessionDir) : SessionManager.getDefaultSessionDir(cwd);
-	const arrival: SessionTransferDetails = { kind: "arrived", fromCwd: recordedCwd, cwd };
+	const arrival: SessionTransferDetails = {
+		kind: "arrived",
+		fromCwd: recordedCwd,
+		cwd,
+		...(options.operationId ? { operationId: options.operationId } : {}),
+	};
+
+	const localCopies = await findLocalCopies(id, sessionDir);
+	const localBodies: LocalCopy[] = [];
+	for (const file of localCopies) {
+		localBodies.push({ file, entries: (await loadEntriesFromFile(file)).filter(isBodyEntry) });
+	}
+	let diverged = false;
+	if (options.strict) {
+		const replayed = checkStrictLocalCopies(localBodies, contents.entries, options);
+		if (replayed) {
+			logger.info("Session already unpacked by this operation", { id, sessionFile: replayed });
+			return { sessionFile: replayed, id, mode: "replayed" };
+		}
+	} else {
+		diverged = localBodies.some(
+			copy => !matchTranscriptPrefix(copy.entries, contents.entries, (local, incoming) => local.id === incoming.id),
+		);
+	}
 
 	// Blobs first: the loader hydrates image refs while the journal is opened.
 	// Content-addressed and verified, so an aborted unpack leaves nothing wrong.
@@ -598,13 +873,6 @@ export async function unpackSession(archivePath: string, options: UnpackSessionO
 		const stagedArtifacts = stagedFile.slice(0, -".jsonl".length);
 		for (const [relative, bytes] of contents.artifacts) {
 			await Bun.write(path.join(stagedArtifacts, ...relative.split("/")), bytes);
-		}
-
-		const localCopies = await findLocalCopies(id, sessionDir);
-		let diverged = false;
-		for (const file of localCopies) {
-			const entries = (await loadEntriesFromFile(file)).filter(isBodyEntry);
-			if (!isTranscriptPrefix(entries, contents.entries)) diverged = true;
 		}
 
 		if (diverged) {
@@ -647,15 +915,26 @@ export async function unpackSession(archivePath: string, options: UnpackSessionO
 	}
 }
 
+/** Options for {@link markSessionMoved}. */
+export interface MarkSessionMovedOptions {
+	/** Transfer operation moving the session; recorded on the marker and passes a reservation it holds. */
+	operationId?: string;
+}
+
 /**
  * Append a `departed` marker to `sessionFile`: the session moved to `label`
  * and this copy is stale. Refuses a session another live omp process writes.
  */
-export async function markSessionMoved(sessionFile: string, label: string): Promise<void> {
+export async function markSessionMoved(
+	sessionFile: string,
+	label: string,
+	options: MarkSessionMovedOptions = {},
+): Promise<void> {
 	const target = path.resolve(sessionFile);
 	const to = label.trim();
 	if (!to) throw new SessionTransferError("The move label must not be empty.");
 	const id = await requireSessionId(target);
+	assertNotReserved(id, { operationId: options.operationId });
 	const release = claimSessionOrRefuse(id, target, "mark moved");
 	try {
 		const manager = await SessionManager.open(target, path.dirname(target), undefined, {
@@ -663,7 +942,11 @@ export async function markSessionMoved(sessionFile: string, label: string): Prom
 			suppressBreadcrumb: true,
 		});
 		try {
-			await appendTransferNotice(manager, { kind: "departed", to });
+			await appendTransferNotice(manager, {
+				kind: "departed",
+				to,
+				...(options.operationId ? { operationId: options.operationId } : {}),
+			});
 		} finally {
 			await manager.close();
 		}

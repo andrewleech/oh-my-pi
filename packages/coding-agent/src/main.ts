@@ -142,7 +142,7 @@ import {
 } from "./session/session-listing";
 import { ForkSourceNotFoundError, SessionManager, SessionMoveRefusedError } from "./session/session-manager";
 import { sessionDirForCwd } from "./session/session-paths";
-import { forkIfMovedAway } from "./session/session-transfer";
+import { forkIfMovedAway, SessionTransferError } from "./session/session-transfer";
 import { shouldShowStartupSplash } from "./startup-splash";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
 import { discoverTitleSystemPromptFile, resolvePromptInput } from "./system-prompt";
@@ -987,11 +987,14 @@ export class SessionResolutionError extends Error {
 	}
 }
 
-/** Runs `fn`, turning a {@link SessionResolutionError} into a clean CLI exit. */
+/** Runs `fn`, reporting session-resolution and transfer-reservation failures cleanly. */
 async function exitOnSessionResolutionError<T>(fn: () => T | Promise<T>): Promise<T> {
 	try {
 		return await fn();
 	} catch (error: unknown) {
+		if (error instanceof SessionTransferError && error.code === "reserved") {
+			error = new SessionResolutionError(error.message);
+		}
 		if (!(error instanceof SessionResolutionError)) throw error;
 		process.stderr.write(`${chalk.red(`Error: ${error.message}`)}\n`);
 		if (error.hint) process.stderr.write(`${chalk.dim(error.hint)}\n`);
