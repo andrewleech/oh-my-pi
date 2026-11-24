@@ -268,21 +268,32 @@ function valueSliceEnd(json: string, offset: number, budget: number): number {
 /**
  * Outcome of {@link CollabHost.requestGuestUi}. `answered` carries the guest's
  * response (an `undefined` value is a genuine guest cancel); `unavailable`
- * means the collab channel went away (teardown, relay drop) or the request was
- * aborted before any guest answered — callers MUST NOT treat it as a cancel.
+ * means delivery was refused or interrupted; neither is a guest cancel.
+ * `legacy` means a form needs a per-field fallback for a legacy writer.
  */
-export type CollabGuestUiResult = { kind: "answered"; value: CollabUiResponseValue } | { kind: "unavailable" };
+export type CollabGuestUiResult =
+	| { kind: "answered"; value: CollabUiResponseValue }
+	| { kind: "unavailable" }
+	| { kind: "legacy" };
 
 interface PendingCollabUiRequest {
 	reqId: number;
+	kind: CollabUiRequest["kind"];
 	frame: EncodedFrame;
 	promise: Promise<CollabGuestUiResult>;
 	settle(result: CollabGuestUiResult): void;
 	responsePending?: boolean;
+	retriesPending?: number;
 	/** Peers that were handed this dialog and can still answer it. */
 	recipients: Set<number>;
+	holders: Set<number>;
+	audience?: "legacy" | "form";
+	signal?: AbortSignal;
 	retainOnReconnect?: boolean;
 	inputKind: CollabInputKind;
+	validate?: (value: CollabUiResponseValue) => boolean;
+	canDeliverForm?: () => boolean;
+	formDeliveryChecked?: boolean;
 }
 
 /** The JSON a fetch-value transfer serves, fixed when its first slice passed the hash check. */
@@ -294,6 +305,8 @@ interface ValueTransfer {
 interface CollabPeer {
 	name: string;
 	canWrite: boolean;
+	/** Optional features the guest announced at hello, such as `form-v2` for complete Ask forms. */
+	capabilities: string[];
 	fetches: number;
 	/**
 	 * A history page is queued. A page is a deep copy of up to the whole
@@ -542,10 +555,10 @@ export class CollabHost {
 	}
 
 	/**
-	 * Mirror a host-side question to writable guests. Accepted from
-	 * construction until teardown — including while the relay connection is
-	 * still being established — so a dialog raised by an extension's
-	 * `session_start` hook is retained for the first writer that joins.
+	 * Mirror a host-side question to writable guests. Requests are retained while
+	 * connecting. A form returns `legacy` when only legacy writers are available.
+	 * Before the first form delivery, `canDeliverForm` can refuse delivery. A form's
+	 * non-cancel response must pass `validate`, when supplied.
 	 * Set `retainOnReconnect` only for a request backed by a local dialog whose
 	 * lifetime still owns the signal: authenticated writers can then resume it
 	 * after a transport reconnect. Stop and session replacement always discard it.
@@ -561,10 +574,21 @@ export class CollabHost {
 	requestGuestUi(
 		request: CollabUiRequestDraft,
 		signal?: AbortSignal,
-		options?: { retainOnReconnect?: boolean; ask?: boolean },
+		options?: {
+			retainOnReconnect?: boolean;
+			ask?: boolean;
+			validate?: (value: CollabUiResponseValue) => boolean;
+			canDeliverForm?: () => boolean;
+			audience?: "legacy" | "form";
+		},
 	): Promise<CollabGuestUiResult> | null {
 		if (!this.#guestTrafficAllowed() || signal?.aborted || this.#pendingUi.size >= MAX_PENDING_UI_REQUESTS)
 			return null;
+		if (request.kind === "form" && !options?.audience && !this.#hasFormPeers() && this.#hasWritablePeers())
+			return Promise.resolve({ kind: "legacy" });
+		const formDeliveryChecked = request.kind === "form" && this.#hasFormPeers();
+		if (formDeliveryChecked && options?.canDeliverForm && !options.canDeliverForm())
+			return Promise.resolve({ kind: "unavailable" });
 		const reqId = ++this.#uiReqSeq;
 		const fullRequest: CollabUiRequest = { ...request, reqId };
 		// Never send or retain a truncated approval. Measure the actual JSON (including
@@ -579,13 +603,14 @@ export class CollabHost {
 		}
 		const { promise, resolve } = Promise.withResolvers<CollabGuestUiResult>();
 		const recipients = new Set<number>();
+		const holders = new Set<number>();
 		let settled = false;
 		const settle = (result: CollabGuestUiResult): void => {
 			if (settled) return;
 			settled = true;
 			signal?.removeEventListener("abort", onAbort);
 			this.#pendingUi.delete(reqId);
-			this.#endUiRequest(reqId, recipients);
+			this.#endUiRequest(reqId, holders);
 			resolve(result);
 		};
 		const onAbort = (): void => settle({ kind: "unavailable" });
@@ -593,19 +618,44 @@ export class CollabHost {
 		// The queue can refuse a targeted frame and the caller has no timeout, so track
 		// who actually holds the dialog. With no writer connected yet, the ask waits for
 		// the first one to join; writers that all refused it can never answer.
-		const hadWritable = this.#hasWritablePeers();
-		for (const peerId of this.#sendWritablePeers(frame)) recipients.add(peerId);
+		const hadWritable = this.#hasEligiblePeers(options?.audience ?? (request.kind === "form" ? "form" : undefined));
+		for (const peerId of this.#sendWritablePeers(frame, undefined, options?.audience, request.kind === "form")) {
+			recipients.add(peerId);
+			holders.add(peerId);
+		}
 		this.#pendingUi.set(reqId, {
 			reqId,
+			kind: request.kind,
 			frame,
 			promise,
 			recipients,
-			settle,
+			holders,
+			audience: options?.audience,
+			signal,
 			retainOnReconnect: options?.retainOnReconnect,
 			inputKind: request.kind === "select" && request.approval ? "approval" : options?.ask ? "ask" : "dialog",
+			settle,
+			validate: options?.validate,
+			canDeliverForm: options?.canDeliverForm,
+			formDeliveryChecked,
 		});
 		if (hadWritable && recipients.size === 0) settle({ kind: "unavailable" });
 		return promise;
+	}
+
+	/** Allow form-capable writers to take an existing legacy field request. */
+	allowFormPeersForFields(signal: AbortSignal): void {
+		if (signal.aborted) return;
+		for (const pending of this.#pendingUi.values()) {
+			if (pending.signal !== signal || pending.audience !== "legacy") continue;
+			pending.audience = undefined;
+			if (pending.responsePending) continue;
+			for (const peer of this.#sendWritablePeers(pending.frame, pending.recipients)) {
+				pending.recipients.add(peer);
+				pending.holders.add(peer);
+			}
+			if (pending.recipients.size === 0 && this.#hasWritablePeers()) pending.settle({ kind: "unavailable" });
+		}
 	}
 
 	#hasWritablePeers(): boolean {
@@ -615,20 +665,37 @@ export class CollabHost {
 		return false;
 	}
 
+	#hasFormPeers(): boolean {
+		for (const peer of this.#peers.values()) {
+			if (peer.canWrite && peer.capabilities.includes("form-v2")) return true;
+		}
+		return false;
+	}
+
+	#hasEligiblePeers(audience?: "legacy" | "form"): boolean {
+		for (const peer of this.#peers.values()) {
+			if (peer.canWrite && (!audience || peer.capabilities.includes("form-v2") === (audience === "form")))
+				return true;
+		}
+		return false;
+	}
+
 	/** @returns the writable peers outside {@link skip} the frame was admitted for. */
-	#sendWritablePeers(frame: CollabFrame | EncodedFrame, skip?: ReadonlySet<number>): number[] {
+	#sendWritablePeers(frame: CollabFrame | EncodedFrame, skip?: ReadonlySet<number>, audience?: "legacy" | "form", form = false): number[] {
 		const socket = this.#socket;
 		if (!socket || this.#sendSuppressed(frame)) return [];
 		const admitted: number[] = [];
 		for (const [peerId, peer] of this.#peers) {
 			if (!peer.canWrite || skip?.has(peerId)) continue;
+			if (audience && peer.capabilities.includes("form-v2") !== (audience === "form")) continue;
+			if (form && !peer.capabilities.includes("form-v2")) continue;
 			if (socket.send(frame, peerId)) admitted.push(peerId);
 		}
 		return admitted;
 	}
 
 	/**
-	 * Dismiss a settled ask on every writer. A holder the queue refused for capacity
+	 * Dismiss a settled ask on every holder. A holder the queue refused for capacity
 	 * alone would keep the dialog open with nothing left to close it, so the end falls
 	 * back to a broadcast, which replica-bearing admission delivers or ends the room
 	 * over. Guests ignore an end for a request they never held. A holder that left or
@@ -637,9 +704,9 @@ export class CollabHost {
 	#endUiRequest(reqId: number, recipients: ReadonlySet<number>): void {
 		const frame: CollabFrame = { t: "ui-request-end", reqId };
 		const socket = this.#socket;
-		const admitted = new Set(this.#sendWritablePeers(frame));
+		if (!socket || this.#sendSuppressed(frame)) return;
 		for (const peerId of recipients) {
-			if (admitted.has(peerId) || !this.#peers.get(peerId)?.canWrite || !socket?.isAdmitting(peerId)) continue;
+			if (!this.#peers.get(peerId)?.canWrite || socket.send(frame, peerId) || !socket.isAdmitting(peerId)) continue;
 			this.#broadcast(frame);
 			return;
 		}
@@ -652,11 +719,18 @@ export class CollabHost {
 	 * with none, it waits for the next writer, which a shed guest's rejoin is. An
 	 * answer awaiting a session transition owns the outcome instead.
 	 */
-	#dropAskRecipient(peer: number): void {
+	#dropAskRecipient(peer: number, formOnly = false): void {
 		const writersRemain = this.#hasWritablePeers();
+		const formWritersRemain = this.#hasFormPeers();
 		for (const pending of this.#pendingUi.values()) {
+			if (formOnly && pending.kind !== "form") continue;
+			pending.holders.delete(peer);
 			if (!pending.recipients.delete(peer) || pending.recipients.size > 0) continue;
-			if (writersRemain && !pending.responsePending) pending.settle({ kind: "unavailable" });
+			if (pending.responsePending || pending.retriesPending) continue;
+			if (pending.kind === "form" && !pending.audience && !formWritersRemain && writersRemain)
+				pending.settle({ kind: "legacy" });
+			else if (this.#hasEligiblePeers(pending.audience ?? (pending.kind === "form" ? "form" : undefined)))
+				pending.settle({ kind: "unavailable" });
 		}
 	}
 
@@ -1112,7 +1186,14 @@ export class CollabHost {
 		if (!this.#guestTrafficAllowed()) return;
 		switch (frame.t) {
 			case "hello":
-				this.#handleHello(frame.name, frame.proto, frame.writeToken, frame.snapshot, fromPeer);
+				this.#handleHello(
+					frame.name,
+					frame.proto,
+					frame.writeToken,
+					frame.snapshot,
+					frame.capabilities,
+					fromPeer,
+				);
 				break;
 			case "prompt":
 				if (this.#rejectWhileStarting("prompting", fromPeer)) break;
@@ -1187,6 +1268,7 @@ export class CollabHost {
 		proto: number,
 		writeToken: string | undefined,
 		snapshotRequest: unknown,
+		capabilities: string[] | undefined,
 		fromPeer: number,
 	): void {
 		// A guest told to leave is not welcomed again; the goodbye is repeated if it was lost.
@@ -1215,9 +1297,13 @@ export class CollabHost {
 		const cleanName = name.trim().slice(0, 64) || `guest-${fromPeer}`;
 		const canWrite = this.#verifyWriteToken(writeToken);
 		const firstPeer = this.#peers.size === 0;
+		const peerCapabilities = Array.isArray(capabilities)
+			? capabilities.filter((value): value is string => typeof value === "string")
+			: [];
 		const peer: CollabPeer = {
 			name: cleanName,
 			canWrite,
+			capabilities: peerCapabilities,
 			fetches: 0,
 			paging: false,
 			tailRequest: parseTailRequest(snapshotRequest),
@@ -1246,8 +1332,38 @@ export class CollabHost {
 		// may predate this welcome; with no other peer to keep current, the welcome
 		// becomes the baseline.
 		if (firstPeer) this.#lastStateJson = JSON.stringify(state);
-		// A hello without the write token demotes the peer; it can no longer answer.
-		if (!canWrite) this.#dropAskRecipient(fromPeer);
+		if (canWrite) {
+			for (const pending of this.#pendingUi.values()) {
+				if (!pending.audience || peerCapabilities.includes("form-v2") === (pending.audience === "form")) continue;
+				pending.holders.delete(fromPeer);
+				if (
+					!pending.recipients.delete(fromPeer) ||
+					pending.recipients.size ||
+					pending.responsePending ||
+					pending.retriesPending
+				)
+					continue;
+				if (this.#hasEligiblePeers(pending.audience)) pending.settle({ kind: "unavailable" });
+			}
+			if (!peerCapabilities.includes("form-v2")) {
+				this.#dropAskRecipient(fromPeer, true);
+				if (!this.#hasFormPeers()) {
+					for (const pending of this.#pendingUi.values()) {
+						if (
+							pending.kind === "form" &&
+							!pending.audience &&
+							!pending.retriesPending &&
+							pending.recipients.size === 0 &&
+							!pending.responsePending
+						)
+							pending.settle({ kind: "legacy" });
+					}
+				}
+			}
+		} else {
+			// A hello without the write token demotes the peer; it can no longer answer.
+			this.#dropAskRecipient(fromPeer);
+		}
 		// A guest re-joining (after a stale history cursor, say) never left.
 		if (!rejoin) {
 			this.#ctx.session.emitNotice(
@@ -1258,6 +1374,28 @@ export class CollabHost {
 		}
 		this.#updateStatusSegment();
 		this.#scheduleStateBroadcast();
+	}
+
+	/**
+	 * The open questions a writable guest may answer, for a welcome to replay: those for its audience and, for a
+	 * complete form, only to a guest that can show one. A form the host can no longer deliver is settled instead.
+	 */
+	#replayableAsks(peer: CollabPeer): PendingCollabUiRequest[] {
+		const formCapable = peer.capabilities.includes("form-v2");
+		const replayed: PendingCollabUiRequest[] = [];
+		for (const pending of [...this.#pendingUi.values()]) {
+			if (pending.responsePending) continue;
+			if (pending.audience && formCapable !== (pending.audience === "form")) continue;
+			if (pending.kind === "form") {
+				if (!formCapable) continue;
+				if (!pending.formDeliveryChecked && pending.canDeliverForm && !pending.canDeliverForm()) {
+					pending.settle({ kind: "unavailable" });
+					continue;
+				}
+			}
+			replayed.push(pending);
+		}
+		return replayed;
 	}
 
 	/**
@@ -1314,9 +1452,7 @@ export class CollabHost {
 				history: snapshot.history,
 				leafId,
 			});
-			const replayed = peer.canWrite
-				? [...this.#pendingUi.values()].filter(pending => !pending.responsePending)
-				: [];
+			const replayed = peer.canWrite ? this.#replayableAsks(peer) : [];
 			const asks = replayed.map(pending => pending.frame);
 			// Trains sharing a snapshot are charged for it once, through `shared`.
 			const shared = snapshot.trains > 1;
@@ -1335,7 +1471,11 @@ export class CollabHost {
 			) {
 				admitted.add(peerId);
 				this.#guestLeafId = leafId;
-				for (const pending of replayed) pending.recipients.add(peerId);
+				for (const pending of replayed) {
+					pending.recipients.add(peerId);
+					pending.holders.add(peerId);
+					if (pending.kind === "form") pending.formDeliveryChecked = true;
+				}
 			} else {
 				refused(peerId);
 			}
@@ -1710,10 +1850,23 @@ export class CollabHost {
 		const pending = this.#pendingUi.get(reqId);
 		if (pending) {
 			if (!pending.recipients.has(fromPeer)) return;
+			const invalid =
+				pending.kind === "form" && value !== undefined && pending.validate && !pending.validate(value);
 			if (pending.responsePending) {
-				// The guest dismissed its dialog on submitting, so it holds the ask no more and
-				// a transition replay must re-pose it there.
+				// This response did not win; re-pose the request if the winning peer leaves.
 				pending.recipients.delete(fromPeer);
+				return;
+			}
+			if (invalid) {
+				pending.recipients.delete(fromPeer);
+				if (suspended) {
+					void this.#settleUiAfterTransition(pending, value, fromPeer, true);
+				} else if (this.#socket?.send(pending.frame, fromPeer)) {
+					pending.recipients.add(fromPeer);
+				} else {
+					this.#dismissUiHolder(pending, fromPeer);
+					if (pending.recipients.size === 0) pending.settle({ kind: "unavailable" });
+				}
 				return;
 			}
 			if (suspended) {
@@ -1729,14 +1882,26 @@ export class CollabHost {
 		this.#send({ t: "ui-request-end", reqId }, fromPeer);
 	}
 
+	#dismissUiHolder(pending: PendingCollabUiRequest, peer: number): void {
+		if (!pending.holders.has(peer)) return;
+		const frame: CollabFrame = { t: "ui-request-end", reqId: pending.reqId };
+		if (this.#socket?.send(frame, peer)) pending.holders.delete(peer);
+		else if (this.#socket?.isAdmitting(peer)) {
+			this.#broadcast(frame);
+			pending.recipients.clear();
+			pending.holders.clear();
+		} else pending.holders.delete(peer);
+	}
+
 	async #settleUiAfterTransition(
 		pending: PendingCollabUiRequest,
 		value: CollabUiResponseValue,
 		fromPeer: number,
+		retry = false,
 	): Promise<void> {
-		// At most one answer per existing request; stop/local cancellation wakes
-		// the wait even if a session hook never finishes.
-		pending.responsePending = true;
+		// Only a valid answer reserves the outcome while the transition completes.
+		if (retry) pending.retriesPending = (pending.retriesPending ?? 0) + 1;
+		else pending.responsePending = true;
 		const { reqId } = pending;
 		const peer = this.#peers.get(fromPeer);
 		try {
@@ -1749,22 +1914,41 @@ export class CollabHost {
 				this.#ctx.session.isSessionTransitioning
 			);
 			if (this.#pendingUi.get(reqId) !== pending || !this.#guestTrafficAllowed()) return;
-			if (peer?.canWrite && this.#peers.get(fromPeer) === peer) {
+			if (retry && pending.responsePending) return;
+			if (!retry && peer?.canWrite && this.#peers.get(fromPeer) === peer) {
 				pending.settle({ kind: "answered", value });
 				return;
 			}
 			// Re-pose only to writers not already holding it, and record who took it.
-			const hadWritable = this.#hasWritablePeers();
+			const hadWritable = this.#hasEligiblePeers(
+				pending.audience ?? (pending.kind === "form" ? "form" : undefined),
+			);
 			const holders = new Set(pending.recipients);
-			for (const peerId of this.#sendWritablePeers(pending.frame, holders)) {
+			const admitted = this.#sendWritablePeers(pending.frame, holders, pending.audience, pending.kind === "form");
+			for (const peerId of admitted) {
 				pending.recipients.add(peerId);
+				pending.holders.add(peerId);
 			}
+			if (retry && !pending.recipients.has(fromPeer)) this.#dismissUiHolder(pending, fromPeer);
 			if (hadWritable && pending.recipients.size === 0) pending.settle({ kind: "unavailable" });
 		} catch (error) {
 			logger.warn("Collab UI response could not await session transition", { error: String(error) });
 			pending.settle({ kind: "unavailable" });
 		} finally {
-			pending.responsePending = false;
+			if (retry) pending.retriesPending = (pending.retriesPending ?? 1) - 1;
+			else pending.responsePending = false;
+			if (
+				this.#pendingUi.get(reqId) === pending &&
+				pending.kind === "form" &&
+				!pending.audience &&
+				pending.recipients.size === 0 &&
+				!pending.responsePending &&
+				!pending.retriesPending &&
+				this.#guestTrafficAllowed() &&
+				!this.#hasFormPeers() &&
+				this.#hasWritablePeers()
+			)
+				pending.settle({ kind: "legacy" });
 		}
 	}
 
@@ -1893,6 +2077,7 @@ export class CollabHost {
 		for (const pending of this.#pendingUi.values()) {
 			// Old-room ids may be reissued; only a writer that says hello again holds it.
 			pending.recipients.clear();
+			pending.holders.clear();
 			if (!pending.retainOnReconnect) pending.settle({ kind: "unavailable" });
 		}
 		this.#updateStatusSegment();

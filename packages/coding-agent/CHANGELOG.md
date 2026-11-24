@@ -32,6 +32,10 @@
 - A Collab guest resynced after the host dropped its backlog now receives exactly the welcome a joining guest does: the host builds both in one place, so nothing a join provides is lost on a resync.
 - A queued `message_update` whose delta carries no text, such as a tool call's arguments, is replaced by the next update of its message instead of piling up behind a stalled uplink.
 - A Collab terminal guest asks the host for a fresh snapshot, instead of joining on one, when the parent links of the host's active branch in it are broken or loop.
+### Added
+
+- Writable Collab browser guests can answer a complete Ask form with its context. Older guests keep field-by-field prompts ([#20344](https://github.com/can1357/oh-my-pi/pull/20344) by [@andrewleech](https://github.com/andrewleech)).
+- Added the `mediaNotices` option to the HTML form parser ([#20344](https://github.com/can1357/oh-my-pi/pull/20344) by [@andrewleech](https://github.com/andrewleech)).
 
 ## [19.8.8] - 2026-12-21
 

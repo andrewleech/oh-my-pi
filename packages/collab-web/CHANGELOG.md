@@ -18,6 +18,7 @@
 - A web guest rejects a snapshot that holds more or fewer entries than its welcome promised and loads a fresh one, counts the host questions replayed behind a welcome as snapshot progress, and loads a fresh snapshot when applying a snapshot chunk or an entry fails.
 - A frame sealed across an intentional close is no longer sent on the next connection, and an old connection's frame that fails to decrypt no longer closes its successor.
 - A web guest keeps showing only the host's active branch when it loads a trimmed value or earlier messages, and loads a fresh snapshot when that branch has a missing ancestor or a parent loop instead of showing a partial transcript. A leaf update that arrives ahead of the welcome is ignored.
+- Render whole-form Ask requests for browser guests ([#20344](https://github.com/can1357/oh-my-pi/pull/20344) by [@andrewleech](https://github.com/andrewleech)).
 
 ## [19.5.1] - 2026-12-11
 
