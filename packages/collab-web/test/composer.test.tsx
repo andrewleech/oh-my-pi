@@ -145,6 +145,32 @@ describe("Composer slash commands", () => {
 	});
 });
 
+it("renders whole-form requests with a cancel action", () => {
+	const html = renderToStaticMarkup(<Composer client={client} snapshot={snapshot({
+		reqId: 4,
+		kind: "form",
+		title: "Questions",
+		html: '<form><label><input type="radio" name="answer" value="yes">Yes</label><label><input type="radio" name="answer" value="no">No</label></form>',
+	})} />);
+	for (const label of ["Questions", "Other", "Submit", "Cancel"]) expect(html).toContain(label);
+});
+
+it("preserves a whitespace-only host editor draft and keeps submit enabled", () => {
+	const html = renderToStaticMarkup(<Composer client={client} snapshot={snapshot({ reqId: 2, kind: "editor", title: "Other", prefill: "   " })} />);
+	expect(html).toContain("Other");
+	expect(html).toContain(">   </textarea>");
+	expect(html).toContain("Submit");
+	let enabled = false;
+	new HTMLRewriter()
+		.on('button[title="submit response"]:not([disabled])', {
+			element() {
+				enabled = true;
+			},
+		})
+		.transform(html);
+	expect(enabled).toBe(true);
+});
+
 describe("Composer image attachments", () => {
 	function attachControls(html: string): { button: boolean; input: string | null } {
 		const found = { button: false, input: null as string | null };

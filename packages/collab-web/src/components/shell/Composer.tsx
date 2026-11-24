@@ -6,6 +6,7 @@ import type { GuestClient, GuestSnapshot } from "../../lib/client";
 import { type CommandSuggestion, commandSuggestions, matchCommand } from "../../lib/commands";
 import { canDecodeImage, decidePromptSend, prepareImageFiles } from "../../lib/prompt-images";
 import { parseCollabLink } from "../../lib/link";
+import { AskForm } from "./AskForm";
 import { AskOptions } from "./AskOptions";
 import { clearPromptDraft, loadPromptDraft, loadPromptHistory, savePromptDraft, savePromptHistory } from "./prompt-history-store";
 import { mergePromptHistory, navigatePromptHistory, promptHistorySwipeDirection, transcriptPrompts, type PromptHistoryCursor, type PromptHistoryItem } from "./prompt-history";
@@ -255,6 +256,7 @@ export const Composer = memo(function Composer({ client, snapshot, rewindDraft }
 	const live = snapshot.phase === "live";
 	const readOnly = snapshot.readOnly;
 	const uiRequest = snapshot.uiRequest;
+	const uiFormStatus = snapshot.uiFormStatus;
 	const commands = snapshot.commands;
 	const commandRunning = snapshot.command?.status === "running";
 	const canPrompt = live && !readOnly;
@@ -582,6 +584,15 @@ export const Composer = memo(function Composer({ client, snapshot, rewindDraft }
 				<div className="sh-ask-title">{uiRequest.title}</div>
 				{uiRequest.kind === "select" ? (
 					<AskOptions request={uiRequest} onPick={label => client.sendUiResponse(uiRequest.reqId, label)} />
+				) : uiRequest.kind === "form" ? (
+					<AskForm
+						key={uiRequest.reqId}
+						reqId={uiRequest.reqId}
+						html={uiRequest.html}
+						pending={uiFormStatus === "pending"}
+						rejected={uiFormStatus === "rejected"}
+						onSubmit={value => client.sendUiResponse(uiRequest.reqId, value)}
+					/>
 				) : (
 					<AskEditor
 						key={uiRequest.reqId}
