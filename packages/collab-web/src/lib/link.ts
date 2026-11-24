@@ -10,6 +10,7 @@
 export type { ParsedCollabLink } from "@oh-my-pi/pi-wire";
 export {
 	COLLAB_PROTO,
+	collabProtoFallback,
 	DEFAULT_RELAY_URL,
 	decodeBase64Url,
 	ENVELOPE_HEADER_LENGTH,

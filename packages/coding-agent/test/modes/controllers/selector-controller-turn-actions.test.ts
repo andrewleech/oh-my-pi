@@ -74,7 +74,7 @@ function harness(draft = "") {
 	} as unknown as InteractiveModeContext;
 	const controller = new SelectorController(ctx);
 	const resume = vi.spyOn(controller, "handleResumeSession").mockResolvedValue(true);
-	return { controller, branchSession, resume, editor, statuses, undone: undone.promise };
+	return { controller, ctx, branchSession, resume, editor, statuses, undone: undone.promise };
 }
 
 describe("SelectorController turn actions", () => {
@@ -86,6 +86,39 @@ describe("SelectorController turn actions", () => {
 		expect(h.branchSession).toHaveBeenCalledWith("u2", { requireIdle: true });
 		expect(h.editor.submitted).toEqual(["second prompt"]);
 		expect(h.statuses.map(([message]) => message)).toEqual(["Retrying the turn"]);
+	});
+
+	it("reports a cancelled rewind without sending a retry", async () => {
+		const h = harness();
+		h.branchSession.mockResolvedValueOnce({ cancelled: true, selectedText: "second prompt", selectedImages: [] });
+
+		await h.controller.runTurnAction("retry", { role: "assistant", at: 21 });
+
+		expect(h.editor.submitted).toEqual([]);
+		expect(h.statuses.map(([message]) => message)).toEqual(["Rewind cancelled"]);
+	});
+
+	it("requests a guest retry from the host", async () => {
+		const h = harness();
+		const rewind = vi.fn();
+		Object.assign(h.ctx, { collabGuest: { canRewind: true, rewind } });
+
+		await h.controller.runTurnAction("retry", { role: "assistant", at: 21 });
+
+		expect(rewind).toHaveBeenCalledWith("u2", true);
+		expect(h.branchSession).not.toHaveBeenCalled();
+		expect(h.editor.submitted).toEqual([]);
+	});
+
+	it("does not fork the local replica in a shared session", async () => {
+		const h = harness();
+		const fork = vi.fn();
+		Object.assign(h.ctx, { collabGuest: { canRewind: true }, session: { ...h.ctx.session, fork } });
+
+		await h.controller.runTurnAction("fork", { role: "assistant", at: 21 });
+
+		expect(fork).not.toHaveBeenCalled();
+		expect(h.statuses.map(([message]) => message)).toEqual(["Fork is not available in a shared session"]);
 	});
 
 	it("keeps an unsent draft: retry refuses instead of sending over it", async () => {

@@ -66,6 +66,11 @@ export interface SessionSnapshot {
 	entries: readonly unknown[];
 }
 
+function snapshotEntryId(entry: unknown): string | null {
+	if (typeof entry !== "object" || entry === null || !("id" in entry)) return null;
+	return typeof entry.id === "string" ? entry.id : null;
+}
+
 export function sessionHeader(id: string, cwd = "/tmp"): SessionSnapshot["header"] {
 	return { type: "session", id, timestamp: "2026-07-20T00:00:00Z", cwd };
 }
@@ -81,7 +86,14 @@ export function hostContext(
 			getSessionId: () => snapshot.header.id,
 			getCwd: () => snapshot.header.cwd,
 			snapshotForReplication: () => snapshot,
+			getEntry(id: string) {
+				return this.snapshotForReplication().entries.find(entry => snapshotEntryId(entry) === id);
+			},
+			getLeafId() {
+				return snapshotEntryId(this.snapshotForReplication().entries.at(-1));
+			},
 			onEntryAppended: undefined,
+			onLeafChanged: undefined,
 		},
 		session: {
 			isStreaming: false,
@@ -91,6 +103,7 @@ export function hostContext(
 			model: undefined,
 			thinkingLevel: undefined,
 			subscribe: () => noop,
+			subscribeCommandMetadataChanged: () => noop,
 			emitNotice: noop,
 			promptCustomMessage: resolved,
 			abort: resolved,

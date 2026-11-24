@@ -9,6 +9,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun
 import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
 import type { CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	guestContext,
 	hostContext,
@@ -30,11 +31,17 @@ const snapshot = {
 		message: { role: "user", content: "x".repeat(16 * 1024), timestamp: 0 },
 	})),
 };
+const ctxHost = hostContext({
+	sessionManager: {
+		getEntry: (id: string) => snapshot.entries.find(entry => entry.id === id),
+		getLeafId: () => snapshot.entries.at(-1)?.id ?? null,
+	},
+}, snapshot);
 let link: string;
 
 beforeAll(async () => {
 	installInMemoryRelay();
-	link = (await startHost(hostContext({}, snapshot))).link;
+	link = (await startHost(ctxHost)).link;
 });
 
 afterAll(async () => {
@@ -101,13 +108,13 @@ describe("collab chunked welcome (#3144)", () => {
 	it("releases join ownership when the transport constructor rejects", async () => {
 		const original = globalThis.WebSocket;
 		const failure = new Error("transport setup failed");
+		const ctx = guestContext();
+		const guest = new CollabGuestLink(ctx);
 		globalThis.WebSocket = class {
 			constructor() {
 				throw failure;
 			}
 		} as unknown as typeof WebSocket;
-		const ctx = guestContext();
-		const guest = new CollabGuestLink(ctx);
 		try {
 			await expect(guest.join(link)).rejects.toBe(failure);
 			expect(ctx.collabGuest).toBeUndefined();
@@ -124,6 +131,73 @@ describe("collab chunked welcome (#3144)", () => {
 		const guest = guestRecording(async () => true, []);
 		await expect(guest.join(link)).rejects.toThrow("replica write failed during snapshot resume");
 	});
+
+	it("restores an oversized Snapcompact archive to a TUI guest and applies a live archive", async () => {
+		const before: SessionEntry = {
+			type: "message",
+			id: "before",
+			parentId: null,
+			timestamp: "2026-06-20T00:00:00Z",
+			message: { role: "user", content: "before", timestamp: 0 },
+		};
+		const makeArchive = (id: string, parentId: string): SessionEntry =>
+			({
+				type: "compaction",
+				id,
+				parentId,
+				timestamp: "2026-06-20T00:00:01Z",
+				summary: "archive 😀",
+				firstKeptEntryId: "before",
+				tokensBefore: 100,
+				method: "snapcompact",
+				preserveData: {
+					snapcompact: {
+						text: `start 漢😀 ${"history".repeat(170_000)} end`,
+						frames: [{ data: "aGVsbG8=".repeat(20_000), mimeType: "image/png", cols: 64, rows: 40, chars: 4 }],
+						totalChars: 100,
+						truncatedChars: 0,
+					},
+				},
+			}) as SessionEntry;
+		const first = makeArchive("first", before.id);
+		const next = makeArchive("next", first.id);
+		const original = snapshot.entries.splice(0, snapshot.entries.length, before, first);
+		let loaded: SessionEntry[] = [];
+		const applied = Promise.withResolvers<SessionEntry>();
+		const manager = SessionManager.inMemory();
+		const ctx = guestContext({
+			session: {
+				buildDisplaySessionContext: () => manager.buildSessionContext(),
+				agent: { replaceMessages: () => {} },
+			},
+		});
+		ctx.sessionManager = manager;
+		Object.assign(ctx.session, {
+			switchSession: async (replicaPath: string) => {
+				const lines = (await Bun.file(replicaPath).text()).trimEnd().split("\n");
+				loaded = lines.slice(1).map(line => JSON.parse(line) as SessionEntry);
+				for (const entry of loaded) manager.ingestReplicatedEntry(entry);
+				return true;
+			},
+		});
+		const ingest = manager.ingestReplicatedEntry.bind(manager);
+		manager.ingestReplicatedEntry = entry => {
+			ingest(entry);
+			if (entry.id === next.id) applied.resolve(entry);
+		};
+		const guest = new CollabGuestLink(ctx);
+		try {
+			await guest.join(link);
+			expect(loaded).toEqual([before, first]);
+			snapshot.entries.push(next);
+			ctxHost.sessionManager.onEntryAppended?.(next);
+			expect(await applied.promise).toEqual(next);
+		} finally {
+			await guest.leave("test cleanup").catch(() => {});
+			snapshot.entries.splice(0, snapshot.entries.length, ...original);
+		}
+	});
+
 
 	it("does not clear the old guest session when replica activation is cancelled", async () => {
 		const events: string[] = [];

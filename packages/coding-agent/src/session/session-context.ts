@@ -274,6 +274,14 @@ export function getReadableCompactionEntry(
 	return null;
 }
 
+/** Limit notebook lookup to the context after the latest selected-range archive. */
+export function contextNotesBranch(path: readonly SessionEntry[]): readonly SessionEntry[] {
+	const boundary = path.findLastIndex(
+		entry => entry.type === "compaction" && isRecord(entry.details) && entry.details.selectedRange === true,
+	);
+	return boundary >= 0 ? path.slice(boundary + 1) : path;
+}
+
 export function buildSessionContext(
 	entries: SessionEntry[],
 	leafId?: string | null,
@@ -480,7 +488,8 @@ export function buildSessionContext(
 	// The notebook is injected where its own journal entry sits among the emitted messages,
 	// not at index 0: a later notebook write then leaves every earlier message byte-identical,
 	// so the provider's cached prefix survives a resume.
-	const notes = options?.transcript ? undefined : getContextNotes(path);
+	const notesPath = contextNotesBranch(path);
+	const notes = options?.transcript ? undefined : getContextNotes(notesPath);
 	let notesAt: number | undefined;
 
 	const appendMessage = (entry: SessionEntry) => {
@@ -681,6 +690,7 @@ export function buildSessionContext(
 		) {
 			for (let i = compactionIdx - 1; i > resetBoundaryIdx; i--) {
 				const entry = path[i];
+				if (entry.type === "compaction" && isRecord(entry.details) && entry.details.selectedRange === true) break;
 				if (!isRolloverRequestEntry(entry)) continue;
 				if (i < firstKeptIdx) appendMessage(entry);
 				break;
@@ -750,7 +760,7 @@ export function buildSessionContext(
 	}
 
 	if (notes) {
-		const renderedNotes = renderContextNotes(path);
+		const renderedNotes = renderContextNotes(notesPath);
 		if (renderedNotes.length > 0) {
 			const sourceEntry = path.find(entry => entry.id === notes.entryId);
 			if (sourceEntry) {

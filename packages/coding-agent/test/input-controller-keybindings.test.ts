@@ -125,6 +125,34 @@ describe("InputController keybinding setup", () => {
 		expect(fn.resetDisplayAfterAppearanceRefresh).toHaveBeenCalledTimes(1);
 	});
 
+	it("opens rewind on idle guest double-Escape without rewinding during a host turn", async () => {
+		const settingsState = beginSettingsTest();
+		try {
+			const { ctx, controller } = wired();
+			const guest = { state: { isStreaming: false }, sendAbort: vi.fn() };
+			Object.assign(ctx, { collabGuest: guest });
+			ctx.settings = await Settings.init({ inMemory: true, overrides: { doubleEscapeAction: "rewind" } });
+			ctx.lastEscapeTime = 0;
+			vi.spyOn(Date, "now").mockReturnValue(42_000);
+			controller.handleInterrupt();
+			expect(ctx.showUserMessageSelector).not.toHaveBeenCalled();
+			controller.handleInterrupt();
+			expect(ctx.showUserMessageSelector).toHaveBeenCalledTimes(1);
+			guest.state.isStreaming = true;
+			controller.handleInterrupt();
+			controller.handleInterrupt();
+			expect(guest.sendAbort).toHaveBeenCalledTimes(2);
+			expect(ctx.showUserMessageSelector).toHaveBeenCalledTimes(1);
+			guest.state.isStreaming = false;
+			controller.handleInterrupt();
+			expect(ctx.showUserMessageSelector).toHaveBeenCalledTimes(1);
+			controller.handleInterrupt();
+			expect(ctx.showUserMessageSelector).toHaveBeenCalledTimes(2);
+		} finally {
+			restoreSettingsTestState(settingsState);
+		}
+	});
+
 	it("enters Python mode once whitespace follows a typed sigil, but not for pasted shell prompts", () => {
 		const { ctx, editor } = wired();
 		for (const draft of ["$", "$H", "$$", "$$a", "$ cd ~/project && sudo ./build.sh 2>&1 | tail -4"]) {

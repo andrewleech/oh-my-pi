@@ -119,6 +119,68 @@ function appendToolTurn(manager: SessionManager): string {
 
 const TOOL_TURN_ROLES = ["user", "user", "assistant", "toolResult", "assistant", "user"];
 
+for (const trigger of ["replacement hello", "host resync"] as const) {
+	it(`restores a welcomed guest after a rejected ${trigger}, even if its notice is shed`, async () => {
+		let hostTransport: CollabSocket | undefined;
+		let guestTransport: CollabSocket | undefined;
+		let hostWire: FakeWebSocket | undefined;
+		let reject = false;
+		let refusals = 0;
+		let terminalAttempts = 0;
+		const sendBatch = CollabSocket.prototype.sendBatch;
+		const batchSpy = spyOn(CollabSocket.prototype, "sendBatch").mockImplementation(function (this: CollabSocket, ...args) {
+			hostTransport = this;
+			if (reject) {
+				refusals++;
+				args[0][Symbol.iterator]().return?.(undefined);
+				return false;
+			}
+			return sendBatch.call(this, ...args);
+		});
+		const send = CollabSocket.prototype.send;
+		const sendSpy = spyOn(CollabSocket.prototype, "send").mockImplementation(function (this: CollabSocket, frame, peer) {
+			if (typeof frame !== "string" && frame.t === "hello") guestTransport = this;
+			if (typeof frame !== "string" && frame.t === "bye" && frame.reason.includes("backlog is full")) terminalAttempts++;
+			return send.call(this, frame, peer);
+		});
+		const wireSend = FakeWebSocket.prototype.send;
+		const wireSpy = spyOn(FakeWebSocket.prototype, "send").mockImplementation(function (this: FakeWebSocket, data) {
+			if (this.role === "host") hostWire = this;
+			return wireSend.call(this, data);
+		});
+		cleanups.push(async () => { batchSpy.mockRestore(); sendSpy.mockRestore(); wireSpy.mockRestore(); });
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: "host", timestamp: Date.now() });
+		const host = new CollabHost(makeHostContext(manager));
+		await host.start("ws://localhost:8788");
+		cleanups.push(() => host.stop("test done"));
+		const harness = makeGuestHarness(model, modelRegistry);
+		cleanups.push(harness.dispose);
+		harness.ctx.sessionManager.appendMessage({ role: "user", content: "local", timestamp: Date.now() });
+		await harness.guest.join(host.link);
+		expect(harness.ctx.collabGuest).toBe(harness.guest);
+		expect(harness.session.messages.some(message => "content" in message && message.content === "host")).toBe(true);
+		hostWire!.bufferedAmount = 64 * 1024;
+		reject = true;
+		if (trigger === "replacement hello") {
+			guestTransport!.send({ t: "hello", proto: COLLAB_PROTO, name: "guest", compactionFragments: true });
+		} else {
+			hostTransport!.onBacklogDropped!();
+		}
+		await settleFrames(() => refusals > 0 && terminalAttempts > 0);
+		// Fill this peer's queue to discard the admitted terminal notice.
+		for (let i = 0; i < 32; i++) hostTransport!.send({ t: "error", message: `queued ${i}` }, 1);
+		guestTransport!.send({ t: "hello", proto: COLLAB_PROTO, name: "guest" });
+		guestTransport!.send({ t: "prompt", text: "not accepted" });
+		await settleFrames(() => terminalAttempts >= 2);
+		hostWire!.bufferedAmount = 0;
+		await settleFrames(() => harness.ctx.collabGuest === undefined, 10_000);
+		expect(harness.statuses).toContain("Collab session ended (Collab transfer backlog is full; reconnect to resync.)");
+		expect(harness.session.messages.some(message => "content" in message && message.content === "local")).toBe(true);
+		expect(host.stopped).toBe(false);
+	}, 20_000);
+}
+
 describe("collab host compaction → guest sync (#9781)", () => {
 	it("collapses the guest's context behind the summary, keeping its own replica id and lease across the resync", async () => {
 		const {

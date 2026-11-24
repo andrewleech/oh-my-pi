@@ -1,11 +1,9 @@
 /**
  * Contract: a guest that leaves must stop costing the room anything.
  *
- * The queue is shared and strictly FIFO, so a stale targeted batch parked at
- * its head makes every later frame — the next guest's welcome included — wait
- * for a retransmission at a retired peer id. And the relay's `peer-left`
- * control is dispatched synchronously while binary frames still decrypt, so a
- * `hello` that arrived *before* the departure can land *after* it.
+ * A stale targeted batch spends uplink capacity on a retired peer. The relay's
+ * `peer-left` control is dispatched synchronously while binary frames still
+ * decrypt, so an earlier `hello` can also arrive after the departure.
  */
 import { afterEach, expect, it, spyOn } from "bun:test";
 import type { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";

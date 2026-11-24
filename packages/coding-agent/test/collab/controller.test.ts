@@ -104,6 +104,8 @@ function makeControllerContext(over: { autoStart?: "off" | "view" | "control"; r
 	const ctx = hostContext({
 		settings: state.settings,
 		sessionManager: {
+			getLeafId: () => null,
+			getEntry: () => undefined,
 			getSessionId: () => state.sessionId,
 			getCwd: () => CWD,
 			snapshotForReplication: () => ({ header: sessionHeader(state.sessionId, CWD), entries: [] }),
@@ -111,6 +113,7 @@ function makeControllerContext(over: { autoStart?: "off" | "view" | "control"; r
 				state.sessionMoveCallbacks.add(cb);
 				return () => state.sessionMoveCallbacks.delete(cb);
 			},
+			onLeafChanged: undefined,
 		},
 		session: {
 			get isSessionTransitioning() {
@@ -122,6 +125,10 @@ function makeControllerContext(over: { autoStart?: "off" | "view" | "control"; r
 			},
 			sessionName: "controller-test",
 			model: { provider: "test-provider", id: "test-model" },
+			thinkingLevel: undefined,
+			subscribe: () => () => {},
+			subscribeCommandMetadataChanged: () => () => {},
+			emitNotice: () => {},
 			promptCustomMessage: async (message: { content: unknown }) => {
 				state.prompts.push(String(message.content));
 				state.prompted.shift()?.();
