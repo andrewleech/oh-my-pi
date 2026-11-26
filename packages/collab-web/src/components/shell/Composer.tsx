@@ -1,8 +1,9 @@
 import type { CollabUiRequest, ImageContent } from "@oh-my-pi/pi-wire";
 import { ImagePlus, SendHorizontal, Square, X } from "lucide-react";
 import type { ClipboardEvent, DragEvent, KeyboardEvent, ReactNode, RefObject } from "react";
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ConnectionPhase, GuestClient } from "../../lib/client";
+import { createGuestSideRequestSource, useCollabGuestEmbed } from "../../lib/guest-embed";
 import { canDecodeImage, decidePromptSend, type PrepareResult, prepareImageFiles } from "../../lib/prompt-images";
 import { AskOptions } from "./AskOptions";
 
@@ -17,6 +18,8 @@ export interface ComposerProps {
 	/** Prompts queued behind the running turn. */
 	queuedMessageCount: number;
 	rewindDraft?: { id: number; text?: string; images?: ImageContent[] };
+	/** Called after a side request started through `window.ompCollabGuest`. */
+	onSideRequestStarted?(agentId: string): void;
 }
 
 /** Textarea metrics: line-height 20px + 8px vertical padding × 2 (kept in sync with shell.css). */
@@ -202,8 +205,11 @@ export const Composer = memo(function Composer({
 	working,
 	queuedMessageCount,
 	rewindDraft,
+	onSideRequestStarted,
 }: ComposerProps): ReactNode {
 	const [text, setText] = useState("");
+	// Read by the embed API, which must see keystrokes before React re-renders.
+	const textRef = useRef("");
 	const [attachments, setAttachments] = useState<readonly Attachment[]>([]);
 	const [attachNotice, setAttachNotice] = useState<string | null>(null);
 	const [preparing, setPreparing] = useState(false);
@@ -214,18 +220,36 @@ export const Composer = memo(function Composer({
 	const restoredDraftId = useRef<number | null>(null);
 	const [rewindImages, setRewindImages] = useState<readonly ImageContent[]>([]);
 
+	const updateText = useCallback((value: string): void => {
+		textRef.current = value;
+		setText(value);
+	}, []);
+
 	useEffect(() => {
 		if (rewindDraft === undefined || restoredDraftId.current === rewindDraft.id) return;
 		restoredDraftId.current = rewindDraft.id;
-		setText(rewindDraft.text ?? "");
+		updateText(rewindDraft.text ?? "");
 		setRewindImages(rewindDraft.images ?? []);
 		taRef.current?.focus();
-	}, [rewindDraft]);
+	}, [rewindDraft, updateText]);
 	const fileRef = useRef<HTMLInputElement | null>(null);
 	const attachmentSeq = useRef(0);
 	const liveUrls = useRef(new Set<string>());
 	const mounted = useRef(false);
 	const { composingRef, onCompositionStart, onCompositionEnd } = useCompositionGuard();
+	const startedRef = useRef(onSideRequestStarted);
+	startedRef.current = onSideRequestStarted;
+
+	const sideSource = useMemo(
+		() =>
+			createGuestSideRequestSource(client, {
+				read: () => textRef.current,
+				clear: () => updateText(""),
+				onStarted: agentId => startedRef.current?.(agentId),
+			}),
+		[client, updateText],
+	);
+	useCollabGuestEmbed(sideSource);
 
 	const live = phase === "live";
 	const canPrompt = live && !readOnly;
@@ -311,7 +335,7 @@ export const Composer = memo(function Composer({
 			images = decision.images;
 		}
 		client.sendPrompt(trimmed, images);
-		setText("");
+		updateText("");
 		setRewindImages([]);
 		for (const attachment of sent) {
 			URL.revokeObjectURL(attachment.url);
@@ -319,7 +343,7 @@ export const Composer = memo(function Composer({
 		}
 		setAttachments([]);
 		setAttachNotice(null);
-	}, [attachments, checking, client, live, preparing, readOnly, rewindImages, text]);
+	}, [attachments, checking, client, live, preparing, readOnly, rewindImages, text, updateText]);
 
 	const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>): void => {
 		if (shouldSubmitOnEnter(e, composingRef.current)) {
@@ -451,7 +475,7 @@ export const Composer = memo(function Composer({
 					ref={taRef}
 					className="sh-composer-input"
 					value={text}
-					onChange={e => setText(e.target.value)}
+					onChange={e => updateText(e.target.value)}
 					onKeyDown={onKeyDown}
 					onPaste={onPaste}
 					onCompositionStart={onCompositionStart}

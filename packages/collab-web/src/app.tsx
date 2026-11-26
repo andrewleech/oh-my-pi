@@ -225,6 +225,7 @@ function Session({ client, onLeave, onRejoin }: SessionProps): ReactNode {
 						working={snap.working}
 						queuedMessageCount={snap.state?.queuedMessageCount ?? 0}
 						rewindDraft={rewindDraft}
+						onSideRequestStarted={setSelectedId}
 					/>
 					{actionError !== null && (
 						<div className="sh-action-error" role="alert">

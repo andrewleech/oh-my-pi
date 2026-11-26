@@ -14,6 +14,7 @@
 - Collab web guests now render only the host's active session branch and follow later leaf changes
 - A rewind or fork that the host's rejoin interrupts now reports that its result is unknown and asks the user to check the session before retrying
 - The guest prompt size check now counts images restored by a rewind together with newly attached images, and a prompt that only restores images is checked before it is sent
+- Added `window.ompCollabGuest` with `sideRequests` and `submitSideRequest()` so a page that embeds the guest can start a side request from the composer draft; the new subagent opens in the subagent drawer
 
 ## [19.5.1] - 2026-12-11
 
