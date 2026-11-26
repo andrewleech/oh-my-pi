@@ -6,6 +6,7 @@ import type { GuestClient, GuestSnapshot } from "../../lib/client";
 import { type CommandSuggestion, commandSuggestions, matchCommand } from "../../lib/commands";
 import { canDecodeImage, decidePromptSend, prepareImageFiles } from "../../lib/prompt-images";
 import { parseCollabLink } from "../../lib/link";
+import { createGuestSideRequestSource, useCollabGuestEmbed } from "../../lib/guest-embed";
 import { AskOptions } from "./AskOptions";
 import { clearPromptDraft, loadPromptDraft, loadPromptHistory, savePromptDraft, savePromptHistory } from "./prompt-history-store";
 import { mergePromptHistory, navigatePromptHistory, promptHistorySwipeDirection, transcriptPrompts, type PromptHistoryCursor, type PromptHistoryItem } from "./prompt-history";
@@ -16,6 +17,7 @@ export interface ComposerProps {
 	client: GuestClient;
 	snapshot: GuestSnapshot;
 	rewindDraft?: { id: number; text?: string; images?: ImageContent[] };
+	onSideRequestStarted?(agentId: string): void;
 }
 
 /** Textarea metrics: line-height 20px + 8px vertical padding × 2 (kept in sync with shell.css). */
@@ -192,8 +194,13 @@ function AskEditor({ prefill, onSubmit }: AskEditorProps): ReactNode {
 	);
 }
 
-export const Composer = memo(function Composer({ client, snapshot, rewindDraft }: ComposerProps): ReactNode {
-	const [text, setText] = useState("");
+export const Composer = memo(function Composer({ client, snapshot, rewindDraft, onSideRequestStarted }: ComposerProps): ReactNode {
+	const [text, setTextState] = useState("");
+	const textRef = useRef("");
+	const setText = useCallback((value: string): void => {
+		textRef.current = value;
+		setTextState(value);
+	}, []);
 	const [highlight, setHighlight] = useState<number | null>(null);
 	const [submittedHistory, setSubmittedHistory] = useState<PromptHistoryItem[]>([]);
 	const [historyError, setHistoryError] = useState<string | null>(null);
@@ -360,6 +367,20 @@ export const Composer = memo(function Composer({ client, snapshot, rewindDraft }
 		if (historyCursor.current.index === -1) historyCursor.current = { ...historyCursor.current, draft: next };
 		if (roomId) void savePromptDraft(roomId, next).catch(() => {});
 	};
+	const updateTextRef = useRef(updateText);
+	updateTextRef.current = updateText;
+	const startedRef = useRef(onSideRequestStarted);
+	startedRef.current = onSideRequestStarted;
+	const sideSource = useMemo(
+		() => createGuestSideRequestSource(client, {
+			read: () => textRef.current,
+			clear: () => updateTextRef.current(""),
+			onStarted: agentId => startedRef.current?.(agentId),
+		}),
+		[client],
+	);
+	useCollabGuestEmbed(sideSource);
+
 
 	const applySuggestion = (suggestion: CommandSuggestion): void => {
 		updateText(suggestion.replacement);
