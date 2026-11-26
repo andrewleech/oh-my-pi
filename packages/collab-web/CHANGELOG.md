@@ -14,6 +14,9 @@
 
 - Shared sessions and HTML exports now display GitLab tool activity.
 - Edit cards in shared sessions and HTML exports now indicate when an edit modifies a sibling Git worktree ([#20823](https://github.com/can1357/oh-my-pi/pull/20823) by [@Quantum-Quasar](https://github.com/Quantum-Quasar)).
+### Added
+
+- Added `window.ompCollabGuest` with `sideRequests` and `submitSideRequest()` so a page that embeds the guest can start a side request from the composer draft; the new subagent opens in the subagent drawer
 
 ## [19.1.0] - 2026-11-21
 
