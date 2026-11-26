@@ -12,6 +12,7 @@ import type {
 	Usage,
 } from "@oh-my-pi/pi-ai";
 import type { CacheRetentionSettingValue } from "../config/cache-retention";
+import type { ApprovalMode } from "../tools/approval";
 import type { AiuTotals } from "./aiu-billing";
 import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -492,6 +493,10 @@ export interface PersistedSessionInit {
 	skills?: string[];
 	/** Names in {@link skills} the subagent kept out of its `<skills>` listing; revival keeps them unlisted. */
 	hiddenSkills?: string[];
+	/** `tools.approvalMode` the agent ran under, when it differs from the headless subagent default; cold revival must not widen it. */
+	approvalMode?: ApprovalMode;
+	/** `false` = the agent's turns never report to its registry parent (side requests); cold revival keeps it. */
+	reportToOwner?: boolean;
 	/** Effective advisor for this subagent: `"on"` = advisor-role model, else an explicit model pattern; absent = unadvised. */
 	advisor?: string;
 	/** Effective thresholds for a child with an explicit compaction override. */
