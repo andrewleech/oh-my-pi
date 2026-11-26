@@ -413,6 +413,12 @@ export type GuestFrame =
 	  }
 	/** `followUp`: wait for the running turn to finish instead of steering it (the TUI's Ctrl+Enter). */
 	| { t: "prompt"; text: string; images?: ImageContent[]; followUp?: true }
+	/**
+	 * Starts an independent subagent from a snapshot of the session. `reqId` is a positive integer the
+	 * guest picks, unique per connection; the host answers it with exactly one `side-request-result`.
+	 * Full-control peers only, and only when `welcome.sideRequests` was advertised.
+	 */
+	| { t: "side-request"; reqId: number; text: string; images?: ImageContent[] }
 	| { t: "ui-response"; reqId: number; value?: CollabUiResponseValue }
 	| { t: "abort" }
 	/** The `.`/`c` continue shortcut: resume the agent, interrupting a running turn first. */
@@ -460,6 +466,8 @@ export type HostFrame =
 			leafId?: string | null;
 			/** Guest tree navigation is available on writable links. */
 			rewind?: true;
+			/** True when the host accepts `side-request` frames from this (full-control) peer. Absent on read-only peers and older hosts. */
+			sideRequests?: true;
 	  }
 	/**
 	 * Targeted snapshot fragment delivered after `welcome`. Hosts split the
@@ -492,6 +500,9 @@ export type HostFrame =
 	 * `file`: the identity of the file read, absent on an error or a start-over.
 	 */
 	| { t: "transcript"; reqId: number; text: string; newSize: number; error?: string; file?: TranscriptFileIdentity }
+	/** Targeted reply to the `side-request` with the same `reqId`: the registered child's id, or why none started. Never broadcast. */
+	| { t: "side-request-result"; reqId: number; ok: true; agentId: string }
+	| { t: "side-request-result"; reqId: number; ok: false; message: string }
 	| { t: "bye"; reason: string }
 	/** `resync`: the host no longer counts this guest as joined; the guest should send `hello` again. */
 	| { t: "error"; message: string; resync?: true };

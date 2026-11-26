@@ -5,6 +5,7 @@
 ### Added
 
 - Added the host's active-branch leaf (`leafId` on `welcome`, and a `leaf` frame) and `rewind`/`fork` request and result frames to the collab wire protocol
+- Added the collab `side-request` guest frame, the targeted `side-request-result` host reply, and the `sideRequests` capability flag on `welcome`.
 
 ## [19.8.7] - 2026-12-21
 
