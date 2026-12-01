@@ -23,6 +23,8 @@ interface Harness {
 	ctx: InteractiveModeContext;
 	session: { isStreaming: boolean };
 	prompts: unknown[];
+	/** Active session id; changing it makes the room provisionally suspended. */
+	state: { sessionId: string };
 }
 
 interface TestGuest {
@@ -49,10 +51,11 @@ async function startHost(options: CollabHostOptions = {}): Promise<Harness> {
 	installInMemoryRelay();
 	const prompts: unknown[] = [];
 	const session = { isStreaming: false };
+	const state = { sessionId: "sess-side" };
 	const ctx = {
 		settings: Settings.isolated(),
 		sessionManager: {
-			getSessionId: () => "sess-side",
+			getSessionId: () => state.sessionId,
 			getCwd: () => "/tmp",
 			snapshotForReplication: () => ({
 				header: { type: "session", id: "sess-side", timestamp: new Date().toISOString(), cwd: "/tmp" },
@@ -85,7 +88,7 @@ async function startHost(options: CollabHostOptions = {}): Promise<Harness> {
 	const host = new CollabHost(ctx, options);
 	cleanups.push(() => host.stop("test done"));
 	await host.start("ws://localhost:8787");
-	return { host, ctx, session, prompts };
+	return { host, ctx, session, prompts, state };
 }
 
 async function join(link: string, name: string, writeTokenOverride?: string): Promise<TestGuest> {
@@ -370,5 +373,60 @@ describe("collab side requests", () => {
 		await waitFor(() => other.results().length === 1, "other guest got no result");
 		expect(other.results()).toEqual([{ t: "side-request-result", reqId: 1, ok: true, agentId: "0-Next" }]);
 		expect(leaver.results()).toHaveLength(0);
+	});
+
+	it("answers a request that arrives during a provisional session switch, then serves it after rollback", async () => {
+		const { host, state } = await startHost();
+		const engine = engineSpy().mockResolvedValue({ agentId: "0-After" });
+		const writer = await join(host.link, "writer");
+
+		state.sessionId = "provisional";
+		writer.socket.send({ t: "side-request", reqId: 1, text: "during switch" });
+		await waitFor(() => writer.results().length === 1, "suspended request was never answered");
+		expect(writer.results()).toEqual([
+			{
+				t: "side-request-result",
+				reqId: 1,
+				ok: false,
+				message: "side requests are unavailable until the session transition completes",
+			},
+		]);
+		expect(engine).not.toHaveBeenCalled();
+
+		state.sessionId = "sess-side";
+		writer.socket.send({ t: "side-request", reqId: 2, text: "after rollback" });
+		await waitFor(() => writer.results().length === 2, "request after rollback got no result");
+		expect(writer.results()[1]).toEqual({ t: "side-request-result", reqId: 2, ok: true, agentId: "0-After" });
+	});
+
+	it("delivers the result of a request that settles while the room is provisionally suspended", async () => {
+		const { host, state } = await startHost();
+		const gate = Promise.withResolvers<{ agentId: string }>();
+		const engine = engineSpy().mockReturnValue(gate.promise);
+		const writer = await join(host.link, "writer");
+
+		writer.socket.send({ t: "side-request", reqId: 3, text: "slow" });
+		await waitFor(() => engine.mock.calls.length === 1, "engine never started");
+		state.sessionId = "provisional";
+		gate.resolve({ agentId: "0-Slow" });
+		await waitFor(() => writer.results().length === 1, "settled result was dropped");
+		expect(writer.results()).toEqual([{ t: "side-request-result", reqId: 3, ok: true, agentId: "0-Slow" }]);
+	});
+
+	it("does not answer a still-starting request a second time while suspended", async () => {
+		const { host, state } = await startHost();
+		const gate = Promise.withResolvers<{ agentId: string }>();
+		const engine = engineSpy().mockReturnValue(gate.promise);
+		const writer = await join(host.link, "writer");
+
+		writer.socket.send({ t: "side-request", reqId: 4, text: "slow" });
+		await waitFor(() => engine.mock.calls.length === 1, "engine never started");
+		state.sessionId = "provisional";
+		writer.socket.send({ t: "side-request", reqId: 4, text: "slow" });
+		await Bun.sleep(100);
+		expect(writer.results()).toHaveLength(0);
+		gate.resolve({ agentId: "0-Slow" });
+		await waitFor(() => writer.results().length === 1, "no result");
+		expect(writer.results()).toHaveLength(1);
 	});
 });
