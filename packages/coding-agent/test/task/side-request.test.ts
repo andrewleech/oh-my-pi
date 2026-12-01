@@ -296,6 +296,51 @@ describe("startSideRequest", () => {
 		expect(later.tools?.map(tool => tool.name)).toContain("bash");
 	});
 
+	it("does not hold the parent's run open while the child runs, live and after a revival", async () => {
+		await using h = await fixture();
+		h.enableRevival();
+		h.script.parent.push({ content: ["parent answer"] });
+		await h.session.prompt("parent question");
+		h.script.side.push({ content: ["late answer"], delayMs: 60_000 });
+		const { agentId } = await startSideRequest(h.ctx, { text: "slow side task" });
+		const registry = AgentRegistry.global();
+		expect(registry.get(agentId)?.reportToOwner).toBe(false);
+		expect(registry.isRunning(registry.get(agentId)!)).toBe(true);
+
+		const ended = Promise.withResolvers<void>();
+		h.session.subscribe(event => {
+			if (event.type === "agent_end") ended.resolve();
+		});
+		h.script.parent.push({ content: ["second answer"] });
+		await h.session.prompt("second question");
+		await ended.promise;
+		expect(h.session.isRunActive).toBe(false);
+		expect(registry.isRunning(registry.get(agentId)!)).toBe(true);
+
+		// A revived child keeps the flag.
+		await h.child(agentId).abort();
+		await h.child(agentId).waitForIdle();
+		await AgentLifecycleManager.global().park(agentId);
+		h.script.side.push({ content: ["revived answer"], delayMs: 60_000 });
+		const revived = await AgentLifecycleManager.global().ensureLive(agentId);
+		const revivedStart = Promise.withResolvers<void>();
+		revived.subscribe(event => {
+			if (event.type === "agent_start") revivedStart.resolve();
+		});
+		void revived.prompt("again").catch(() => {});
+		await revivedStart.promise;
+		expect(registry.get(agentId)?.reportToOwner).toBe(false);
+		const endedAgain = Promise.withResolvers<void>();
+		h.session.subscribe(event => {
+			if (event.type === "agent_end") endedAgain.resolve();
+		});
+		h.script.parent.push({ content: ["third answer"] });
+		await h.session.prompt("third question");
+		await endedAgain.promise;
+		expect(h.session.isRunActive).toBe(false);
+		expect(registry.isRunning(registry.get(agentId)!)).toBe(true);
+	});
+
 	it("revives a parked child from its file with the parent's snapshot and goes on", async () => {
 		await using h = await fixture();
 		h.script.parent.push({ content: ["parent answer"] });
