@@ -6233,6 +6233,7 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			hiddenSkills: entry.hiddenSkills,
 			approvalMode: entry.approvalMode,
 			reportToOwner: entry.reportToOwner,
+			sideRequestMcp: entry.sideRequestMcp,
 			spawns: entry.spawns,
 			advisor: entry.advisor,
 			isolated: entry.isolated,

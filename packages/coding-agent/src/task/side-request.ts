@@ -418,6 +418,7 @@ async function start(
 			spawns: "*",
 			approvalMode: snapshot.approvalMode,
 			reportToOwner: false,
+			sideRequestMcp: !!ctx.mcpManager,
 		});
 		const ref = registry.get(id);
 		if (!ref || ref.session !== clone) throw new Error(`Side request agent ${id} was not registered`);
