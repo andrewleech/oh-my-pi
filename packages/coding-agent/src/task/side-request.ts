@@ -22,7 +22,7 @@ import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { attachIrcWakeTurnMonitor, createSubagentSettings, followMCPTools, type MCPToolFollower } from "./executor";
 import { AgentOutputManager } from "./output-manager";
-import { cfgTaskAgentIdleTtlMs, cfgTaskEnableLsp } from "./settings";
+import { cfgTaskAgentIdleTtlMs, cfgTaskEnableLsp, sideRequestMaxRecursionDepth } from "./settings";
 import { oneLineLabel } from "./task-details";
 
 const SIDE_REQUEST_ID = "SideRequest";
@@ -372,7 +372,10 @@ async function start(
 			modelRegistry: snapshot.modelRegistry,
 			authStorage: snapshot.modelRegistry.authStorage,
 			// No UI answers a prompt in the child: a tool the parent's mode gates fails instead of running.
-			settings: createSubagentSettings(ctx.settings, { "tools.approvalMode": snapshot.approvalMode }),
+			settings: createSubagentSettings(ctx.settings, {
+				"tools.approvalMode": snapshot.approvalMode,
+				"task.maxRecursionDepth": sideRequestMaxRecursionDepth(ctx.settings),
+			}),
 			hasUI: false,
 			enableMCP: false,
 			mcpTools: follower?.proxyTools(),
