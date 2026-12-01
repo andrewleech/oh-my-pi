@@ -61,6 +61,7 @@ async function fixture(
 		customTools?: sdk.CustomTool[];
 		settings?: Record<string, unknown>;
 		files?: Record<string, string>;
+		toolNames?: string[];
 	} = {},
 ) {
 	const dir = TempDir.createSync("@omp-side-request-");
@@ -105,7 +106,7 @@ async function fixture(
 				? SessionManager.inMemory(dir.path())
 				: SessionManager.create(dir.path(), sessionDir),
 		systemPrompt: ["Parent prompt"],
-		toolNames: ["read", "write", "bash", ...(options.customTools?.map(tool => tool.name) ?? [])],
+		toolNames: options.toolNames ?? ["read", "write", "bash", ...(options.customTools?.map(tool => tool.name) ?? [])],
 		customTools: options.customTools,
 		disableExtensionDiscovery: true,
 		skills: [],
@@ -416,6 +417,37 @@ describe("startSideRequest", () => {
 		expect(compact).toHaveBeenCalled();
 		expect(h.sideCalls()).toHaveLength(1);
 		expect(text(h.child(agentId).messages.at(-1)!)).toBe("side answer");
+	});
+
+	it("keeps the parent's tool set under the default task recursion depth, live and after a revival", async () => {
+		await using h = await fixture({ toolNames: ["read", "bash", "task"] });
+		const parentTools = h.session.getEnabledToolNames();
+		expect(parentTools).toContain("task");
+		h.script.parent.push({ content: ["parent answer"] });
+		await h.session.prompt("parent question");
+		h.script.side.push({ content: ["side answer"] });
+
+		const { agentId } = await startSideRequest(h.ctx, { text: "side task" });
+		await h.child(agentId).waitForIdle();
+		expect(h.child(agentId).getEnabledToolNames()).toEqual(parentTools);
+		expect(h.sideCalls()[0]!.context.tools?.map(tool => tool.name)).toContain("task");
+
+		h.enableRevival();
+		await AgentLifecycleManager.global().park(agentId);
+		h.script.side.push({ content: ["revived answer"] });
+		await (await AgentLifecycleManager.global().ensureLive(agentId)).prompt("again");
+		await h.child(agentId).waitForIdle();
+		expect(h.child(agentId).getEnabledToolNames()).toEqual(parentTools);
+	});
+
+	it("starts when task recursion is disabled and the parent has no task tool", async () => {
+		await using h = await fixture({ toolNames: ["read", "bash", "task"], settings: { "task.maxRecursionDepth": 0 } });
+		expect(h.session.getEnabledToolNames()).not.toContain("task");
+		h.script.side.push({ content: ["side answer"] });
+
+		const { agentId } = await startSideRequest(h.ctx, { text: "side task" });
+		await h.child(agentId).waitForIdle();
+		expect(h.child(agentId).getEnabledToolNames()).toEqual(h.session.getEnabledToolNames());
 	});
 
 	it("keeps the parent's approval mode, live and after a revival", async () => {
