@@ -1,7 +1,16 @@
 import * as path from "node:path";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { CACHE_RETENTION_SETTING_VALUES } from "../config/cache-retention";
-import { combine, effect, register, type ScopeLike, type Setting, type SettingValueOf } from "../config/registry";
+import { resolveClaudeAttributionProject } from "../config/claude-attribution-project";
+import {
+	combine,
+	effect,
+	effectsSettings,
+	register,
+	type ScopeLike,
+	type Setting,
+	type SettingValueOf,
+} from "../config/registry";
 import {
 	buildServiceTierByFamily,
 	SERVICE_TIER_ANTHROPIC_OPTIONS,
@@ -29,6 +38,7 @@ import {
 import { DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS, MAX_WEB_SEARCH_TIMEOUT_SECONDS } from "../web/search/types";
 import { compileModelPatterns } from "../utils/model-patterns";
 import { DEFAULT_USAGE_RESERVE_PCT } from "@oh-my-pi/pi-ai/auth-storage";
+import { configureAttributionProject } from "@oh-my-pi/pi-ai/providers/anthropic-attribution-project";
 import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { configureCodexAccessPrograms } from "@oh-my-pi/pi-ai/providers/openai-codex/access-programs";
 import { configureProviderMaxInFlightRequests, configureProviderSlotBroker } from "@oh-my-pi/pi-ai/stream";
@@ -1115,6 +1125,31 @@ export const cfgProvidersAnthropicSlowMode = register({
 	type: "enum",
 	values: ["off", "auto"] as const,
 	default: "off" as const,
+});
+
+/**
+ * Attribute first-party Anthropic OAuth spend to the claude.ai Project that
+ * `attributionProject` names (see `resolveClaudeAttributionProject`).
+ */
+export const cfgProvidersAnthropicClaudeAttributionProject = register({
+	id: "providers.anthropic.claudeAttributionProject",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Claude Project Attribution",
+		description:
+			"Attribute Anthropic OAuth spend to the claude.ai Project named by attributionProject in .claude/settings.json (or CLAUDE_CODE_ATTRIBUTION_PROJECT)",
+	},
+});
+// Process-wide, so every request follows the instance that drives effects (the active session's
+// settings and cwd), including side requests that call `completeSimple` directly. The provider
+// sends the Project only on a first-party OAuth request.
+configureAttributionProject(() => {
+	const active = effectsSettings();
+	if (!active || !cfgProvidersAnthropicClaudeAttributionProject.get(active)) return undefined;
+	return resolveClaudeAttributionProject({ cwd: active.getCwd() });
 });
 
 // Provider selection

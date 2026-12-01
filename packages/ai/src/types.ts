@@ -4,6 +4,7 @@ export * from "@oh-my-pi/pi-catalog/types";
 import type { Type } from "@oh-my-pi/omptype";
 import type { ToolEffect } from "./tool-effects";
 import type { AnthropicSlowModeHooks } from "./providers/anthropic-slow-mode";
+import type { AttributionProject } from "./providers/anthropic-attribution-project";
 import type {
 	DeleteArgs,
 	DeleteResult,
@@ -620,6 +621,11 @@ export interface StreamOptions {
 	anthropicCompaction?: AnthropicCompactionRequest;
 	/** Attribute Anthropic Messages requests to this user profile (`anthropic-user-profile-id`). */
 	userProfileId?: string;
+	/**
+	 * claude.ai Project to attribute Anthropic spend to. Sent only on a first-party
+	 * Anthropic OAuth request, in the Claude Code billing header; ignored otherwise.
+	 */
+	attributionProject?: AttributionProject;
 	/**
 	 * Additional headers to include in provider requests.
 	 * These are merged on top of model-defined headers.

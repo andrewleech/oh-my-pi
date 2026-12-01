@@ -16,6 +16,9 @@
 ### Changed
 
 - The auth gateway now supports Spotlight requests up to 32 MiB over HTTP or stdio, including gzip- and zstd-compressed uploads.
+### Added
+
+- `attributionProject` stream option: a first-party Anthropic OAuth request names the claude.ai Project in the Claude Code billing header (`cc_project`, `cc_project_src`). `configureAttributionProject` sets a process-wide default for requests without one, and `encodeAttributionProject` turns a Project UUID into its `claude_proj_01…` wire ID.
 
 ### Fixed
 

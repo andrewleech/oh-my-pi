@@ -1443,6 +1443,7 @@ function mapOptionsForApi<TApi extends Api>(
 		anthropicSlowMode: options?.anthropicSlowMode,
 		anthropicCacheKeepalive: options?.anthropicCacheKeepalive,
 		userProfileId: options?.userProfileId,
+		attributionProject: options?.attributionProject,
 		prewarm: options?.prewarm,
 		...simpleProviderOptions,
 	};

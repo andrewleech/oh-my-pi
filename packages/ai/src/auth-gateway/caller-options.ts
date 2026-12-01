@@ -50,6 +50,7 @@ const OPTION_TIERS = {
 	// Attribution.
 	headers: "gateway",
 	userProfileId: "gateway",
+	attributionProject: "server",
 	initiatorOverride: "gateway",
 	metadata: "gateway",
 	requestMetadata: "gateway",
