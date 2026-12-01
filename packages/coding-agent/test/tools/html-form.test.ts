@@ -38,7 +38,7 @@ it("parses booldeck cards with side labels, questions, and verdicts, leaving the
 });
 
 it("flattens card questions without stripping ANSI sequences", () => {
-	const card = parseHtmlForm('<form><booldeck><card name="test"><img alt="placeholder"></card></booldeck></form>')
+	const card = parseHtmlForm('<form><booldeck><card name="test"><img src="test.png" alt="placeholder"></card></booldeck></form>')
 		.cards[0]!;
 	const image = card.blocks[0]!;
 	if (image.kind !== "image") throw new Error("Expected an image");
