@@ -167,8 +167,8 @@ describe("AgentSession magic keyword settings", () => {
 			display: true,
 			attribution: "user",
 		});
-		expect(session.autoResolvedThinkingLevel()).toBe(Effort.XHigh);
-		expect(session.thinkingLevel).toBe(Effort.XHigh);
+		expect(session.autoResolvedThinkingLevel()).toBe(Effort.Max);
+		expect(session.thinkingLevel).toBe(Effort.Max);
 	});
 
 	it.each([

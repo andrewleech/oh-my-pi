@@ -146,7 +146,7 @@ describe("queued message preparation", () => {
 	});
 
 	it("waits for both queued input acknowledgments before making a model request", async () => {
-		const second = createUserMessage("second queued input");
+		const second = user("second queued input");
 		const { mock, prompt, stream } = createDeliveryBarrierFixture({ additionalPrompt: second });
 		let firstAcknowledged = false;
 		let secondAcknowledged = false;
