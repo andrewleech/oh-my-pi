@@ -63,7 +63,7 @@ import {
 	PerCallModelUnavailableError,
 	type PerCallModelGrants,
 } from "./model-approval";
-import { cfgTaskAgentAccountPools, taskEffortCeiling } from "./settings";
+import { cfgTaskAgentAccountPools, cfgTaskMaxEffort, sideRequestMaxRecursionDepth, taskEffortCeiling } from "./settings";
 import type { AgentDefinition } from "./types";
 
 /**
@@ -404,6 +404,10 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		...(init.memory === false ? MEMORY_OFF_SETTINGS : undefined),
 		// A recorded mode is the one the agent started under; never fall back to the headless yolo default.
 		...(isApprovalMode(init.approvalMode) ? { "tools.approvalMode": init.approvalMode } : undefined),
+		// A side request child keeps the tool set of its parent, as when it started.
+		...(init.reportToOwner === false
+			? { "task.maxRecursionDepth": sideRequestMaxRecursionDepth(spec.settings) }
+			: undefined),
 		...(init.advisor
 			? {
 					"advisor.enabled": true,
