@@ -910,14 +910,17 @@ export class CollabHost {
 	#send(frame: CollabFrame, toPeer = 0): void {
 		// Ending an existing dialog contains only its old-room request ID, never
 		// current-session data. Do not strand guests if it settles during a
-		// provisional /resume that later rolls back. All other traffic stays gated.
+		// provisional /resume that later rolls back. A side-request-result likewise
+		// answers one guest's own reqId. All other traffic stays gated.
 		if (this.#sendSuppressed(frame)) return;
 		this.#socket?.send(frame, toPeer);
 	}
 
 	#sendSuppressed(frame: CollabFrame | EncodedFrame): boolean {
 		return (
-			this.ending || (!this.#sessionStillCurrent() && (typeof frame === "string" || frame.t !== "ui-request-end"))
+			this.ending ||
+			(!this.#sessionStillCurrent() &&
+				(typeof frame === "string" || (frame.t !== "ui-request-end" && frame.t !== "side-request-result")))
 		);
 	}
 
@@ -975,6 +978,12 @@ export class CollabHost {
 		// another session. The response handler owns that bounded deferral.
 		if (frame.t === "ui-response") {
 			this.#handleUiResponse(frame.reqId, frame.value, fromPeer);
+			return;
+		}
+		// A provisional /resume may roll back, so answer rather than drop: the guest
+		// has no request timeout and would wait on this reqId forever.
+		if (frame.t === "side-request" && !this.ending && !this.#sessionStillCurrent()) {
+			this.#rejectSideRequestWhileSuspended(frame.reqId, fromPeer);
 			return;
 		}
 		// Inbound frames act on the mirrored session (join snapshots, prompts,
@@ -1351,6 +1360,23 @@ export class CollabHost {
 		);
 	}
 
+	/** Answers a side request that arrives while another session is provisionally active. */
+	#rejectSideRequestWhileSuspended(reqId: unknown, fromPeer: number): void {
+		if (typeof reqId !== "number" || !Number.isSafeInteger(reqId) || reqId <= 0) return;
+		const peer = this.#peers.get(fromPeer);
+		// A request still starting settles itself; a second answer would break one result per reqId.
+		if (!peer || peer.sideRequestInFlight === reqId) return;
+		this.#send(
+			{
+				t: "side-request-result",
+				reqId,
+				ok: false,
+				message: "side requests are unavailable until the session transition completes",
+			},
+			fromPeer,
+		);
+	}
+
 	/**
 	 * Starts an independent subagent for a full-control peer. Every valid `reqId` is answered with exactly one
 	 * targeted `side-request-result`; the parent prompt queue and transcript are never touched.
@@ -1401,7 +1427,7 @@ export class CollabHost {
 		const settle = (result: CollabFrame): void => {
 			peer.sideRequestInFlight = null;
 			// A peer that left, re-joined or was replaced while the child started must not get a stale answer.
-			if (this.#peers.get(fromPeer) !== peer || !this.#guestTrafficAllowed()) return;
+			if (this.#peers.get(fromPeer) !== peer || this.ending) return;
 			this.#send(result, fromPeer);
 		};
 		startSideRequest(this.#ctx, {
