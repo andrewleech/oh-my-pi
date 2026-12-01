@@ -296,6 +296,8 @@ describe("Collab side request, real host and engine", () => {
 		const [first, revived] = h.sideRequests();
 		expect(revived!.modelId).toBe(SWITCHED_MODEL.id);
 		expect(revived!.context.systemPrompt).toEqual(first!.context.systemPrompt);
+		expect(first!.context.tools?.find(tool => tool.name === "bash")?.description).not.toContain("o2ctl mcp");
+		expect(revived!.context.tools?.find(tool => tool.name === "bash")?.description).not.toContain("o2ctl mcp");
 		expect(toolDefinitions(revived!.context.tools)).toEqual(toolDefinitions(first!.context.tools));
 		expect(transcript(messages(revived!))).toEqual([...replayed, "user: after revival"]);
 		expect(h.parentRequests()).toHaveLength(1);

@@ -451,7 +451,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	const restrictToolNames = init.restrictToolNames === true;
 	// A subagent limited to no MCP server revives without one, as it spawned.
 	const mcpServers = init.mcpServers;
-	const mcpManager = restrictToolNames || mcpServers?.length === 0 ? undefined : MCPManager.instance();
+	const mcpManager = restrictToolNames || mcpServers?.length === 0 || init.sideRequestMcp === false ? undefined : MCPManager.instance();
 	// Subscribe before minting proxies so a manager change during startup is replayed on bind.
 	// The revived session reopens its own view from the grants its record kept. A record restored from
 	// its transcript has none, so that view opens from the owner's, as in a new process.
@@ -547,7 +547,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 					}
 				: {
 						// Own discovery would connect every configured server; a scoped subagent only reuses the process manager.
-						enableMCP: !mcpManager && mcpServers === undefined,
+						enableMCP: init.sideRequestMcp === false ? false : !mcpManager && mcpServers === undefined,
 						mcpManager,
 						mcpServers,
 						mcpTools: mcpProxyTools.length > 0 ? mcpProxyTools : undefined,
