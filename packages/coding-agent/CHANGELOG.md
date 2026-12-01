@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Collab guest prompts apply configured magic keywords and auto-thinking, matching prompts typed in the TUI.
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes
