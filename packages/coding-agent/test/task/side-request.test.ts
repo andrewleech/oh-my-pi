@@ -412,7 +412,8 @@ describe("startSideRequest", () => {
 		await h.session.settleInFlightMessagePersistence();
 		h.script.side.push({ content: ["side answer"] });
 
-		const { agentId } = await startSideRequest(h.ctx, { text: "run `echo side-ok`" });
+		const task = "run `echo side-ok` with <tag> & {{ literal }}";
+		const { agentId } = await startSideRequest(h.ctx, { text: task });
 		await h.child(agentId).waitForIdle();
 		await Bun.write(gate, "");
 		await parentTurn;
@@ -423,12 +424,12 @@ describe("startSideRequest", () => {
 			"assistant: ",
 			"toolResult: notes",
 			expect.stringMatching(/^developer: <system-notice cause="side-request">/),
-			sideTask("run `echo side-ok`"),
+			sideTask(task),
 		]);
 		// Nothing follows the framed task, and the task text is exact after the framing.
 		const last = messages.at(-1)!;
 		expect(last.role).toBe("user");
-		expect(text(last).endsWith("</system-notice>\n\nrun `echo side-ok`")).toBe(true);
+		expect(text(last).endsWith(`</system-notice>\n\n${task}`)).toBe(true);
 	});
 
 	describe("the parent's unanswered prompt", () => {
