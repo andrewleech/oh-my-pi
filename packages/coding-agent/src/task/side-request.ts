@@ -453,7 +453,8 @@ async function start(
 /**
  * Send the side task as the child's first prompt and wait for its run to start. The message states
  * that the history above is the parent's, then carries the task as typed: no slash command,
- * extension command or template runs for it.
+ * extension command or template runs for it. The start timeout does not run while the child
+ * compacts its inherited history before the prompt.
  */
 async function dispatchFirstRequest(
 	clone: AgentSession,
@@ -463,14 +464,25 @@ async function dispatchFirstRequest(
 ): Promise<void> {
 	const dispatched = Promise.withResolvers<void>();
 	let started = false;
+	let timer: NodeJS.Timeout | undefined;
+	const armTimer = () => {
+		clearTimeout(timer);
+		timer = setTimeout(() => {
+			dispatched.reject(new SideRequestError("Side request did not start in time"));
+		}, timeoutMs);
+	};
 	const unsubscribe = clone.subscribe(event => {
-		if (event.type !== "agent_start") return;
-		started = true;
-		dispatched.resolve();
+		if (event.type === "auto_compaction_start") {
+			clearTimeout(timer);
+		} else if (event.type === "auto_compaction_end") {
+			if (!started) armTimer();
+		} else if (event.type === "agent_start") {
+			started = true;
+			clearTimeout(timer);
+			dispatched.resolve();
+		}
 	});
-	const timer = setTimeout(() => {
-		dispatched.reject(new SideRequestError("Side request did not start in time"));
-	}, timeoutMs);
+	armTimer();
 	clone
 		.prompt(prompt.render(sideRequestTaskPrompt, { task: snapshot.task }), {
 			attribution: "user",
