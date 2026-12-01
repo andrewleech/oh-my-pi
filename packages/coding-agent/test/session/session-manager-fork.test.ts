@@ -131,31 +131,14 @@ const hasSyntheticResult = (entries: SessionEntry[]) =>
 
 describe("SessionManager.forkFrom", () => {
 	describe("with a fork point", () => {
-		function userEntry(id: string, parentId: string | null, extra?: { activeLeafId?: string }) {
-			const entry: JsonlMessageEntry & { activeLeafId?: string } = {
-				type: "message",
-				id,
-				parentId,
-				timestamp: new Date().toISOString(),
-				message: { role: "user", content: `message ${id}`, timestamp: Date.now() },
-				...extra,
-			};
-			return JSON.stringify(entry);
-		}
-
 		/** `a` -> `b` -> `c` (appended off-branch: the source's active leaf stayed `d`), and a sibling `d` of `b`. */
 		async function createBranchedSource(root: string) {
-			const source = await createSessionWithArtifacts(root);
-			await fs.appendFile(
-				source.sourceFile,
-				[
-					userEntry("aaaa", null),
-					userEntry("bbbb", "aaaa"),
-					userEntry("dddd", "aaaa"),
-					userEntry("cccc", "bbbb", { activeLeafId: "dddd" }),
-				].join("\n") + "\n",
-			);
-			return source;
+			return writeSource(root, "source-session", [
+				message("aaaa", null, user("message aaaa")),
+				message("bbbb", "aaaa", user("message bbbb")),
+				message("dddd", "aaaa", user("message dddd")),
+				{ ...message("cccc", "bbbb", user("message cccc")), activeLeafId: "dddd" },
+			]);
 		}
 
 		it("keeps only the path to the fork point, so a reopened fork selects its last entry", async () => {
