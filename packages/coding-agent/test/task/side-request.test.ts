@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { Context, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -12,6 +13,7 @@ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/typ
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
+import { cfgCompactionEnabled } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -384,6 +386,36 @@ describe("startSideRequest", () => {
 		expect(await spillDir(revived)).toBe(parentArtifacts);
 		const depths = createSession.mock.calls.map(([options]) => options?.taskDepth);
 		expect(depths).toEqual([1, 1]);
+	});
+
+	it("does not count the child's pre-prompt compaction against the start timeout", async () => {
+		await using h = await fixture({ settings: { "compaction.asyncEnabled": false } });
+		const full = { input: 127_000, output: 100, totalTokens: 127_100 };
+		for (const turn of ["one", "two", "three"]) {
+			h.script.parent.push({ content: [`answer ${turn}`], usage: full });
+			await h.session.prompt(`question ${turn}`);
+		}
+		// Compaction is on only now, so the parent kept its history and the child inherits a full one.
+		cfgCompactionEnabled.override(h.ctx.settings, true);
+		const compact = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
+			// Real time: the start timeout is a real timer and must expire during this wait.
+			await Bun.sleep(100);
+			return {
+				summary: "compacted",
+				shortSummary: undefined,
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				details: {},
+			};
+		});
+		h.script.side.push({ content: ["side answer"] });
+
+		const { agentId } = await startSideRequest(h.ctx, { text: "side task" }, { startTimeoutMs: 20 });
+		await h.child(agentId).waitForIdle();
+
+		expect(compact).toHaveBeenCalled();
+		expect(h.sideCalls()).toHaveLength(1);
+		expect(text(h.child(agentId).messages.at(-1)!)).toBe("side answer");
 	});
 
 	it("keeps the parent's approval mode, live and after a revival", async () => {
