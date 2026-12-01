@@ -240,7 +240,7 @@ it("sends a tail guest live traffic between its chunks and its tail again on a r
 	cleanups.push(() => batches.mockRestore());
 	hostWs.bufferedAmount = HIGH_WATER_MARK;
 	guest.send({ t: "fetch-history", reqId: 1, before: first.history?.startId ?? "", maxBytes: 64 * 1024 });
-	await waitFor(() => batches.mock.calls.some(call => call[2] !== true), "the host never queued the history page");
+	await waitFor(() => batches.mock.calls.some(call => call[3] === false), "the host never queued the history page");
 	for (let i = 0; i < 300; i++) ctx.session.emitNotice("info", `overflow ${i}`);
 	expect(ended()).toEqual([]);
 	await drainUntil(

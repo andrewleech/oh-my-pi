@@ -237,21 +237,25 @@ describe("GuestClient frame apply", () => {
 		}
 	});
 
-	it("rejects missing and cyclic snapshot ancestry", () => {
-		const missing = new GuestClient(LINK, "tester");
-		missing.applyFrameForTest(welcomeFrame(1, false, true, "missing"));
-		missing.applyFrameForTest(snapshotChunk([messageEntry("first", { role: "user", content: "hi", timestamp: 1 })]));
-		expect(missing.getSnapshot().phase).toBe("ended");
-		expect(missing.getSnapshot().endedReason).toContain("missing");
-		const cycle = new GuestClient(LINK, "tester");
-		cycle.applyFrameForTest(welcomeFrame(1, false, true, "first"));
-		cycle.applyFrameForTest(
-			snapshotChunk([
-				{ ...messageEntry("first", { role: "user", content: "hi", timestamp: 1 }), parentId: "first" },
-			]),
-		);
-		expect(cycle.getSnapshot().phase).toBe("ended");
-		expect(cycle.getSnapshot().endedReason).toContain("cycle");
+	it("rejoins after missing or cyclic snapshot ancestry and accepts a valid snapshot", () => {
+		const sendSpy = vi.spyOn(CollabSocket.prototype, "send").mockImplementation(() => {});
+		const first = messageEntry("first", { role: "user", content: "hi", timestamp: 1 });
+		for (const [leaf, entry] of [
+			["missing", first],
+			["first", { ...first, parentId: "first" }],
+		] as const) {
+			const client = new GuestClient(LINK, "tester");
+			client.applyFrameForTest(welcomeFrame(1, false, true, leaf));
+			client.applyFrameForTest(snapshotChunk([entry]));
+			expect(client.getSnapshot().phase).toBe("reconnecting");
+			expect(client.getSnapshot().entries).toEqual([]);
+			client.applyFrameForTest(welcomeFrame(1, false, true, "first"));
+			client.applyFrameForTest(snapshotChunk([first]));
+			expect(client.getSnapshot().phase).toBe("live");
+			expect(client.getSnapshot().entries).toEqual([first]);
+			client.close();
+		}
+		expect(sendSpy.mock.calls.filter(([frame]) => frame.t === "hello")).toHaveLength(2);
 	});
 
 	it("buffers snapshot chunks and live entries between fragments", () => {
@@ -339,6 +343,8 @@ describe("GuestClient frame apply", () => {
 			socket!.onClose?.("lost", true);
 			socket!.onOpen?.();
 			vi.advanceTimersByTime(30_000);
+			expect(unanswered.getSnapshot().phase).toBe("reconnecting");
+			vi.advanceTimersByTime(90_000);
 			expect(unanswered.getSnapshot().phase).toBe("ended");
 			expect(unanswered.getSnapshot().endedReason).toContain("welcome");
 		} finally {
@@ -348,21 +354,25 @@ describe("GuestClient frame apply", () => {
 		}
 	});
 
-	it("rejects early final and overflowing snapshot chunks", () => {
+	it("rejoins after early final and overflowing snapshot chunks", () => {
+		const sendSpy = vi.spyOn(CollabSocket.prototype, "send").mockImplementation(() => {});
 		const entry = messageEntry("first", { role: "user", content: "first", timestamp: 1 });
-		const early = new GuestClient(LINK, "tester");
-		early.applyFrameForTest(welcomeFrame(2));
-		early.applyFrameForTest(snapshotChunk([entry]));
-		expect(early.getSnapshot().phase).toBe("ended");
-		expect(early.getSnapshot().entries).toEqual([]);
-		expect(early.getSnapshot().endedReason).toContain("entry count");
-
-		const overflow = new GuestClient(LINK, "tester");
-		overflow.applyFrameForTest(welcomeFrame(1));
-		overflow.applyFrameForTest(snapshotChunk([entry, entry], false));
-		expect(overflow.getSnapshot().phase).toBe("ended");
-		expect(overflow.getSnapshot().entries).toEqual([]);
-		expect(overflow.getSnapshot().endedReason).toContain("entry count");
+		for (const [count, chunk] of [
+			[2, snapshotChunk([entry])],
+			[1, snapshotChunk([entry, entry], false)],
+		] as const) {
+			const client = new GuestClient(LINK, "tester");
+			client.applyFrameForTest(welcomeFrame(count));
+			client.applyFrameForTest(chunk);
+			expect(client.getSnapshot().phase).toBe("reconnecting");
+			expect(client.getSnapshot().entries).toEqual([]);
+			client.applyFrameForTest(welcomeFrame(1));
+			client.applyFrameForTest(snapshotChunk([entry]));
+			expect(client.getSnapshot().phase).toBe("live");
+			expect(client.getSnapshot().entries).toEqual([entry]);
+			client.close();
+		}
+		expect(sendSpy.mock.calls.filter(([frame]) => frame.t === "hello")).toHaveLength(2);
 	});
 
 	it("advertises fragment support and resets an interrupted transfer on reconnect", () => {
@@ -424,12 +434,19 @@ describe("GuestClient frame apply", () => {
 		client.close();
 	});
 
-	it("rejects malformed transfers without applying them", () => {
-		const { frames } = compactionFragments("live");
-		const malformed = liveClient();
-		malformed.applyFrameForTest(frames[1]);
-		expect(malformed.getSnapshot().phase).toBe("ended");
-		expect(malformed.getSnapshot().entries).toEqual([]);
+	it("rejoins after malformed transfers without applying them", () => {
+		const sendSpy = vi.spyOn(CollabSocket.prototype, "send").mockImplementation(() => {});
+		const { entry, frames } = compactionFragments("live");
+		const client = liveClient();
+		client.applyFrameForTest(frames[1]);
+		expect(client.getSnapshot().phase).toBe("reconnecting");
+		expect(client.getSnapshot().entries).toEqual([]);
+		expect(sendSpy.mock.calls.filter(([frame]) => frame.t === "hello")).toHaveLength(1);
+		client.applyFrameForTest(welcomeFrame(1));
+		client.applyFrameForTest(snapshotChunk([entry]));
+		expect(client.getSnapshot().phase).toBe("live");
+		expect(client.getSnapshot().entries).toEqual([entry]);
+		client.close();
 	});
 
 	it("buffers interleaved entries and transfers in arrival order", () => {
@@ -470,9 +487,11 @@ describe("GuestClient frame apply", () => {
 			vi.advanceTimersByTime(29_999);
 			expect(client.getSnapshot().phase).toBe("live");
 			vi.advanceTimersByTime(1);
-			expect(client.getSnapshot().phase).toBe("ended");
-			expect(client.getSnapshot().endedReason).toContain("compaction fragments");
+			expect(client.getSnapshot().phase).toBe("reconnecting");
 			expect(client.getSnapshot().entries).toEqual([]);
+			client.applyFrameForTest(welcomeFrame());
+			expect(client.getSnapshot().phase).toBe("live");
+			client.close();
 		} finally {
 			vi.useRealTimers();
 		}
@@ -547,6 +566,7 @@ it("restarts the snapshot timeout on progress and cancels it once the advertised
 	expect(complete.snap()).toMatchObject({ phase: "live", entries: [FIRST], loading: null });
 });
 
+describe("GuestClient branch and frame handling", () => {
 	it("publishes only the branch leading to the host leaf and follows later leaf changes", () => {
 		const first = { ...messageEntry("e1", { role: "user", content: "first", timestamp: 1 }), parentId: null };
 		const active = { ...messageEntry("e2", assistantMessage("answer")), parentId: "e1" };
@@ -875,7 +895,6 @@ it("restarts the snapshot timeout on progress and cancels it once the advertised
 		const payload = (id: string): SubagentProgressPayload => ({
 			index: 0,
 			agent: "task",
-			status: "running",
 			task: "t",
 			progress: {
 				index: 0,
@@ -1017,6 +1036,18 @@ it("restarts the snapshot timeout on progress and cancels it once the advertised
 		} finally {
 			sendSpy.mockRestore();
 		}
+	});
+
+	it("reports unknown action results when a host rejoin interrupts pending requests", async () => {
+		const client = new GuestClient(LINK, "tester");
+		client.applyFrameForTest(welcomeFrame(0, false, true));
+		const rewind = client.sendRewind("entry");
+		const fork = client.sendFork("entry", "branch");
+		client.applyFrameForTest(REJOIN);
+		const error = "the host session reloaded; the action result is unknown, check before retrying";
+		await expect(rewind).rejects.toThrow(error);
+		await expect(fork).rejects.toThrow(error);
+		client.close();
 	});
 
 	it("says hello again when a rejoin's welcome never arrives", () => {

@@ -5,7 +5,8 @@
  * that was handed the ask may answer it.
  */
 import { afterEach, expect, it, spyOn } from "bun:test";
-import { COLLAB_PROTO } from "@oh-my-pi/pi-coding-agent/collab/protocol";
+import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
+import { COLLAB_PROTO, type CollabFrame, parseCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import { cleanupCollab, drainUntil, hostFixture, onCleanup, startHost } from "../helpers/ucodingagen12";
 import { installInMemoryRelay } from "./helpers/in-memory-relay";
@@ -111,10 +112,8 @@ it("ignores an answer from a writer the ask was never delivered to", async () =>
 it.each(["first hello", "resync"])("orders a settled replay before the end during %s", async mode => {
 	const relay = installInMemoryRelay();
 	const probe = instrumentRelay(relay, { throttle: false });
-	const seen: HostObservations = { notices: [], participantCounts: [] };
-	const host = new CollabHost(makeHostContext(makeSnapshot(), seen));
-	cleanups.push(() => host.stop("test done"));
-	await host.start("ws://localhost:8788");
+	const { ctx } = hostFixture(makeSnapshot());
+	const { host } = await startHost(ctx);
 	const parsed = parseCollabLink(host.link);
 	if ("error" in parsed) throw new Error(parsed.error);
 	const key = await importRoomKey(parsed.key);
@@ -122,7 +121,7 @@ it.each(["first hello", "resync"])("orders a settled replay before the end durin
 	const join = (name: string) => {
 		const socket = new CollabSocket({ wsUrl: parsed.wsUrl, role: "guest", key });
 		const received: CollabFrame[] = [];
-		cleanups.push(() => socket.close());
+		onCleanup(() => socket.close());
 		socket.onFrame = frame => received.push(frame);
 		socket.onOpen = () => socket.send({ t: "hello", proto: COLLAB_PROTO, name, writeToken });
 		socket.connect();
@@ -148,7 +147,7 @@ it.each(["first hello", "resync"])("orders a settled replay before the end durin
 		admitted = true;
 		return result;
 	});
-	cleanups.push(() => spy.mockRestore());
+	onCleanup(() => spy.mockRestore());
 	const target = joiner ?? join("joiner");
 	if (joiner) joiner.socket.send({ t: "hello", proto: COLLAB_PROTO, name: "joiner", writeToken });
 	await waitFor(() => admitted, "welcome was not admitted");

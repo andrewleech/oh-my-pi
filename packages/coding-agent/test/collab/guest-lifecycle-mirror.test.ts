@@ -194,7 +194,7 @@ async function makeHarness(
 		}
 	};
 	hostSocket.connect();
-	const send = (frame: CollabFrame): void => hostSocket.send(frame);
+	const send = (frame: CollabFrame): void => { hostSocket.send(frame); };
 	await hostOpen.promise;
 
 	const ctx = {

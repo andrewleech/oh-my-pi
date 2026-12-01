@@ -920,7 +920,7 @@ export class SessionMaintenance {
 		const text = snapcompact.serializeConversation(convertToLlm(messages), { includeThinking });
 		const shapeSetting = cfgSnapcompactShape.get(this.#host.settings);
 		const shape = snapcompact.resolveShapeForText(text, model, shapeSetting);
-		if (!snapcompact.scanRenderability(text, { shape }).isSafe) {
+		if (!snapcompact.scanRenderability(text).isSafe) {
 			throw new Error("snapcompact cannot render this conversation with the selected font");
 		}
 		const maxFrames = this.#computeSnapcompactMaxFrames(preparation, settings, 0);
@@ -931,7 +931,7 @@ export class SessionMaintenance {
 		this.#compactionAbortController = controller;
 		this.#manualCompactionCleanup = cleanup.promise;
 		try {
-			const rendered = await this.#renderSnapcompactArchive(
+			const result = await this.#renderSnapcompactArchive(
 				preparation,
 				{
 					convertToLlm,
@@ -943,12 +943,12 @@ export class SessionMaintenance {
 				settings,
 				0,
 			);
-			const result = rendered.result;
+			if (!result) throw new Error("snapcompact cannot fit the archive in the context budget");
 			const archive = snapcompact.getPreservedArchive(result.preserveData);
 			if (!archive || archive.truncatedChars > 0 || !snapcompact.archiveSourceText(archive)) {
 				throw new Error("snapcompact cannot retain the entire selected conversation");
 			}
-			if (rendered.framePayloadBytes > snapcompact.frameDataBytesBudget(model)) {
+			if (this.#snapcompactFramePayloadBytes(result) > snapcompact.frameDataBytesBudget(model)) {
 				throw new Error("snapcompact archive exceeds the image payload budget");
 			}
 			const contextWindow = model.contextWindow ?? 0;

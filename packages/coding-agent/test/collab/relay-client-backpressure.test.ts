@@ -471,6 +471,38 @@ describe("CollabSocket send budget", () => {
 		}
 	});
 
+	it("sends dependent fragment batches before later live broadcasts", async () => {
+		instances = [];
+		initialBufferedAmount = HIGH_WATER_MARK;
+		globalThis.WebSocket = BackpressuredWebSocket as unknown as typeof WebSocket;
+		const key = await importRoomKey(generateRoomKey());
+		const socket = new CollabSocket({ wsUrl: "ws://localhost:8788/r/fragments", role: "host", key });
+		const frame = (message: string): CollabFrame => ({ t: "error", message });
+		try {
+			socket.connect();
+			const ws = instances[0]!;
+			ws.open();
+			expect(socket.sendBatch([frame("first-1"), frame("first-2")], 1, 0, false, 1, undefined, true)).toBe(true);
+			expect(socket.sendBatch([frame("second-1"), frame("second-2")], 1, 0, false, 1, undefined, true)).toBe(true);
+			expect(socket.sendBatch([frame("other")], 2, 0, false, 1, undefined, true)).toBe(true);
+			expect(socket.send(frame("live"))).toBe(true);
+			await waitUntil(() => {
+				ws.bufferedAmount = 0;
+				return ws.sent.length === 6;
+			}, "fragment batches and live broadcast never drained");
+			const received = await Promise.all(ws.sent.map(async bytes => {
+				const envelope = unpackEnvelope(bytes)!;
+				return { peer: envelope.peerId, frame: await open(key, envelope.payload) };
+			}));
+			expect(received.filter(item => item.peer === 1).map(item => item.frame)).toEqual([
+				frame("first-1"), frame("first-2"), frame("second-1"), frame("second-2"),
+			]);
+			expect(received.at(-1)).toEqual({ peer: 0, frame: frame("live") });
+		} finally {
+			socket.close();
+		}
+	});
+
 	it("delivers live traffic ahead of lazy snapshot chunks through a slow transport", async () => {
 		instances = [];
 		initialBufferedAmount = HIGH_WATER_MARK;

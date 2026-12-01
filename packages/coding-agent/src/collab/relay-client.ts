@@ -57,15 +57,13 @@ export const HOST_RECLAIM_CONFIRM_MS = 1_000;
 export const RELAY_PING_INTERVAL_MS = 15_000;
 /** A socket that has heard nothing, not even a pong, for this long is dropped and retried. */
 export const RELAY_SILENCE_LIMIT_MS = 40_000;
+const MAX_GUEST_PENDING_SENDS = 256;
 /**
  * Ceiling on the queue's summed charge: a frame's serialized length, or the bytes a
  * lazy batch's iterator keeps reachable, plus {@link PENDING_SEND_OVERHEAD_BYTES} per
- * entry. The head's charge is waived (see {@link CollabSocket.#fits}), so the true
- * ceiling is this plus one entry. It is the queue's only global bound: a flood of tiny
- * frames is bounded by the same number as a few large ones. There is deliberately no
- * entry-count cap: a welcome snapshot holds the head for as long as the relay takes to
- * drain it, and a count cap would end the room for the live frames a busy agent emits
- * meanwhile, however little memory they hold (#17286).
+ * entry. One entry's charge is waived (see {@link CollabSocket.#fits}), so the true
+ * ceiling is this plus one entry. Hosts have no global entry-count cap, so live
+ * traffic can queue behind a slow welcome snapshot (#17286).
  */
 const MAX_PENDING_SEND_BYTES = 16 * 1024 * 1024;
 /** Charged per queued entry on top of its payload: the entry record, its iterator, and its seal promise. */
@@ -100,6 +98,8 @@ interface PendingSend {
 	/** Materializes batch frames as the transport drains. */
 	lazy: boolean;
 	supersedeBatch?: boolean;
+	/** Later traffic for this peer must wait for the batch to drain. */
+	ordered?: boolean;
 	/** Whether the welcome frame has been sent. */
 	started?: boolean;
 	/** Frames at the start of a snapshot that must precede later regular traffic. */
@@ -332,6 +332,7 @@ export class CollabSocket {
 	 *
 	 * @param retainedBytes bytes {@link frames} keeps reachable until it drains; the batch's charge.
 	 * @param supersedeBatch true for welcome batches; false for history and fragment batches.
+	 * @param ordered true when later traffic depends on this entire batch.
 	 * @returns whether the batch was admitted.
 	 */
 	sendBatch(
@@ -341,6 +342,7 @@ export class CollabSocket {
 		supersedeBatch = true,
 		prefix = 1,
 		shared?: { retainedBytes: number },
+		ordered = false,
 	): boolean {
 		const iterator = frames[Symbol.iterator]();
 		if (this.#closed) {
@@ -354,6 +356,7 @@ export class CollabSocket {
 			shared,
 			lazy: true,
 			supersedeBatch,
+			ordered,
 			prefixRemaining: supersedeBatch ? prefix : 0,
 			advisory: false,
 			cancelled: false,
@@ -488,7 +491,8 @@ export class CollabSocket {
 	#fits(entry: PendingSend, withAdvisories: boolean, without?: (pending: PendingSend) => boolean): boolean {
 		const eligible = this.#pendingSends.filter(pending =>
 			(withAdvisories || !pending.advisory) && !without?.(pending));
-		return eligible.length < MAX_PENDING_SENDS && this.#chargedBytes(eligible, entry) <= MAX_PENDING_SEND_BYTES;
+		return (this.#opts.role !== "guest" || eligible.length < MAX_GUEST_PENDING_SENDS)
+			&& this.#chargedBytes(eligible, entry) <= MAX_PENDING_SEND_BYTES;
 	}
 
 	#chargedBytes(eligible: PendingSend[], entry: PendingSend): number {
@@ -519,18 +523,15 @@ export class CollabSocket {
 
 	/** Shed the peer whose removal frees the most of the exhausted resource. */
 	#shedHeaviestPeer(entry: PendingSend): boolean {
-		const byCount = this.#pendingSends.length >= MAX_PENDING_SENDS;
-		const peers = new Map<number, number>();
+		const peers = new Set<number>();
 		for (const pending of this.#pendingSends) {
-			if (pending.targetPeer !== 0) {
-				peers.set(pending.targetPeer, (peers.get(pending.targetPeer) ?? 0) + 1);
-			}
+			if (pending.targetPeer !== 0) peers.add(pending.targetPeer);
 		}
-		const charged = byCount ? 0 : this.#chargedBytes(this.#pendingSends, entry);
+		const charged = this.#chargedBytes(this.#pendingSends, entry);
 		let heaviest = 0;
 		let most = -Infinity;
-		for (const [peerId, count] of peers) {
-			const amount = byCount ? count : charged - this.#chargedBytes(
+		for (const peerId of peers) {
+			const amount = charged - this.#chargedBytes(
 				this.#pendingSends.filter(pending => pending.targetPeer !== peerId), entry,
 			);
 			if (amount > most) {
@@ -595,17 +596,23 @@ export class CollabSocket {
 			});
 	}
 
-	/** Order each snapshot's prefix before later live traffic, then share capacity. */
+	/** Order dependent batches and snapshot prefixes before later traffic, then share capacity. */
 	#nextPending(): PendingSend | undefined {
+		const blocked = (entry: PendingSend): boolean => this.#pendingSends.some(pending =>
+			pending.ordered && pending.seq < entry.seq &&
+			(pending.targetPeer === 0 || entry.targetPeer === 0 || pending.targetPeer === entry.targetPeer));
 		const regular = this.#pendingSends.find(pending => pending.eager);
+		const regularBlocked = regular !== undefined && blocked(regular);
 		let prefix: PendingSend | undefined;
 		for (const pending of this.#pendingSends) {
-			if ((pending.prefixRemaining ?? 0) > 0 && (!prefix || pending.seq < prefix.seq)) prefix = pending;
+			if ((pending.prefixRemaining ?? 0) > 0 && !blocked(pending) && (!prefix || pending.seq < prefix.seq))
+				prefix = pending;
 		}
 		if (prefix && (!regular || prefix.seq < regular.seq)) return prefix;
-		const batch = this.#pendingSends.find(pending => !pending.eager && (!regular || pending.seq < regular.seq));
-		if (!regular || !batch) return regular ?? batch;
-		if (batch.supersedeBatch && !batch.started) return batch;
+		const batch = this.#pendingSends.find(pending =>
+			!pending.eager && (!regular || pending.seq < regular.seq) && !blocked(pending));
+		if (!regular || !batch) return regularBlocked ? batch : regular ?? batch;
+		if (regularBlocked || (batch.supersedeBatch && !batch.started)) return batch;
 		return this.#regularBytesSinceBatch >= REGULAR_BYTES_PER_BATCH_TURN ? batch : regular;
 	}
 

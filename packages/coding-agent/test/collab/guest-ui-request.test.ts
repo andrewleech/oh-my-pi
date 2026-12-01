@@ -8,11 +8,12 @@
  */
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fsp from "node:fs/promises";
-import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
+import { generateRoomKey, importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
 import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
 import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
-import { COLLAB_PROTO, type CollabFrame, parseCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
+import { COLLAB_PROTO, type CollabFrame, type CollabSessionState, formatCollabLink, parseCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type {
 	ExtensionAskDialogQuestion,
 	ExtensionUIDialogOptions,
@@ -195,13 +196,13 @@ describe("collab TUI guest ui-request handling (#4049)", () => {
 	});
 
 	it("keeps a host dialog open when a live compaction redraws the transcript", async () => {
-		const h = await openHarness();
-		h.hostSocket.send({
+		const { room, nextDialog } = await openGuest();
+		room.send({
 			t: "ui-request",
 			request: { reqId: 6, kind: "select", title: "Pending ask", options: ["Go"] },
 		});
-		const dialog = await h.nextDialog();
-		h.hostSocket.send({
+		const dialog = await nextDialog();
+		room.send({
 			t: "entry",
 			entry: {
 				type: "compaction",
@@ -213,40 +214,34 @@ describe("collab TUI guest ui-request handling (#4049)", () => {
 				tokensBefore: 100,
 			},
 		});
-		await h.barrier();
+		await room.barrier();
 		expect(dialog.aborted).toBe(false);
 		dialog.settle("Go");
-		expect(await h.nextUiResponse()).toEqual({ reqId: 6, value: "Go" });
+		const response = await room.nextReceived("ui-response");
+		expect({ reqId: response.reqId, value: response.value }).toEqual({ reqId: 6, value: "Go" });
 	});
 
 	it("dismisses a replay settled during a multi-chunk resync", async () => {
-		const h = await openHarness();
-		h.hostSocket.send({
-			t: "welcome",
-			proto: COLLAB_PROTO,
-			header: { type: "session", id: "remote-session", timestamp: "2026-06-30T00:00:00Z", cwd: "/tmp" },
-			state: makeState(),
-			agents: [],
-			entryCount: 2,
-		});
-		h.hostSocket.send({ t: "ui-request", request: { reqId: 99, kind: "editor", title: "Pending" } });
-		h.hostSocket.send({ t: "ui-request-end", reqId: 99 });
-		h.hostSocket.send({
+		const { room, dialogs, responses } = await openGuest();
+		room.sendWelcome({ entryCount: 2 });
+		room.send({ t: "ui-request", request: { reqId: 99, kind: "editor", title: "Pending" } });
+		room.send({ t: "ui-request-end", reqId: 99 });
+		room.send({
 			t: "snapshot-chunk",
 			entries: [{ type: "message", id: "e1", parentId: null, timestamp: "2026-06-30T00:00:00Z",
 				message: { role: "user", content: "one", timestamp: 1 } }],
 			final: false,
 		});
-		h.hostSocket.send({
+		room.send({
 			t: "snapshot-chunk",
 			entries: [{ type: "message", id: "e2", parentId: "e1", timestamp: "2026-06-30T00:00:00Z",
 				message: { role: "user", content: "two", timestamp: 2 } }],
 			final: true,
 		});
-		await h.barrier();
-		expect(h.dialogLog).toHaveLength(1);
-		expect(h.dialogLog[0]?.aborted).toBe(true);
-		expect(h.uiResponses).toEqual([]);
+		await room.barrier();
+		expect(dialogs).toHaveLength(1);
+		expect(dialogs[0]?.aborted).toBe(true);
+		expect(responses()).toEqual([]);
 	});
 
 	it("clears stale presentations on resync and answers the replayed request exactly once", async () => {

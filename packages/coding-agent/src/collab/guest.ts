@@ -421,7 +421,6 @@ export class CollabGuestLink {
 					if (this.#accumulateSnapshotChunk(frame)) {
 						this.#discardSnapshotTail();
 						await this.#finalizeSnapshot(generation);
-						if (this.#welcomed && generation === this.#connectionGeneration) finishJoin();
 					}
 				} else {
 					await this.#applyFrame(frame);
@@ -458,7 +457,6 @@ export class CollabGuestLink {
 					if (frame.entryCount === 0) {
 						this.#discardSnapshotTail();
 						await this.#finalizeSnapshot(generation);
-						if (this.#welcomed && generation === this.#connectionGeneration) finishJoin();
 					}
 				} else if (frame.t === "error" && frame.resync) {
 					if (this.#welcomeTimer === null) rejoin(frame.message, true);
@@ -520,6 +518,7 @@ export class CollabGuestLink {
 					this.#deferFrame(frame, this.#liveQueue);
 				}
 				await drainQueued(generation);
+				if (this.#welcomed && generation === this.#connectionGeneration) finishJoin();
 			} catch (err) {
 				if (generation !== this.#connectionGeneration) return;
 				this.#clearFragmentProgressTimer();
@@ -780,6 +779,11 @@ export class CollabGuestLink {
 			throw err;
 		}
 		if (this.#left || generation !== this.#connectionGeneration) return;
+		if (!this.#replicaActivated && this.#returnSessionFile) {
+			await this.#ctx.sessionManager.ensureOnDisk();
+			this.#returnSessionFile = this.#ctx.sessionManager.getSessionFile() ?? null;
+			if (this.#left || generation !== this.#connectionGeneration) return;
+		}
 
 		// Resume through AgentSession without adopting the host's cwd. The replica
 		// keeps its model: #applyHostState mirrors the host's, which runs inference.
@@ -969,9 +973,8 @@ export class CollabGuestLink {
 					break;
 				}
 				if (frame.replaceDraft === true) {
-					this.#ctx.editor.setDraft(frame.draft ?? "", frame.images);
+					this.#ctx.composer.setDraft(frame.draft ?? "", frame.images);
 					this.#ctx.updateEditorBorderColor();
-					this.#ctx.ui.requestRender();
 				}
 				break;
 			}

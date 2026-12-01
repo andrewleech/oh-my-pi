@@ -1,5 +1,5 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { isUserRequestEntry } from "@oh-my-pi/pi-tui/chat/transcript-entry";
+import { isUserRequestEntry } from "../session/transcript/transcript-entry";
 import type { InteractiveModeContext } from "./types";
 import { isTranscriptEntry } from "../session/session-context";
 
@@ -19,7 +19,7 @@ export async function rewindToTranscriptEntry(ctx: InteractiveModeContext, entry
 	const isUserTarget = isUserRequestEntry(entry);
 	if (entryId === ctx.sessionManager.getLeafId() && !isUserTarget) throw new Error("Already at this point");
 
-	const replaceDraft = isUserTarget || !ctx.editor.getText().trim();
+	const replaceDraft = isUserTarget || !ctx.composer.text().trim();
 	const result = await ctx.session.navigateTree(entryId, { summarize: false });
 	if (result.cancelled) throw new Error("Navigation cancelled");
 	await ctx.renderInitialMessages({ clearTerminalHistory: true });

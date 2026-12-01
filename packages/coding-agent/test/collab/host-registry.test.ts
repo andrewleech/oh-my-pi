@@ -18,8 +18,9 @@ import { setImmediate } from "node:timers/promises";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
 import { type CollabGuestUiResult, CollabHost, type CollabHostOptions } from "@oh-my-pi/pi-coding-agent/collab/host";
-import { COLLAB_PROTO, type CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
+import { COLLAB_PROTO, type CollabFrame, parseCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import * as registry from "@oh-my-pi/pi-coding-agent/collab/registry";
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -30,6 +31,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import {
+	defer,
 	hostContext,
 	joinRawGuest,
 	joinWelcomed,
@@ -153,7 +155,7 @@ async function connectGuest(name: string, canWrite = true): Promise<CollabSocket
 	const parsed = parseCollabLink(host.link);
 	if ("error" in parsed) throw new Error(parsed.error);
 	const guest = new CollabSocket({ wsUrl: parsed.wsUrl, role: "guest", key: await importRoomKey(parsed.key) });
-	guestCleanups.push(() => guest.close());
+	defer(() => guest.close());
 	const welcomed = Promise.withResolvers<void>();
 	guest.onFrame = frame => {
 		if (frame.t === "welcome") welcomed.resolve();
@@ -236,7 +238,7 @@ describe("host leaf protocol", () => {
 
 		const join = async (writable: boolean) => {
 			const socket = new CollabSocket({ wsUrl: parsed.wsUrl, role: "guest", key });
-			guestCleanups.push(() => socket.close());
+			defer(() => socket.close());
 			const welcome = Promise.withResolvers<Extract<CollabFrame, { t: "welcome" }>>();
 			const replies = new Map<
 				number,
@@ -319,7 +321,7 @@ describe("host leaf protocol", () => {
 		const parsed = parseCollabLink(host.link);
 		if ("error" in parsed || !parsed.writeToken) throw new Error("Control link missing");
 		const guest = new CollabSocket({ wsUrl: parsed.wsUrl, role: "guest", key: await importRoomKey(parsed.key) });
-		guestCleanups.push(() => guest.close());
+		defer(() => guest.close());
 		const welcomed = Promise.withResolvers<CollabFrame>();
 		guest.onFrame = frame => {
 			if (frame.t === "welcome") welcomed.resolve(frame);
@@ -382,7 +384,7 @@ describe("host leaf protocol", () => {
 		if ("error" in parsed || !parsed.writeToken) throw new Error("Control link missing");
 		const guestFrames: CollabFrame[] = [];
 		const guest = new CollabSocket({ wsUrl: parsed.wsUrl, role: "guest", key: await importRoomKey(parsed.key) });
-		guestCleanups.push(() => guest.close());
+		defer(() => guest.close());
 		const welcomed = Promise.withResolvers<void>();
 		const result = Promise.withResolvers<Extract<CollabFrame, { t: "rewind-result" }>>();
 		guest.onFrame = frame => {
@@ -540,6 +542,97 @@ describe("host rewind and fork to any message", () => {
 		expect(result.draft).toBeUndefined();
 		expect(result.replaceDraft).toBe(false);
 		expect(navigatedTo).toBe(reply.id);
+	});
+
+	it("does not send a stale rewind failure to a replacement peer", async () => {
+		const { ctx, state } = makeHostContext();
+		const entry = transcriptEntry("prompt", "user");
+		state.entries = [entry];
+		state.branchEntries = [entry];
+		state.leafId = entry.id;
+		const started = Promise.withResolvers<void>();
+		const navigation = Promise.withResolvers<never>();
+		(ctx.session as unknown as { navigateTree: () => Promise<never> }).navigateTree = () => {
+			started.resolve();
+			return navigation.promise;
+		};
+		host = new CollabHost(ctx);
+		await host.start(RELAY_URL, WEB_URL);
+		const writer = await connectGuest("writer");
+		const parsed = parseCollabLink(host.link);
+		if ("error" in parsed || !parsed.writeToken) throw new Error("missing write token");
+		const frames: CollabFrame[] = [];
+		const welcomed = Promise.withResolvers<void>();
+		const barrier = Promise.withResolvers<void>();
+		writer.onFrame = frame => {
+			frames.push(frame);
+			if (frame.t === "welcome") welcomed.resolve();
+			if (frame.t === "rewind-result" && frame.reqId === 2) barrier.resolve();
+		};
+		writer.send({ t: "rewind", reqId: 1, entryId: entry.id });
+		await started.promise;
+		writer.send({ t: "hello", proto: COLLAB_PROTO, name: "writer", writeToken: Buffer.from(parsed.writeToken).toString("base64url") });
+		await welcomed.promise;
+		navigation.reject(new Error("old failure"));
+		await setImmediate();
+		writer.send({ t: "rewind", reqId: 2, entryId: "missing" });
+		await barrier.promise;
+		expect(frames.some(frame => frame.t === "rewind-result" && frame.reqId === 1)).toBe(false);
+		expect(frames.find(frame => frame.t === "rewind-result" && frame.reqId === 2)).toMatchObject({ error: expect.any(String) });
+	});
+
+	it("fences a fork result and lock to the peer instance that started it", async () => {
+		const { ctx, state } = makeHostContext();
+		const entry = transcriptEntry("prompt", "user");
+		state.entries = [entry];
+		state.branchEntries = [entry];
+		state.leafId = entry.id;
+		const first = Promise.withResolvers<string>();
+		const second = Promise.withResolvers<string>();
+		const started = Promise.withResolvers<void>();
+		const startedAgain = Promise.withResolvers<void>();
+		let calls = 0;
+		(ctx.sessionManager as unknown as { createForkedBranchSessionFile: () => Promise<string> })
+			.createForkedBranchSessionFile = () => {
+				calls++;
+				if (calls === 1) {
+					started.resolve();
+					return first.promise;
+				}
+				startedAgain.resolve();
+				return second.promise;
+			};
+		host = new CollabHost(ctx);
+		await host.start(RELAY_URL, WEB_URL);
+		const writer = await connectGuest("writer");
+		const parsed = parseCollabLink(host.link);
+		if ("error" in parsed || !parsed.writeToken) throw new Error("missing write token");
+		const frames: CollabFrame[] = [];
+		const welcomed = Promise.withResolvers<void>();
+		const busy = Promise.withResolvers<void>();
+		const completed = Promise.withResolvers<void>();
+		writer.onFrame = frame => {
+			frames.push(frame);
+			if (frame.t === "welcome") welcomed.resolve();
+			if (frame.t === "fork-result" && frame.reqId === 3) busy.resolve();
+			if (frame.t === "fork-result" && frame.reqId === 2) completed.resolve();
+		};
+		writer.send({ t: "fork", reqId: 1, entryId: entry.id, name: "first" });
+		await started.promise;
+		writer.send({ t: "hello", proto: COLLAB_PROTO, name: "writer", writeToken: Buffer.from(parsed.writeToken).toString("base64url") });
+		await welcomed.promise;
+		writer.send({ t: "fork", reqId: 2, entryId: entry.id, name: "second" });
+		await startedAgain.promise;
+		first.reject(new Error("old failure"));
+		await setImmediate();
+		writer.send({ t: "fork", reqId: 3, entryId: entry.id, name: "third" });
+		await busy.promise;
+		expect(frames.find(frame => frame.t === "fork-result" && frame.reqId === 3)).toMatchObject({ error: "another fork is still running" });
+		expect(frames.some(frame => frame.t === "fork-result" && frame.reqId === 1)).toBe(false);
+		second.reject(new Error("new failure"));
+		await completed.promise;
+		expect(frames.find(frame => frame.t === "fork-result" && frame.reqId === 2)).toMatchObject({ error: "new failure" });
+		expect(calls).toBe(2);
 	});
 
 	it("forks from an assistant message and refuses unknown, off-branch, and marker entries", async () => {

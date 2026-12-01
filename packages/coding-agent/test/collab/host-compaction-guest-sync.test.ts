@@ -11,6 +11,8 @@ import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
+import { COLLAB_PROTO } from "@oh-my-pi/pi-coding-agent/collab/protocol";
+import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -20,7 +22,7 @@ import { tryAcquireSessionLease } from "@oh-my-pi/pi-coding-agent/session/sessio
 import { refreshDirsFromEnv, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { defer, guestContext, hostContext, runDeferred, startHost, until } from "../helpers/tcodingagen21";
-import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
+import { FakeWebSocket, installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 
 // The guest writes its replica under getConfigRootDir(): keep it out of the real ~/.omp.
 const homeDir = TempDir.createSync("@pi-collab-guest-home-");
@@ -119,6 +121,28 @@ function appendToolTurn(manager: SessionManager): string {
 
 const TOOL_TURN_ROLES = ["user", "user", "assistant", "toolResult", "assistant", "user"];
 
+function makeGuestHarness() {
+	const dir = TempDir.createSync("@pi-collab-guest-sync-");
+	const manager = SessionManager.create(dir.path(), dir.path());
+	const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
+	const session = new AgentSession({ agent, sessionManager: manager, settings: Settings.isolated(), modelRegistry });
+	const statuses: string[] = [];
+	const ctx = guestContext({
+		session,
+		showStatus: (message: string) => statuses.push(message),
+		showError: (message: string) => statuses.push(message),
+		handleResumeSession: (path: string) => session.switchSession(path),
+	});
+	Object.defineProperty(ctx, "sessionManager", { get: () => session.sessionManager });
+	const guest = new CollabGuestLink(ctx);
+	defer(async () => {
+		await guest.leave("test cleanup").catch(() => {});
+		await session.dispose().catch(() => {});
+		await dir.remove().catch(() => {});
+	});
+	return { ctx, guest, session, statuses };
+}
+
 for (const trigger of ["replacement hello", "host resync"] as const) {
 	it(`restores a welcomed guest after a rejected ${trigger}, even if its notice is shed`, async () => {
 		let hostTransport: CollabSocket | undefined;
@@ -148,16 +172,17 @@ for (const trigger of ["replacement hello", "host resync"] as const) {
 			if (this.role === "host") hostWire = this;
 			return wireSend.call(this, data);
 		});
-		cleanups.push(async () => { batchSpy.mockRestore(); sendSpy.mockRestore(); wireSpy.mockRestore(); });
+		defer(() => { batchSpy.mockRestore(); sendSpy.mockRestore(); wireSpy.mockRestore(); });
 		const manager = SessionManager.inMemory();
 		manager.appendMessage({ role: "user", content: "host", timestamp: Date.now() });
-		const host = new CollabHost(makeHostContext(manager));
-		await host.start("ws://localhost:8788");
-		cleanups.push(() => host.stop("test done"));
-		const harness = makeGuestHarness(model, modelRegistry);
-		cleanups.push(harness.dispose);
+		const host = await startHost(hostContext({ sessionManager: manager }));
+		const harness = makeGuestHarness();
 		harness.ctx.sessionManager.appendMessage({ role: "user", content: "local", timestamp: Date.now() });
+		const localPath = harness.ctx.sessionManager.getSessionFile();
+		if (!localPath) throw new Error("local session has no file");
+		expect(await Bun.file(localPath).exists()).toBe(false);
 		await harness.guest.join(host.link);
+		expect(await Bun.file(localPath).exists()).toBe(true);
 		expect(harness.ctx.collabGuest).toBe(harness.guest);
 		expect(harness.session.messages.some(message => "content" in message && message.content === "host")).toBe(true);
 		hostWire!.bufferedAmount = 64 * 1024;
@@ -167,15 +192,16 @@ for (const trigger of ["replacement hello", "host resync"] as const) {
 		} else {
 			hostTransport!.onBacklogDropped!();
 		}
-		await settleFrames(() => refusals > 0 && terminalAttempts > 0);
+		await until(() => refusals > 0 && terminalAttempts > 0);
 		// Fill this peer's queue to discard the admitted terminal notice.
 		for (let i = 0; i < 32; i++) hostTransport!.send({ t: "error", message: `queued ${i}` }, 1);
 		guestTransport!.send({ t: "hello", proto: COLLAB_PROTO, name: "guest" });
 		guestTransport!.send({ t: "prompt", text: "not accepted" });
-		await settleFrames(() => terminalAttempts >= 2);
+		await until(() => terminalAttempts >= 2);
 		hostWire!.bufferedAmount = 0;
-		await settleFrames(() => harness.ctx.collabGuest === undefined, 10_000);
+		await until(() => harness.ctx.collabGuest === undefined);
 		expect(harness.statuses).toContain("Collab session ended (Collab transfer backlog is full; reconnect to resync.)");
+		expect(harness.session.sessionManager.getSessionFile()).toBe(localPath);
 		expect(harness.session.messages.some(message => "content" in message && message.content === "local")).toBe(true);
 		expect(host.stopped).toBe(false);
 	}, 20_000);

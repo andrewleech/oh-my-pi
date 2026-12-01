@@ -510,7 +510,7 @@ describe("lossless Snapcompact replication", () => {
 		expect(response.filter(frame => frame.t === "welcome")).toHaveLength(2);
 		expect(response.some(frame => frame.t === "error" || frame.t === "bye")).toBe(false);
 		const finalWelcome = response.findLastIndex(frame => frame.t === "welcome");
-		expect(entriesFrom(response.slice(finalWelcome + 1), "snapshot")).toEqual(snapshot.entries);
+		expect(entriesFrom(response.slice(finalWelcome + 1), "snapshot")).toEqual([...snapshot.entries]);
 	});
 
 	it("does not send a legacy guest a partial archive", async () => {

@@ -616,7 +616,7 @@ export class GuestClient {
 		this.#clearSnapshotProgressTimer();
 		this.#dropPendingHistory(null);
 		this.#failPendingValues("the session reloaded; try again");
-		this.#failPendingActions("the host session reloaded; try again");
+		this.#failPendingActions("the host session reloaded; the action result is unknown, check before retrying");
 		this.#rejoining = false;
 		this.#resetTransfers();
 		this.#welcomed = false;
@@ -672,6 +672,7 @@ export class GuestClient {
 			this.#phase = "reconnecting";
 			// The next open's hello supersedes an in-session rejoin.
 			this.#rejoining = false;
+			if (this.#welcomeTimer === null) this.#armWelcomeTimer();
 			// The next welcome restarts the snapshot; drop the partial one.
 			this.#pendingSnapshot = null;
 			this.#commit();

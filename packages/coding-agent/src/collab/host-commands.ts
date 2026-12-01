@@ -9,7 +9,7 @@
  * for everything that expands or runs inside the session.
  */
 
-import { formatNumber, logger, truncate } from "@oh-my-pi/pi-utils";
+import { errorMessage, formatNumber, logger, truncate } from "@oh-my-pi/pi-utils";
 import type { InteractiveModeContext } from "../modes/types";
 import { buildSkillCommandPrompt } from "../modes/skill-command";
 import type { AgentSession } from "../session/agent-session";
@@ -20,7 +20,7 @@ import { buildAvailableSlashCommands } from "../slash-commands/available-command
 import { parseShakeMode } from "../slash-commands/builtin-lifecycle";
 import { reloadTuiPluginState } from "../slash-commands/builtin-marketplace";
 import { BUILTIN_SLASH_COMMANDS_INTERNAL } from "../slash-commands/builtin-registry";
-import { errorMessage, parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
+import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
 import type { CollabCommand } from "./protocol";
 
 const DESCRIPTION_MAX_CHARS = 200;
@@ -256,8 +256,7 @@ export async function runCollabCommand(
 }
 
 function refreshHostUi(ctx: InteractiveModeContext): void {
-	ctx.statusLine.invalidate();
-	ctx.ui.requestRender();
+	ctx.statusLine.refresh();
 }
 
 type UiMessageMethod = "showStatus" | "showWarning" | "showError";

@@ -86,10 +86,10 @@ export function hostContext(
 			getSessionId: () => snapshot.header.id,
 			getCwd: () => snapshot.header.cwd,
 			snapshotForReplication: () => snapshot,
-			getEntry(id: string) {
+			getEntry(this: { snapshotForReplication(): SessionSnapshot }, id: string) {
 				return this.snapshotForReplication().entries.find(entry => snapshotEntryId(entry) === id);
 			},
-			getLeafId() {
+			getLeafId(this: { snapshotForReplication(): SessionSnapshot }) {
 				return snapshotEntryId(this.snapshotForReplication().entries.at(-1));
 			},
 			onEntryAppended: undefined,
