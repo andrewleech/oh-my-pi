@@ -510,6 +510,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			backgroundLifecycle: spec.backgroundLifecycle,
 			timedPromotion: spec.timedPromotion,
 			parentAgentId: ref.parentId,
+			reportToOwner: init.reportToOwner,
 			rootSessionId: spec.rootSessionId,
 			oauthAccountPools,
 			...(thinkingLevelCeiling !== undefined ? { thinkingLevelCeiling } : {}),

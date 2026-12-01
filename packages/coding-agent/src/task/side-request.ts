@@ -389,6 +389,7 @@ async function start(
 			agentDisplayName: displayName,
 			parentTaskPrefix: id,
 			parentAgentId: snapshot.parentAgentId,
+			reportToOwner: false,
 			taskDepth: snapshot.taskDepth,
 			asyncJobManager: snapshot.asyncJobManager,
 			subagentEventBus: ctx.subagentEventBus,
