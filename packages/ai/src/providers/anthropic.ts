@@ -153,6 +153,11 @@ import {
 	resolveCopilotRequestIdentity,
 	wrapFetchForCopilotFallback,
 } from "./github-copilot-headers";
+import {
+	type AttributionProject,
+	getDefaultAttributionProject,
+	isAttributionProject,
+} from "./anthropic-attribution-project";
 import { prepareAnthropicImageContext } from "./anthropic-images";
 import { isAnthropicNarrationSignature, servedModelFromAnthropicSignature } from "./anthropic-signature";
 import { getOpenAIPromptCacheKey } from "./openai-shared";
@@ -426,14 +431,19 @@ export * from "./claude-code-fingerprint";
 
 const CLAUDE_BILLING_HEADER_PREFIX = "x-anthropic-billing-header:";
 
-function createClaudeBillingHeader(firstUserMessageText: string): string {
+function createClaudeBillingHeader(firstUserMessageText: string, attributionProject?: AttributionProject): string {
 	// Fingerprint: SHA256(salt + msg[4] + msg[7] + msg[20] + version)[:3], as CC's
 	// computeFingerprint, seeded from the first conversational wire user turn.
 	const k = [4, 7, 20].map(i => firstUserMessageText[i] ?? "0").join("");
 	const version = getClaudeCodeVersion();
 	const versionSuffix = Bun.SHA256.hash(`59cf53e54c78${k}${version}`, "hex").slice(0, 3);
 	// The cch placeholder is replaced with the real attestation hash by wrapFetchForCch.
-	return `${CLAUDE_BILLING_HEADER_PREFIX} cc_version=${version}.${versionSuffix}; cc_entrypoint=cli; ${CCH_PLACEHOLDER_STR};`;
+	// The Project fields follow `cch` so the placeholder stays inside the search window of `patchCch`.
+	const project =
+		attributionProject && isAttributionProject(attributionProject)
+			? ` cc_project=${attributionProject.taggedId}; cc_project_src=${attributionProject.source};`
+			: "";
+	return `${CLAUDE_BILLING_HEADER_PREFIX} cc_version=${version}.${versionSuffix}; cc_entrypoint=cli; ${CCH_PLACEHOLDER_STR};${project}`;
 }
 
 // cch attestation: XXHash64(body_with_placeholder, seed) low-20-bits, 5 hex chars.
@@ -2889,6 +2899,8 @@ type SystemBlockOptions = {
 	extraInstructions?: string[];
 	/** Text of the first conversational wire user turn, used as the billing fingerprint seed. */
 	firstUserMessageText?: string;
+	/** Project named in the billing header; set only on a first-party OAuth request. */
+	attributionProject?: AttributionProject;
 	/** Breakpoint for the OAuth identity block; omitted → default `ephemeral`. */
 	cacheControl?: AnthropicCacheControl;
 	/** Emit no `cache_control` on any block: the endpoint rejected the field. */
@@ -2903,6 +2915,7 @@ export function buildAnthropicSystemBlocks(
 		includeClaudeCodeInstruction = false,
 		extraInstructions = [],
 		firstUserMessageText,
+		attributionProject,
 		cacheControl,
 		dropCacheControl = false,
 	} = options;
@@ -2914,7 +2927,10 @@ export function buildAnthropicSystemBlocks(
 	) {
 		const identityBlock: AnthropicSystemBlock = { type: "text", text: claudeCodeSystemInstruction };
 		if (!dropCacheControl) identityBlock.cache_control = cacheControl ? { ...cacheControl } : { type: "ephemeral" };
-		blocks.push({ type: "text", text: createClaudeBillingHeader(firstUserMessageText ?? "") }, identityBlock);
+		blocks.push(
+			{ type: "text", text: createClaudeBillingHeader(firstUserMessageText ?? "", attributionProject) },
+			identityBlock,
+		);
 	}
 	for (const text of [
 		...extraInstructions.map(instruction => instruction.trim()).filter(Boolean),
@@ -3848,6 +3864,11 @@ function buildParams(
 		firstUserMessageText: shouldInjectClaudeCodeInstruction
 			? extractClaudeCodeFirstWireUserMessageText(context.messages)
 			: "",
+		// Claude Code names the Project only on its direct claude.ai OAuth path, never through a gateway.
+		attributionProject:
+			shouldInjectClaudeCodeInstruction && isOfficialAnthropicApiUrl(effectiveBaseUrl)
+				? (options?.attributionProject ?? getDefaultAttributionProject())
+				: undefined,
 		cacheControl,
 		dropCacheControl,
 	});
