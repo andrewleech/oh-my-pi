@@ -256,6 +256,19 @@ it("sends a tail guest live traffic between its chunks and its tail again on a r
 	guest.send({ t: "fetch-history", reqId: 1, before: first.history?.startId ?? "", maxBytes: 64 * 1024 });
 	await waitFor(() => batches.mock.calls.some(call => call[3] === false), "the host never queued the history page");
 	emitToolCalls(emit, 150);
+	await drainUntil(
+		hostWs,
+		() => framesOf("tail").some(frame => frame.t === "error" && frame.resync === true),
+		"the shed tail guest was not told to resync",
+	);
+	guest.send({
+		t: "hello",
+		proto: COLLAB_PROTO,
+		name: "tail",
+		snapshot: { mode: "tail", maxBytes: 2 * 1024 * 1024 },
+		compactionFragments: true,
+		historyCompactionFragments: true,
+	});
 	expect(ended()).toEqual([]);
 	await drainUntil(
 		hostWs,
