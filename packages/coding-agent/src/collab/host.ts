@@ -25,6 +25,7 @@ import {
 	type SessionEntry as WireSessionEntry,
 } from "@oh-my-pi/pi-wire";
 import { PRESERVE_KEY as SNAPCOMPACT_PRESERVE_KEY } from "@oh-my-pi/snapcompact";
+import { MAX_IMAGE_INPUT_BYTES } from "@oh-my-pi/pi-tui/chat/image-loading";
 import { isUserRequestEntry } from "@oh-my-pi/pi-tui/chat/transcript-entry";
 import { isTranscriptEntry } from "../session/session-context";
 import { rewindToTranscriptEntry } from "../modes/rewind";
@@ -86,7 +87,6 @@ import { parseBudget, parseTailRequest, selectTurnWindow, type TailRequest } fro
 /** Longest side request text, in characters. Prompt frames have no limit of their own. */
 const MAX_SIDE_REQUEST_TEXT_CHARS = 32_768;
 const MAX_SIDE_REQUEST_IMAGES = 4;
-const MAX_IMAGE_INPUT_BYTES = 20 * 1024 * 1024;
 
 /**
  * Attachments rebuilt as `{ type, data, mimeType }`, or why they are unusable. Applies the session's image input
