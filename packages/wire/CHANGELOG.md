@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the form-v2 Collab response wire contract ([#20344](https://github.com/can1357/oh-my-pi/pull/20344) by [@andrewleech](https://github.com/andrewleech)).
+
 ## [19.4.0] - 2026-11-30
 
 ### Added
@@ -47,6 +51,9 @@
 - Added `COLLAB_PROTO_GUEST_COMPAT` and `collabProtoFallback` for guest negotiation with version 3 hosts.
 - Added host-authoritative active-branch leaf metadata and updates to the Collab wire protocol.
 - Added request and result frames for Collab guest rewind and fork operations.
+- Added the form-v2 Collab response wire contract ([#20344](https://github.com/can1357/oh-my-pi/pull/20344) by [@andrewleech](https://github.com/andrewleech)).
+- Added `waiting` on agent tray cards: the agent runs, but its current call only waits on its own agents or jobs.
+- TSP `toggle` also accepts the `open` state Tern sends for menus and selectable controls, including the item id when supplied.
 
 ## [19.1.0] - 2026-11-21
 
