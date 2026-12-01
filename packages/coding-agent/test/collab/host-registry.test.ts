@@ -142,7 +142,8 @@ function makeHostContext(): { ctx: InteractiveModeContext; state: HostState } {
 				if (status === null) state.tornDown.resolve();
 			},
 		},
-		editor: { getText: () => "" },
+		composer: { text: () => "" },
+		shell: { host: { replayHistory: vi.fn() } },
 		renderInitialMessages: async () => {},
 		rebuildChatFromMessages: () => {},
 		reloadTodos: async () => {},
@@ -288,6 +289,7 @@ describe("host leaf protocol", () => {
 			expect((await writer.request(4, "invalid")).error).toBeTruthy();
 			expect(await writer.request(5, "selected")).toEqual({ t: "snapcompact-from-result", reqId: 5 });
 			expect(state.snapcompactCalls).toEqual(["invalid", "selected"]);
+			expect(ctx.shell.host?.replayHistory).toHaveBeenCalledWith({ preserveDock: true });
 			const entered = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
 			const held = spyOn(ctx.session, "snapcompactFrom").mockImplementation(async () => {
@@ -374,7 +376,7 @@ describe("host leaf protocol", () => {
 					return { cancelled: false, editorText: "restore this prompt", editorImages: [] };
 				},
 			},
-			editor: { getText: () => "", setDraft: (text: string) => hostDrafts.push(text) },
+			composer: { text: () => "", setDraft: (text: string) => hostDrafts.push(text) },
 			renderInitialMessages: async () => {},
 			reloadTodos: async () => {},
 		} as unknown as InteractiveModeContext;

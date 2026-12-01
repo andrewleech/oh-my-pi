@@ -109,7 +109,8 @@ export function hostContext(
 			abort: resolved,
 		},
 		eventBus: undefined,
-		statusLine: { setCollabStatus: noop, setAwaitingAnswer: noop, facts },
+		statusLine: { setCollabStatus: noop, setAwaitingAnswer: noop, refresh: noop, facts },
+		composer: { text: () => "" },
 		showStatus: noop,
 		collabHost: undefined,
 	};
@@ -122,12 +123,24 @@ export function guestContext(over: object = {}): InteractiveModeContext {
 	const ctx: Record<string, unknown> = {
 		collabGuest: undefined,
 		settings: Settings.isolated(),
-		sessionManager: { getSessionFile: () => null, getSessionName: () => "local session", getCwd: () => "/local" },
+		sessionManager: {
+			getSessionFile: () => null,
+			getSessionName: () => "local session",
+			getCwd: () => "/local",
+			ingestReplicatedEntry: noop,
+		},
 		session: {
 			messages: [],
 			switchSession: async () => true,
 			newSession: resolved,
-			agent: { state: { model: undefined }, setModel: noop, setThinkingLevel: noop, setDisableReasoning: noop },
+			buildDisplaySessionContext: () => ({ messages: [] }),
+			agent: {
+				state: { model: undefined },
+				setModel: noop,
+				setThinkingLevel: noop,
+				setDisableReasoning: noop,
+				replaceMessages: noop,
+			},
 		},
 		clearTransientSessionUi: noop,
 		clearWorking: () => false,

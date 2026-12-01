@@ -461,6 +461,9 @@ export class CollabGuestLink {
 				} else if (frame.t === "error" && frame.resync) {
 					if (this.#welcomeTimer === null) rejoin(frame.message, true);
 					return;
+				} else if (frame.t === "error" && joined && this.#pendingSnapshot) {
+					this.#applyFrame(frame);
+					return;
 				} else if (frame.t === "error" && !this.#welcomed) {
 					this.#clearWelcomeTimer();
 					const fallback = collabProtoFallback(frame.message, this.#helloProto);
@@ -598,8 +601,6 @@ export class CollabGuestLink {
 			throw err;
 		} finally {
 			this.#joinReject = null;
-			this.#clearWelcomeTimer();
-			this.#clearSnapshotProgressTimer();
 		}
 	}
 
@@ -847,7 +848,7 @@ export class CollabGuestLink {
 		this.#clearWelcomeTimer();
 		const version = this.#welcomeTimerVersion;
 		this.#welcomeTimer = setTimeout(() => {
-			this.#welcomeTimer = null;
+			if (version === this.#welcomeTimerVersion) this.#welcomeTimer = null;
 			this.#applyChain = this.#applyChain.then(() => {
 				if (this.#left || version !== this.#welcomeTimerVersion) return;
 				this.#onWelcomeTimeout?.();
@@ -869,7 +870,7 @@ export class CollabGuestLink {
 		this.#clearSnapshotProgressTimer();
 		const version = this.#snapshotProgressVersion;
 		this.#snapshotProgressTimer = setTimeout(() => {
-			this.#snapshotProgressTimer = null;
+			if (version === this.#snapshotProgressVersion) this.#snapshotProgressTimer = null;
 			this.#applyChain = this.#applyChain.then(() => {
 				if (this.#left || version !== this.#snapshotProgressVersion) return;
 				onTimeout();
@@ -889,7 +890,7 @@ export class CollabGuestLink {
 		this.#clearFragmentProgressTimer();
 		const version = this.#fragmentProgressVersion;
 		this.#fragmentProgressTimer = setTimeout(() => {
-			this.#fragmentProgressTimer = null;
+			if (version === this.#fragmentProgressVersion) this.#fragmentProgressTimer = null;
 			this.#applyChain = this.#applyChain.then(() => {
 				if (
 					this.#left ||
@@ -1266,7 +1267,6 @@ export class CollabGuestLink {
 	}
 
 	#clearTransientUi(): void {
-		this.#clearUiRequests();
 		this.#ctx.clearTransientSessionUi({ viewOnly: true });
 		this.#ctx.compactionQueuedMessages = [];
 		this.#ctx.updatePendingMessagesDisplay();

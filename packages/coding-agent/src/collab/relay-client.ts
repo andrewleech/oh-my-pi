@@ -57,13 +57,13 @@ export const HOST_RECLAIM_CONFIRM_MS = 1_000;
 export const RELAY_PING_INTERVAL_MS = 15_000;
 /** A socket that has heard nothing, not even a pong, for this long is dropped and retried. */
 export const RELAY_SILENCE_LIMIT_MS = 40_000;
-const MAX_GUEST_PENDING_SENDS = 256;
+const MAX_PENDING_SENDS = 256;
 /**
  * Ceiling on the queue's summed charge: a frame's serialized length, or the bytes a
  * lazy batch's iterator keeps reachable, plus {@link PENDING_SEND_OVERHEAD_BYTES} per
  * entry. One entry's charge is waived (see {@link CollabSocket.#fits}), so the true
- * ceiling is this plus one entry. Hosts have no global entry-count cap, so live
- * traffic can queue behind a slow welcome snapshot (#17286).
+ * ceiling is this plus one entry. The host's count limit is waived while a
+ * welcome snapshot drains, so live traffic can queue behind it (#17286).
  */
 const MAX_PENDING_SEND_BYTES = 16 * 1024 * 1024;
 /** Charged per queued entry on top of its payload: the entry record, its iterator, and its seal promise. */
@@ -491,8 +491,9 @@ export class CollabSocket {
 	#fits(entry: PendingSend, withAdvisories: boolean, without?: (pending: PendingSend) => boolean): boolean {
 		const eligible = this.#pendingSends.filter(pending =>
 			(withAdvisories || !pending.advisory) && !without?.(pending));
-		return (this.#opts.role !== "guest" || eligible.length < MAX_GUEST_PENDING_SENDS)
-			&& this.#chargedBytes(eligible, entry) <= MAX_PENDING_SEND_BYTES;
+		const snapshotPending = entry.supersedeBatch || eligible.some(pending => pending.supersedeBatch);
+		const fitsCount = this.#opts.role === "host" && snapshotPending || eligible.length < MAX_PENDING_SENDS;
+		return fitsCount && this.#chargedBytes(eligible, entry) <= MAX_PENDING_SEND_BYTES;
 	}
 
 	#chargedBytes(eligible: PendingSend[], entry: PendingSend): number {
@@ -523,15 +524,19 @@ export class CollabSocket {
 
 	/** Shed the peer whose removal frees the most of the exhausted resource. */
 	#shedHeaviestPeer(entry: PendingSend): boolean {
-		const peers = new Set<number>();
+		const byCount = this.#pendingSends.length >= MAX_PENDING_SENDS &&
+			!entry.supersedeBatch && !this.#pendingSends.some(pending => pending.supersedeBatch);
+		const peers = new Map<number, number>();
 		for (const pending of this.#pendingSends) {
-			if (pending.targetPeer !== 0) peers.add(pending.targetPeer);
+			if (pending.targetPeer !== 0) {
+				peers.set(pending.targetPeer, (peers.get(pending.targetPeer) ?? 0) + 1);
+			}
 		}
-		const charged = this.#chargedBytes(this.#pendingSends, entry);
+		const charged = byCount ? 0 : this.#chargedBytes(this.#pendingSends, entry);
 		let heaviest = 0;
 		let most = -Infinity;
-		for (const peerId of peers) {
-			const amount = charged - this.#chargedBytes(
+		for (const [peerId, count] of peers) {
+			const amount = byCount ? count : charged - this.#chargedBytes(
 				this.#pendingSends.filter(pending => pending.targetPeer !== peerId), entry,
 			);
 			if (amount > most) {
