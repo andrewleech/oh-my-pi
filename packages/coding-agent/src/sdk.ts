@@ -1087,6 +1087,8 @@ export interface CreateAgentSessionOptions {
 	parentAgentId?: string;
 	/** Identity of the live spawning session, recorded alongside its registry id. */
 	parentSessionKey?: string;
+	/** `false` keeps this agent from holding its parent's run open: the parent never waits on it (side requests). */
+	reportToOwner?: boolean;
 	/**
 	 * Id of the main session whose subagent tree this session joins, which its own spawns join too
 	 * (`ToolSession.getRootSessionId`). Undefined for a main session, and for a subagent spawned under none.
@@ -5115,6 +5117,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			parentId: options.parentAgentId,
 			parentSessionKey: options.parentSessionKey,
 			history: options.rootSessionId === undefined ? undefined : { rootSessionId: options.rootSessionId },
+			reportToOwner: options.reportToOwner,
 			session: null,
 			sessionFile: sessionManager.getSessionFile() ?? null,
 			// Storage cannot cross threads: only a custom backend's session is pinned to the registry's thread.

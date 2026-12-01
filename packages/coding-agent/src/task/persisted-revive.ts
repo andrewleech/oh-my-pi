@@ -497,6 +497,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			backgroundLifecycle: spec.backgroundLifecycle,
 			timedPromotion: spec.timedPromotion,
 			parentAgentId: ref.parentId,
+			reportToOwner: init.reportToOwner,
 			rootSessionId: spec.rootSessionId,
 			oauthAccountPools,
 			// A spawn whose `effort` hint was held to task.maxEffort / task.maxEffortByModel keeps the live ceiling,

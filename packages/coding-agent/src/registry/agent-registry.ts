@@ -90,6 +90,8 @@ export interface AgentRef {
 	parentId?: string;
 	/** Identity of the live spawner, independent of its registry name. */
 	parentSessionKey?: string;
+	/** `false` when the parent's run never waits on this agent; its running state is no wake source for the parent. */
+	reportToOwner?: boolean;
 	status: AgentStatus;
 	/** Null exactly when parked/aborted. */
 	session: AgentSessionHandle | null;
@@ -181,6 +183,7 @@ export interface RegisterInput {
 	parentId?: string;
 	/** Live identity of the session that spawned this agent. */
 	parentSessionKey?: string;
+	reportToOwner?: boolean;
 	session: AgentSessionHandle | null;
 	sessionFile?: string | null;
 	/** Backend of a restored transcript without an attached session. */
@@ -305,6 +308,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			kind: input.kind,
 			parentId: input.parentId,
 			parentSessionKey: input.parentSessionKey,
+			reportToOwner: input.reportToOwner,
 			status: input.status ?? "running",
 			session: input.session,
 			sessionFile: input.sessionFile ?? null,
@@ -334,7 +338,9 @@ export class AgentRegistry implements AgentRegistryApi {
 	registerIfAvailable(input: RegisterInput, expected: AgentRef | null): AgentRef | undefined {
 		const current = this.#refs.get(input.id);
 		if (expected === null) return current ? undefined : this.register(input);
-		return current === expected && current.status === "parked" && !current.session ? current : undefined;
+		if (current !== expected || current.status !== "parked" || current.session) return undefined;
+		current.reportToOwner = input.reportToOwner;
+		return current;
 	}
 
 	reserveLaunch(id: string, token?: string): string | undefined {
@@ -368,6 +374,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			kind: current.kind,
 			parentId: current.parentId,
 			parentSessionKey: current.parentSessionKey,
+			reportToOwner: current.reportToOwner,
 			session: null,
 			sessionFile: current.sessionFile,
 			sessionStorage: agentTranscriptStorage(current),

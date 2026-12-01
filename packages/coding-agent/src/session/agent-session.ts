@@ -4437,7 +4437,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// without a turn, and a driver holding wakes parks them for a later run of their own.
 		if (registry && agentId && !this.#planModeState?.enabled && this.#ircWakeHolds === 0) {
 			for (const ref of registry.list()) {
-				if (ref.parentId !== agentId || ref.kind !== "sub" || !registry.isRunning(ref)) continue;
+				if (
+					ref.parentId !== agentId ||
+					ref.kind !== "sub" ||
+					ref.reportToOwner === false ||
+					!registry.isRunning(ref)
+				)
+					continue;
 				if (tangents?.has(ref.id) || registry.awaits.blocksOn(ref.id, agentId, 0)) continue;
 				agents.push(ref.id);
 			}
