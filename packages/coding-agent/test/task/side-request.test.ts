@@ -429,11 +429,12 @@ describe("startSideRequest", () => {
 		);
 	});
 
-	it("keeps a completed tool round of a parent mid-turn and nothing of its running call", async () => {
+	it("ends at the last completed turn when the parent is mid-turn after a finished tool round", async () => {
 		await using h = await fixture();
 		await Bun.write(h.dir.join("notes.txt"), "notes\n");
 		const gate = h.dir.join("gate");
 		h.script.parent.push(
+			{ content: ["first answer"] },
 			{ content: [{ type: "toolCall", id: "call-read", name: "read", arguments: { path: "notes.txt" } }] },
 			{
 				content: [
@@ -452,6 +453,7 @@ describe("startSideRequest", () => {
 		h.session.subscribe(event => {
 			if (event.type === "tool_execution_start" && event.toolCallId === "call-hold") holding.resolve();
 		});
+		await h.session.prompt("first question");
 		const parentTurn = h.session.prompt("parent task");
 		await holding.promise;
 		await h.session.settleInFlightMessagePersistence();
@@ -465,12 +467,13 @@ describe("startSideRequest", () => {
 
 		const messages = h.sideCalls()[0]!.context.messages as AgentMessage[];
 		expect(transcript(messages)).toEqual([
-			"user: parent task",
-			"assistant: ",
-			"toolResult: notes",
+			"user: first question",
+			"assistant: first answer",
 			expect.stringMatching(/^developer: <system-notice cause="side-request">/),
 			sideTask(task),
 		]);
+		expect(JSON.stringify(transcript(messages))).not.toContain("parent task");
+		expect(messages.some(message => message.role === "toolResult")).toBe(false);
 		// Nothing follows the framed task, and the task text is exact after the framing.
 		const last = messages.at(-1)!;
 		expect(last.role).toBe("user");

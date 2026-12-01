@@ -124,40 +124,33 @@ interface SideRequestSnapshot {
 	taskDepth: number;
 }
 
-/** Entries that end a completed part of the conversation: a reply, a tool result, a run command or a compaction. */
-function endsCompletedTurn(entry: SessionEntry): boolean {
-	if (entry.type === "compaction" || entry.type === "branch_summary" || entry.type === "reset_boundary") return true;
-	if (entry.type !== "message") return false;
-	const role = entry.message.role;
-	return role === "assistant" || role === "toolResult" || role === "bashExecution" || role === "pythonExecution";
-}
-
 /**
- * Entry the child's history ends at: the completed conversation of `branch`, the parent's turn in
- * progress left out. Two cuts:
- * - The last assistant message with tool calls that have no result yet is still running in the
- *   parent, so the child starts before it and holds no call without a result. A tool round that is
- *   complete stays.
- * - Whatever follows the last completed turn is the parent's pending input (its unanswered prompts,
- *   attachments, queued messages). The child never holds it, so it cannot take it for its task.
+ * Entry the child's history ends at: the last completed turn of `branch`. A turn is complete when
+ * it ends with an assistant reply that has no tool calls, a compaction or a branch summary. A run
+ * command (`!`, `$`) counts when no turn is open. Whatever follows is the parent's turn in progress
+ * or pending input (unanswered prompts, attachments, queued messages, tool rounds already done in
+ * a running turn): the child never holds it, so it cannot take it for its task or run its calls.
  * `null` when nothing is completed.
  */
 function sideRequestLeafId(branch: readonly SessionEntry[]): string | null {
-	let end = branch.length;
-	for (let index = branch.length - 1; index >= 0; index--) {
-		const entry = branch[index];
-		if (entry?.type !== "message" || entry.message.role !== "assistant") continue;
-		const calls = entry.message.content.flatMap(block => (block.type === "toolCall" ? [block.id] : []));
-		if (calls.length > 0) {
-			const answered = new Set<string>();
-			for (const later of branch.slice(index + 1)) {
-				if (later.type === "message" && later.message.role === "toolResult") answered.add(later.message.toolCallId);
+	let end = 0;
+	let open = false;
+	for (const [index, entry] of branch.entries()) {
+		if (entry.type === "compaction" || entry.type === "branch_summary" || entry.type === "reset_boundary") {
+			open = false;
+			end = index + 1;
+		} else if (entry.type === "message") {
+			const message = entry.message;
+			if (message.role === "assistant") {
+				open = message.content.some(block => block.type === "toolCall");
+				if (!open) end = index + 1;
+			} else if (message.role === "bashExecution" || message.role === "pythonExecution") {
+				if (!open) end = index + 1;
+			} else {
+				open = true;
 			}
-			if (!calls.every(id => answered.has(id))) end = index;
 		}
-		break;
 	}
-	while (end > 0 && !endsCompletedTurn(branch[end - 1]!)) end--;
 	return branch[end - 1]?.id ?? null;
 }
 
