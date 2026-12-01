@@ -375,7 +375,8 @@ export class GuestClient {
 	}
 
 	/** Rejects every pending side request and drops the negotiated capability; the host may still have started the child. */
-	#resetSideRequests(message: string): void {
+	#resetSideRequests(reason: string): void {
+		const message = `${reason}; the side request may have started, check the subagent list before retrying`;
 		this.#sideRequestsAdvertised = false;
 		const pending = [...this.#pendingSideRequests.values()];
 		this.#pendingSideRequests.clear();
