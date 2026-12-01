@@ -314,6 +314,9 @@ export class GuestClient {
 		this.#formSupport = options?.formSupport ?? false;
 		this.#writeToken = parsed.writeToken ? encodeBase64Url(parsed.writeToken) : undefined;
 		this.#socket = new CollabSocket({ wsUrl: parsed.wsUrl, role: "guest", key: importRoomKey(parsed.key) });
+		this.#socket.onConnecting = () => {
+			if (this.#everWelcomed) this.#armWelcomeTimer();
+		};
 		this.#socket.onOpen = () => this.#handleOpen();
 		this.#socket.onFrame = frame => this.#applyFrameSafe(frame);
 		this.#socket.onClose = (reason, willReconnect) => this.#handleClose(reason, willReconnect);
@@ -672,7 +675,6 @@ export class GuestClient {
 			this.#phase = "reconnecting";
 			// The next open's hello supersedes an in-session rejoin.
 			this.#rejoining = false;
-			if (this.#welcomeTimer === null) this.#armWelcomeTimer();
 			// The next welcome restarts the snapshot; drop the partial one.
 			this.#pendingSnapshot = null;
 			this.#commit();

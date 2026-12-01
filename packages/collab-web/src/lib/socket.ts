@@ -30,6 +30,8 @@ export interface CollabSocketOptions {
 }
 
 export class CollabSocket {
+	/** Fires when a connection attempt starts, after any retry backoff. */
+	onConnecting?: () => void;
 	/** Fires after every successful (re)connect. */
 	onOpen?: () => void;
 	onFrame?: (frame: HostFrame, fromPeer: number) => void;
@@ -116,6 +118,7 @@ export class CollabSocket {
 		const ws = new WebSocket(`${this.#opts.wsUrl}?role=${this.#opts.role}`);
 		ws.binaryType = "arraybuffer";
 		this.#ws = ws;
+		this.onConnecting?.();
 		ws.onopen = () => {
 			if (this.#ws !== ws) return;
 			if (!this.#retryMissingRoom) this.#attempt = 0;

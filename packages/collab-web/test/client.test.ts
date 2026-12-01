@@ -227,6 +227,7 @@ describe("GuestClient frame apply", () => {
 			client.connect();
 			client.applyFrameForTest(welcomeFrame());
 			socket!.onClose?.("lost", true);
+			socket!.onConnecting?.();
 			vi.advanceTimersByTime(30_000);
 			expect(client.getSnapshot().phase).toBe("ended");
 			expect(client.getSnapshot().endedReason).toContain("welcome");
@@ -1793,12 +1794,14 @@ describe("GuestClient tail-first sessions", () => {
 		socket().onClose?.("room closed", true);
 		for (const backoff of [1_000, 20_000, 35_000, 35_000]) {
 			vi.advanceTimersByTime(backoff);
+			socket().onConnecting?.();
 			socket().onOpen?.();
 			socket().onClose?.("no such room", true);
 		}
 		vi.advanceTimersByTime(60_000);
 		expect(client.getSnapshot().phase).toBe("reconnecting");
 
+		socket().onConnecting?.();
 		socket().onOpen?.();
 		client.applyFrameForTest(tailWelcome(1, "t5", true));
 		client.applyFrameForTest(snapshotChunk([turn(5)]));
