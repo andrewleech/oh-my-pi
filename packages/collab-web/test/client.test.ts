@@ -2145,7 +2145,9 @@ describe("GuestClient side requests", () => {
 				(error: Error) => error.message,
 			);
 			capture.socket()!.onClose!("relay dropped", true);
-			expect(await rejected).toContain("connection to the host was lost");
+			const lost = await rejected;
+			expect(lost).toContain("connection to the host was lost");
+			expect(lost).toContain("check the subagent list");
 			expect(client.getSnapshot().sideRequests).toBe(false);
 			await expect(client.sendSideRequest("again")).rejects.toThrow("not connected");
 			// A late answer for the dropped request changes nothing.
@@ -2167,7 +2169,9 @@ describe("GuestClient side requests", () => {
 				(error: Error) => error.message,
 			);
 			client.applyFrameForTest(sideWelcome());
-			expect(await rejected).toContain("new welcome");
+			const welcomed = await rejected;
+			expect(welcomed).toContain("new welcome");
+			expect(welcomed).toContain("check the subagent list");
 			expect(client.getSnapshot().sideRequests).toBe(false);
 			client.applyFrameForTest(sideWelcome({ sideRequests: true }));
 			expect(client.getSnapshot().sideRequests).toBe(true);
@@ -2191,7 +2195,9 @@ describe("GuestClient side requests", () => {
 				(error: Error) => error.message,
 			);
 			client.applyFrameForTest({ t: "error", message: "rejoin to resync", resync: true });
-			expect(await droppedRejected).toContain("host dropped this guest");
+			const droppedMessage = await droppedRejected;
+			expect(droppedMessage).toContain("host dropped this guest");
+			expect(droppedMessage).toContain("check the subagent list");
 			client.applyFrameForTest(sideWelcome({ sideRequests: true }));
 			const ended = client.sendSideRequest("two");
 			const endedRejected = ended.then(
@@ -2199,7 +2205,9 @@ describe("GuestClient side requests", () => {
 				(error: Error) => error.message,
 			);
 			client.applyFrameForTest({ t: "bye", reason: "host left" });
-			expect(await endedRejected).toContain("session ended");
+			const endedMessage = await endedRejected;
+			expect(endedMessage).toContain("session ended");
+			expect(endedMessage).toContain("check the subagent list");
 		} finally {
 			capture.restore();
 		}
