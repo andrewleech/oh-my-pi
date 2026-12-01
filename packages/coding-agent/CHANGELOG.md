@@ -5,6 +5,9 @@
 ### Added
 
 - `history://current/entry/<id>` reads a window around an entry in the current session, including entries before compaction, with optional `session`, `leaf`, `before`, and `after` query parameters.
+### Fixed
+
+- Collab guest prompts apply configured magic keywords and auto-thinking, matching prompts typed in the TUI.
 
 ## [19.4.0] - 2026-11-30
 
