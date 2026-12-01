@@ -436,6 +436,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			parentTaskPrefix: ref.id,
 			asyncJobManager: spec.asyncJobManager,
 			parentAgentId: ref.parentId,
+			reportToOwner: init.reportToOwner,
 			rootSessionId: spec.rootSessionId,
 			oauthAccountPools,
 			// A per-call model is held to the operator's current grants, not the transcript's,
