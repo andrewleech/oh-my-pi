@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `attributionProject` stream option: a first-party Anthropic OAuth request names the claude.ai Project in the Claude Code billing header (`cc_project`, `cc_project_src`). `configureAttributionProject` sets a process-wide default for requests without one, and `encodeAttributionProject` turns a Project UUID into its `claude_proj_01…` wire ID.
+
 ### Fixed
 
 - auth-gateway forwards structured `response_format` (`json_schema`/`json_object`) to Chat Completions upstreams and returns 400 for upstreams that cannot honor it, instead of silently returning free text ([#20815](https://github.com/can1357/oh-my-pi/issues/20815))
