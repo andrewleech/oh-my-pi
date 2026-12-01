@@ -9,6 +9,7 @@ import { cfgMagicKeyword, cfgMagicKeywordsEnabled } from "@oh-my-pi/pi-coding-ag
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { cfgTaskDisabledAgents } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
+import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 import { useSessionHarness } from "./helpers/agent-session-8";
 
 describe("AgentSession magic keyword settings", () => {
@@ -90,6 +91,84 @@ describe("AgentSession magic keyword settings", () => {
 		const noticeIdx = ultrathink.findIndex(m => m.role === "custom" && m.customType === "ultrathink-notice");
 		expect(noticeIdx).toBeGreaterThanOrEqual(0);
 		expect(noticeIdx).toBeLessThan(ultrathink.findIndex(m => m.role === "user"));
+	});
+
+	it("applies magic keyword notices to user-attributed Collab prompts", async () => {
+		const { session, promptSpy } = create();
+		await session.promptCustomMessage({
+			customType: COLLAB_PROMPT_MESSAGE_TYPE,
+			content: "orchestrate workflowz review this",
+			display: true,
+			details: { sender: "guest-1" },
+			attribution: "user",
+		});
+
+		const [messages] = promptSpy.mock.calls[0]!;
+		if (!Array.isArray(messages)) throw new Error("Expected the queued turn messages");
+		const types = noticeTypes(messages);
+		expect(types).toEqual(["orchestrate-notice", "workflow-notice", COLLAB_PROMPT_MESSAGE_TYPE]);
+		expect(messages.find(m => m.role === "custom" && m.customType === COLLAB_PROMPT_MESSAGE_TYPE)).toMatchObject({
+			content: "orchestrate workflowz review this",
+			attribution: "user",
+			display: true,
+		});
+	});
+
+	it("does not apply keyword notices to agent-attributed Collab prompts", async () => {
+		const { session, promptSpy } = create();
+		await session.promptCustomMessage({
+			customType: COLLAB_PROMPT_MESSAGE_TYPE,
+			content: "orchestrate workflowz review this",
+			display: true,
+			attribution: "agent",
+		});
+		const [messages] = promptSpy.mock.calls[0]!;
+		if (!Array.isArray(messages)) throw new Error("Expected the queued turn messages");
+		expect(noticeTypes(messages)).toEqual([COLLAB_PROMPT_MESSAGE_TYPE]);
+	});
+
+	it("does not apply keyword notices to unrelated user-attributed custom messages", async () => {
+		const { session, promptSpy } = create();
+		await session.promptCustomMessage({
+			customType: "unrelated-message",
+			content: "orchestrate workflowz review this",
+			display: true,
+			attribution: "user",
+		});
+		const [messages] = promptSpy.mock.calls[0]!;
+		if (!Array.isArray(messages)) throw new Error("Expected the queued turn messages");
+		expect(noticeTypes(messages)).toEqual(["unrelated-message"]);
+	});
+
+	it("queues keyword notices with user-attributed Collab steer prompts", async () => {
+		const { session } = create();
+		session.agent.state.isStreaming = true;
+		await session.promptCustomMessage(
+			{
+				customType: COLLAB_PROMPT_MESSAGE_TYPE,
+				content: "orchestrate finish this",
+				display: true,
+				attribution: "user",
+			},
+			{ streamingBehavior: "steer" },
+		);
+		const queued = session.agent
+			.peekSteeringQueue()
+			.map(message => (message.role === "custom" ? message.customType : message.role));
+		expect(queued).toEqual(["orchestrate-notice", COLLAB_PROMPT_MESSAGE_TYPE]);
+	});
+
+	it("applies auto thinking to user-attributed Collab prompts", async () => {
+		const { session } = create(undefined, "claude-sonnet-5-5");
+		session.setThinkingLevel(AUTO_THINKING);
+		await session.promptCustomMessage({
+			customType: COLLAB_PROMPT_MESSAGE_TYPE,
+			content: "ultrathink through the unsafe refactor",
+			display: true,
+			attribution: "user",
+		});
+		expect(session.autoResolvedThinkingLevel()).toBe(Effort.XHigh);
+		expect(session.thinkingLevel).toBe(Effort.XHigh);
 	});
 
 	it.each([
