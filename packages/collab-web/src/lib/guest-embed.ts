@@ -33,6 +33,7 @@ export interface SideRequestSource {
 export interface DraftAccess {
 	read(): string;
 	clear(): void;
+	send?(text: string): Promise<{ agentId: string }>;
 	/** Called after a side request started. */
 	onStarted?(agentId: string): void;
 }
@@ -48,7 +49,7 @@ export function createGuestSideRequestSource(
 			return snap.phase === "live" && !snap.readOnly && snap.sideRequests && snap.uiRequest === null;
 		},
 		draft: draft.read,
-		send: text => client.sendSideRequest(text),
+		send: text => draft.send ? draft.send(text) : client.sendSideRequest(text),
 		clearIfUnchanged: submitted => {
 			if (draft.read() === submitted) draft.clear();
 		},

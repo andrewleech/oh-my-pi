@@ -371,12 +371,58 @@ export const Composer = memo(function Composer({ client, snapshot, rewindDraft, 
 	};
 	const updateTextRef = useRef(updateText);
 	updateTextRef.current = updateText;
+	const sendSideRequestRef = useRef<(text: string) => Promise<{ agentId: string }>>(undefined!);
+	sendSideRequestRef.current = async (message: string) => {
+		if (sendingPrompt.current || preparing || savingHistory || checking > 0) {
+			throw new Error("Wait for the composer to finish preparing images");
+		}
+		const sent = attachments;
+		const restored = rewindImages;
+		const generation = attachmentGeneration.current;
+		let images: ImageContent[] | undefined;
+		if (sent.length > 0 || restored.length > 0) {
+			sendingPrompt.current = true;
+			setPreparing(true);
+			try {
+				const decision = await decidePromptSend(
+					message,
+					sent.map(a => a.file),
+					async files => {
+						const prepared = files.length > 0 ? await prepareImageFiles(files) : { ok: true as const, images: [] };
+						return prepared.ok ? { ok: true, images: [...restored, ...prepared.images] } : prepared;
+					},
+					() => client.getSnapshot(),
+				);
+				if (!mounted.current || generation !== attachmentGeneration.current) {
+					throw new Error("The composer draft changed while preparing images");
+				}
+				if (!decision.ok) throw new Error(decision.notice);
+				images = decision.images;
+			} finally {
+				sendingPrompt.current = false;
+				if (mounted.current) setPreparing(false);
+			}
+		}
+		const result = await client.sendSideRequest(message, images);
+		if (mounted.current && generation === attachmentGeneration.current) {
+			for (const attachment of sent) {
+				URL.revokeObjectURL(attachment.url);
+				liveUrls.current.delete(attachment.url);
+			}
+			const sentIds = new Set(sent.map(a => a.id));
+			setAttachments(current => current.filter(a => !sentIds.has(a.id)));
+			setRewindImages(current => current === restored ? [] : current);
+			setAttachNotice(null);
+		}
+		return result;
+	};
 	const startedRef = useRef(onSideRequestStarted);
 	startedRef.current = onSideRequestStarted;
 	const sideSource = useMemo(
 		() => createGuestSideRequestSource(client, {
 			read: () => textRef.current,
 			clear: () => updateTextRef.current(""),
+			send: text => sendSideRequestRef.current(text),
 			onStarted: agentId => startedRef.current?.(agentId),
 		}),
 		[client],

@@ -194,3 +194,37 @@ describe("isPlainPasteShortcut", () => {
 		expect(isPlainPasteShortcut({ key: "x", ctrlKey: true, metaKey: false, shiftKey: true })).toBe(false);
 	});
 });
+
+it("sends restored images with an embedded side request and keeps them after failure", async () => {
+	const image = { type: "image" as const, mimeType: "image/png", data: "aGVsbG8=" };
+	const snapshot = { ...client.getSnapshot(), phase: "live" as const, readOnly: false, sideRequests: true, uiRequest: null };
+	const sent: { text: string; images: readonly typeof image[] | undefined }[] = [];
+	let fail = true;
+	const sideClient = {
+		getSnapshot: () => snapshot,
+		sendSideRequest: async (text: string, images?: readonly typeof image[]) => {
+			sent.push({ text, images });
+			if (fail) throw new Error("request failed");
+			return { agentId: "side-1" };
+		},
+	} as unknown as GuestClient;
+	const container = window.document.createElement("div");
+	window.document.body.appendChild(container);
+	root = createRoot(container as unknown as Element);
+	await act(async () => {
+		root?.render(<Composer client={sideClient} snapshot={snapshot} rewindDraft={{ id: 1, text: "inspect", images: [image] }} />);
+	});
+	const embed = globalThis.window.ompCollabGuest!;
+	await act(async () => {
+		await expect(embed.submitSideRequest()).rejects.toThrow("request failed");
+	});
+	expect(container.querySelectorAll(".sh-attachment")).toHaveLength(1);
+	expect(container.querySelector("textarea")?.value).toBe("inspect");
+	fail = false;
+	await act(async () => {
+		expect(await embed.submitSideRequest()).toEqual({ agentId: "side-1" });
+	});
+	expect(sent).toEqual([{ text: "inspect", images: [image] }, { text: "inspect", images: [image] }]);
+	expect(container.querySelectorAll(".sh-attachment")).toHaveLength(0);
+	expect(container.querySelector("textarea")?.value).toBe("");
+});
