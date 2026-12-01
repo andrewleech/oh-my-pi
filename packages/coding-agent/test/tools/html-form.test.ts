@@ -37,6 +37,15 @@ it("parses booldeck cards with side labels, questions, and verdicts, leaving the
 	expect(formAnswers(form, { badge: false }).map(answer => answer.answer)).toEqual(["", "Ignore"]);
 });
 
+it("flattens card questions without stripping ANSI sequences", () => {
+	const card = parseHtmlForm('<form><booldeck><card name="test"><img alt="placeholder"></card></booldeck></form>')
+		.cards[0]!;
+	const image = card.blocks[0]!;
+	if (image.kind !== "image") throw new Error("Expected an image");
+	image.alt = " \t\x1b[31mRed\n\u00a0 text\x1b[0m \r ";
+	expect(cardQuestion(card)).toBe("\x1b[31mRed text\x1b[0m");
+});
+
 it("gives a <mark> inside <strong> its own style", () => {
 	const html = `<form><p>a <strong>b <mark>c</mark></strong> d</p></form>`;
 	expect(parseHtmlForm(html).sections[0]!.blocks[0]).toMatchObject({
