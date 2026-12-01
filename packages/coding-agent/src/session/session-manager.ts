@@ -5269,6 +5269,7 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			readSummarize: entry.readSummarize,
 			approvalMode: entry.approvalMode,
 			reportToOwner: entry.reportToOwner,
+			sideRequestMcp: entry.sideRequestMcp,
 			spawns: entry.spawns,
 			advisor: entry.advisor,
 			isolated: entry.isolated,
