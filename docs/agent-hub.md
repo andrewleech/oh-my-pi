@@ -109,7 +109,7 @@ The child has its own session file in the parent's artifact directory, its own t
 
 The side task reaches the model as typed: no slash command, extension command or prompt template runs for it. The child has no UI, so it keeps the parent's `tools.approvalMode` and a tool call that the mode gates fails instead of asking. This also holds after a revival; the mode is recorded in the child's `session_init`.
 
-A side request fails, and removes what it created, in these cases: the parent session is not persisted; a tool of the parent cannot be created in the child; the host already runs 8 side request subagents that are not parked; or the first request does not start within 120 seconds.
+A side request fails, and removes what it created, in these cases: the parent session is not persisted; a tool of the parent cannot be created in the child; the host already runs 8 side request subagents that are not parked; or the first request does not start within 120 seconds. The time the child spends compacting its inherited history before the first request does not count.
 
 The parent session is not changed by the child: no message, queue entry, job result or status. This also holds after a revival, because the child records `reportToOwner: false` in its `session_init`. A later message to the child (Agent Hub, Collab, `agent://`) reaches only the child. When the child is idle for `task.agentIdleTtlMs` it is parked, and the next message revives it from its session file.
 
