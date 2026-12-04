@@ -246,8 +246,17 @@ function progressKey(data: unknown): string | undefined {
 	return `bus-progress:${data.progress.id}`;
 }
 const CONNECT_TIMEOUT_MS = 15_000;
-/** Max bytes served per fetch-transcript reply (guest re-requests from `newSize`). */
-export const TRANSCRIPT_READ_CAP = 4 * 1024 * 1024;
+/**
+ * Max serialized size of one `transcript` reply frame. The hub relay rejects frames over 1 MiB (closing the host
+ * socket), so this leaves room for the AES-GCM seal and the envelope header. JSON escaping can inflate the text,
+ * so the reply is measured after serialization, not by raw bytes.
+ */
+const TRANSCRIPT_REPLY_MAX_BYTES = 900_000;
+/**
+ * Max raw transcript bytes read per fetch-transcript reply (guest re-requests from `newSize`). Escaping never
+ * shrinks text, so no larger slice can fit {@link TRANSCRIPT_REPLY_MAX_BYTES}.
+ */
+export const TRANSCRIPT_READ_CAP = TRANSCRIPT_REPLY_MAX_BYTES;
 const TRANSCRIPT_ENTRY_TOO_LARGE_ERROR = `transcript entry exceeds transcript fetch cap (${TRANSCRIPT_READ_CAP} bytes)`;
 /**
  * Soft byte cap per `snapshot-chunk` frame. The first MB of a snapshot takes
@@ -3043,17 +3052,34 @@ export class CollabHost {
 				await handle.close();
 			}
 			let slice = buf.subarray(0, bytesRead);
-			const reachedEof = fromByte + bytesRead >= stat.size;
-			if (!reachedEof) {
-				// Trim to the last complete JSONL line so no line or UTF-8 char is split.
-				const lastNewline = slice.lastIndexOf(0x0a);
-				if (lastNewline < 0) {
+			let reachedEof = fromByte + bytesRead >= stat.size;
+			// Trim to the last complete JSONL line (at or before `limit`) so no line or UTF-8 char is split.
+			const trimToLine = (limit: number): boolean => {
+				const lastNewline = limit > 0 ? slice.lastIndexOf(0x0a, limit - 1) : -1;
+				if (lastNewline < 0) return false;
+				slice = slice.subarray(0, lastNewline + 1);
+				reachedEof = false;
+				return true;
+			};
+			if (!reachedEof && !trimToLine(slice.byteLength)) {
+				reply("", fromByte, TRANSCRIPT_ENTRY_TOO_LARGE_ERROR);
+				return;
+			}
+			for (;;) {
+				const text = slice.toString("utf-8");
+				const newSize = reachedEof ? stat.size : fromByte + slice.byteLength;
+				const frameBytes = Buffer.byteLength(JSON.stringify({ t: "transcript", reqId, text, newSize }));
+				if (frameBytes <= TRANSCRIPT_REPLY_MAX_BYTES) {
+					reply(text, newSize);
+					return;
+				}
+				// Escaping inflated the text past the frame budget: retry with a proportionally smaller slice.
+				const limit = Math.floor((slice.byteLength * TRANSCRIPT_REPLY_MAX_BYTES) / frameBytes);
+				if (!trimToLine(limit)) {
 					reply("", fromByte, TRANSCRIPT_ENTRY_TOO_LARGE_ERROR);
 					return;
 				}
-				slice = slice.subarray(0, lastNewline + 1);
 			}
-			reply(slice.toString("utf-8"), reachedEof ? stat.size : fromByte + slice.byteLength);
 		} catch (err) {
 			logger.debug("collab transcript read failed", { agentId, error: String(err) });
 			reply("", fromByte, String(err));
