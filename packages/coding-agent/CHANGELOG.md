@@ -876,6 +876,9 @@
 - `/models` explains why a role or preset name is refused, and Tern shows the naming rule beside the field ([#21226](https://github.com/can1357/oh-my-pi/pull/21226) by [@peterrauscher](https://github.com/peterrauscher))
 - Mnemopi first-turn auto-recall no longer holds the first prompt while the embedder is busy; after 10 seconds it recalls by keyword instead ([#21173](https://github.com/can1357/oh-my-pi/issues/21173))
 - `timeout` in the bash tool waits for commands that handle its signal, and sends `KILL` only with `-k`, as GNU `timeout` does ([#21166](https://github.com/can1357/oh-my-pi/issues/21166))
+### Fixed
+
+- Fixed the Collab web guest showing no conversation and reconnecting in a loop when a subagent's transcript was large: transcript replies are now kept under the relay's 1 MiB frame limit.
 
 ## [19.4.0] - 2026-11-30
 
