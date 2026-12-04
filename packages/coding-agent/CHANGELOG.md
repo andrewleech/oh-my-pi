@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the Collab web guest showing no conversation and reconnecting in a loop when a subagent's transcript was large: transcript replies are now kept under the relay's 1 MiB frame limit.
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes
