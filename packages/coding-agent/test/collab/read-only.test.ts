@@ -4,13 +4,13 @@
  * full-link guests keep prompt/abort/agent-cmd capability and receive host UI
  * requests. One host over the in-memory relay is shared by every case.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
-import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
+import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
+import { CollabHost, TRANSCRIPT_READ_CAP } from "@oh-my-pi/pi-coding-agent/collab/host";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { defer, hostContext, joinRawGuest, joinWelcomed, RELAY_URL, runDeferred } from "../helpers/tcodingagen21";
-import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
+import { InMemoryRelay, installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 
 const prompts: { from?: string }[] = [];
 const counts = { aborts: 0, resumes: 0 };
@@ -146,6 +146,78 @@ describe("collab read-only links", () => {
 				file: expect.any(Object),
 			});
 		}
+	});
+
+	describe("transcript reply size", () => {
+		const RELAY_FRAME_LIMIT = 1_048_576;
+
+		/** Wire size of every frame the host hands the relay while the spy is installed. */
+		function recordHostFrames() {
+			const forward = spyOn(InMemoryRelay.prototype, "forward");
+			defer(() => forward.mockRestore());
+			return () => forward.mock.calls.filter(([from]) => from.role === "host").map(([, bytes]) => bytes.byteLength);
+		}
+
+		async function registerSub(text: string): Promise<string> {
+			const dir = await TempDir.create("@pi-collab-transcript-size-");
+			defer(() => dir.remove());
+			const file = dir.join("session.jsonl");
+			await Bun.write(file, text);
+			const id = `transcript-size-${crypto.randomUUID()}`;
+			const registry = AgentRegistry.global();
+			const ref = registry.register({ id, displayName: id, kind: "sub", session: null, sessionFile: file });
+			defer(() => registry.unregister(id, ref));
+			return id;
+		}
+
+		it("keeps every reply frame under the relay limit and serves the whole file across replies", async () => {
+			// Quotes, backslashes and newlines grow about 1.6x when the line is escaped again inside the reply.
+			const lines = Array.from(
+				{ length: 60 },
+				(_, i) => `${JSON.stringify({ type: "message", id: i, content: 'é"\\\n'.repeat(6000) })}\n`,
+			);
+			const text = lines.join("");
+			const size = Buffer.byteLength(text);
+			expect(size).toBeGreaterThan(2 * 1024 * 1024);
+			const id = await registerSub(text);
+			const guest = await joinWelcomed(host.viewLink, { name: "reader-size" });
+			const hostFrameSizes = recordHostFrames();
+
+			const chunks: Buffer[] = [];
+			let fromByte = 0;
+			let replies = 0;
+			while (fromByte < size) {
+				guest.send({ t: "fetch-transcript", reqId: ++replies, agentId: id, fromByte });
+				const reply = await guest.until("transcript");
+				expect(reply.error).toBeUndefined();
+				const chunk = Buffer.from(reply.text);
+				expect(chunk.byteLength).toBeGreaterThan(0);
+				expect(reply.text.endsWith("\n")).toBe(true);
+				expect(reply.newSize).toBe(fromByte + chunk.byteLength);
+				chunks.push(chunk);
+				fromByte = reply.newSize;
+			}
+
+			expect(replies).toBeGreaterThan(3);
+			expect(Buffer.concat(chunks).toString("utf-8")).toBe(text);
+			expect(Math.max(...hostFrameSizes())).toBeLessThan(RELAY_FRAME_LIMIT);
+		});
+
+		it.each([
+			["a line larger than the read cap", "x".repeat(TRANSCRIPT_READ_CAP + 100)],
+			["a line that fits the read cap but escapes past the frame limit", '"'.repeat(500_000)],
+		])("answers %s with the terminal entry error and an unchanged cursor", async (_, line) => {
+			const id = await registerSub(`${line}\n{"type":"message","content":"next"}\n`);
+			const guest = await joinWelcomed(host.viewLink, { name: "reader-oversized" });
+			const hostFrameSizes = recordHostFrames();
+
+			guest.send({ t: "fetch-transcript", reqId: 1, agentId: id, fromByte: 0 });
+			const reply = await guest.until("transcript");
+
+			expect(reply).toMatchObject({ reqId: 1, text: "", newSize: 0 });
+			expect(reply.error).toContain("transcript entry exceeds transcript fetch cap");
+			expect(Math.max(...hostFrameSizes())).toBeLessThan(RELAY_FRAME_LIMIT);
+		});
 	});
 
 	it("routes host UI to writers and acknowledges a late or duplicate response only to its sender", async () => {

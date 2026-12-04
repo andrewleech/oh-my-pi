@@ -20,6 +20,10 @@
 - Collab hosts start an independent subagent from a snapshot of the session when a full-control guest sends a side request, and answer only that guest with the new subagent's id or the reason it failed.
 - Side request subagents start from the persisted conversation at the request, keep the parent's tool approval mode, and send nothing to the parent.
 
+### Fixed
+
+- Fixed the Collab web guest showing no conversation and reconnecting in a loop when a subagent's transcript was large: transcript replies are now kept under the relay's 1 MiB frame limit.
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed
