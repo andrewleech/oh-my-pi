@@ -12,6 +12,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { markSessionMoved, SessionTransferError } from "@oh-my-pi/pi-coding-agent/session/session-transfer";
 import {
 	assertNotReserved,
+	isTransferFenced,
 	readReservation,
 	releaseSession,
 	reserveSession,
@@ -100,6 +101,26 @@ describe("transfer reservations", () => {
 			expect(readReservation("sess-2")).toBeUndefined();
 			expect(releaseSession("sess-2", "op-a")).toBe(false);
 			expect(reserveSession("sess-2", "op-b", "source").operationId).toBe("op-b");
+		});
+
+		it("does not release a successor installed after its initial holder inspection", () => {
+			const id = "sess-handoff";
+			const file = reservationPath(id);
+			reserveSession(id, "op-a", "source");
+			const read = fs.readFileSync;
+			const spy = spyOn(fs, "readFileSync").mockImplementationOnce((...args) => {
+				const old = read(...args);
+				// A concurrent releaser removes A, then another operation reserves B.
+				fs.unlinkSync(file);
+				reserveSession(id, "op-b", "source");
+				return old;
+			});
+			try {
+				expect(releaseSession(id, "op-a")).toBe(false);
+			} finally {
+				spy.mockRestore();
+			}
+			expect(readReservation(id)?.operationId).toBe("op-b");
 		});
 
 		it("grants exactly one of several processes racing to reserve the same session", async () => {
@@ -191,6 +212,18 @@ describe("transfer reservations", () => {
 			expect(failureCode(() => reserveSession("sess-bad", "op-a", "source"))).toBe("reserved");
 			expect(failureCode(() => releaseSession("sess-bad", "op-a"))).toBe("reserved");
 			expect(fs.readFileSync(file, "utf8")).toBe('{"sessionId": "sess-bad", "operat');
+		});
+
+		it("fences when the reservation path cannot be traversed or is a dangling symlink", () => {
+			const dir = path.dirname(reservationPath("sess-inaccessible"));
+			fs.mkdirSync(path.dirname(dir), { recursive: true });
+			fs.writeFileSync(dir, "not a directory");
+			expect(isTransferFenced("sess-inaccessible")).toEqual({ fenced: true });
+			fs.unlinkSync(dir);
+			fs.mkdirSync(dir);
+			fs.symlinkSync(path.join(agentDir, "missing"), reservationPath("sess-link"));
+			expect(isTransferFenced("sess-link")).toEqual({ fenced: true });
+			expect(failureCode(() => assertNotReserved("sess-link"))).toBe("reserved");
 		});
 
 		it("count as reserved when the record names another session", () => {

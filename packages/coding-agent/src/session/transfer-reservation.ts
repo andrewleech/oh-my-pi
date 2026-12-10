@@ -15,7 +15,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getAgentDir, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
+import { getAgentDir, isEnoent, isRecord, withFileLockSync } from "@oh-my-pi/pi-utils";
 import { SessionTransferError } from "./session-transfer";
 
 export type TransferReservationRole = "source" | "destination";
@@ -105,7 +105,15 @@ function inspect(sessionId: string): Inspection {
 	try {
 		text = fs.readFileSync(file, "utf8");
 	} catch (error) {
-		if (isEnoent(error)) return { kind: "free" };
+		if (isEnoent(error)) {
+			// A dangling symlink also makes readFile return ENOENT, but is not a free reservation.
+			try {
+				fs.lstatSync(file);
+			} catch (statError) {
+				if (isEnoent(statError)) return { kind: "free" };
+				return { kind: "unreadable", file, reason: statError instanceof Error ? statError.message : String(statError) };
+			}
+		}
 		return { kind: "unreadable", file, reason: error instanceof Error ? error.message : String(error) };
 	}
 	const reservation = parseReservation(sessionId, text);
@@ -228,17 +236,26 @@ function sweepStagedFiles(dir: string, sessionId: string): void {
 export function releaseSession(sessionId: string, operationId: string): boolean {
 	assertSessionId(sessionId);
 	assertOperationId(operationId);
-	const current = inspect(sessionId);
-	if (current.kind === "free") return false;
-	if (current.kind === "unreadable") throw reservedError(sessionId, current);
-	if (!isHolder(current.reservation, operationId)) return false;
-	try {
-		fs.unlinkSync(reservationFile(sessionId));
-	} catch (error) {
-		if (isEnoent(error)) return false;
-		throw error;
-	}
-	return true;
+	// Serialize all releases across the holder check and unlink. Reservers publish
+	// with link(2), so they cannot replace a held file; a subsequent release must
+	// recheck the holder after the preceding release has dropped this gate.
+	const file = reservationFile(sessionId);
+	const initial = inspect(sessionId);
+	if (initial.kind === "free") return false;
+	if (initial.kind === "unreadable") throw reservedError(sessionId, initial);
+	return withFileLockSync(file, () => {
+		const current = inspect(sessionId);
+		if (current.kind === "free") return false;
+		if (current.kind === "unreadable") throw reservedError(sessionId, current);
+		if (!isHolder(current.reservation, operationId)) return false;
+		try {
+			fs.unlinkSync(file);
+		} catch (error) {
+			if (isEnoent(error)) return false;
+			throw error;
+		}
+		return true;
+	});
 }
 
 /** The reservation on `sessionId`, or `undefined` when free. An unreadable reservation file throws code `reserved`. */
@@ -273,12 +290,12 @@ export interface TransferFence {
 
 /**
  * Whether `sessionId` carries a `source` reservation. Reads the reservation
- * file on every call (one stat when none exists), so a reservation made by
+ * file on every call, so a reservation made by
  * another process is seen at once. An unreadable reservation file fences: the
  * session is not known to be free.
  */
 export function isTransferFenced(sessionId: string): TransferFence {
-	if (!SESSION_ID_RE.test(sessionId) || !fs.existsSync(reservationFile(sessionId))) return { fenced: false };
+	if (!SESSION_ID_RE.test(sessionId)) return { fenced: false };
 	const current = inspect(sessionId);
 	if (current.kind === "unreadable") return { fenced: true };
 	if (current.kind === "held" && current.reservation.role === "source") {
