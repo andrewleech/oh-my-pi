@@ -55,7 +55,7 @@ function parseCompactionCommand(command: ParsedSlashCommand): ParsedCompactArgs 
 		: parseCompactArgs(command.args);
 }
 
-async function localHandoffNotice(
+export async function localHandoffNotice(
 	branch: readonly SessionEntry[],
 	cwd: string,
 	manager: SessionManager,
