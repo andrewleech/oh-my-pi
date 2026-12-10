@@ -9,18 +9,18 @@
  * for everything that expands or runs inside the session.
  */
 
-import { formatNumber, logger, truncate } from "@oh-my-pi/pi-utils";
+import { errorMessage, formatNumber, logger, truncate } from "@oh-my-pi/pi-utils";
 import type { InteractiveModeContext } from "../modes/types";
 import { buildSkillCommandPrompt } from "../modes/skill-command";
 import type { AgentSession } from "../session/agent-session";
-import { parseCompactArgs } from "../session/compact-modes";
+import { parseCompactArgs } from "../session/compaction";
 import type { CompactionEntry } from "../session/session-entries";
 import { executeAcpBuiltinSlashCommand } from "../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands } from "../slash-commands/available-commands";
 import { parseShakeMode } from "../slash-commands/builtin-lifecycle";
 import { reloadTuiPluginState } from "../slash-commands/builtin-marketplace";
 import { BUILTIN_SLASH_COMMANDS_INTERNAL } from "../slash-commands/builtin-registry";
-import { errorMessage, parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
+import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
 import type { CollabCommand } from "./protocol";
 
 const DESCRIPTION_MAX_CHARS = 200;
@@ -84,7 +84,7 @@ const TUI_ROUTED_BUILTINS: Record<string, (ctx: InteractiveModeContext, args: st
 			await ctx.handleShakeCommand(mode);
 		},
 		handoff: async (ctx, args) => {
-			await ctx.handleHandoffCommand(args || undefined);
+			await ctx.handleCompactCommand(args || undefined, "handoff");
 		},
 		// Resets the context in place: the session id, transcript file and collab
 		// room survive, unlike `/new`, which switches the host to another session.
@@ -256,8 +256,7 @@ export async function runCollabCommand(
 }
 
 function refreshHostUi(ctx: InteractiveModeContext): void {
-	ctx.statusLine.invalidate();
-	ctx.ui.requestRender();
+	ctx.statusLine.refresh();
 }
 
 type UiMessageMethod = "showStatus" | "showWarning" | "showError";
