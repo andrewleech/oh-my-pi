@@ -77,7 +77,7 @@ function hostContext(sessionManager: SessionManager, reports: HostReports): Inte
 		statusLine: {
 			setCollabStatus: () => {},
 			invalidate: () => {},
-			getCachedContextBreakdown: () => ({ usedTokens: 0, contextWindow: 0 }),
+			facts: () => ({ context: { tokens: 0, window: 0, percent: null } }),
 		},
 		ui: { requestRender: () => {} },
 		showStatus: () => {},
@@ -582,12 +582,13 @@ describe("collab tail-first snapshot under backpressure", () => {
 		try {
 			const welcome = (await guest.until(f => f.t === "welcome")) as WelcomeFrame;
 			const cursor = welcome.history?.startId ?? "";
-			// All of these reach the host while the first page is still stuck behind the throttle.
-			const reqIds = Array.from({ length: 40 }, () => guest.sendFetchHistory(cursor, 64 * 1024));
+			// Stay below the relay's per-peer queue limit: exceeding it now sheds
+			// the peer rather than delivering an unbounded train of busy replies.
+			const reqIds = Array.from({ length: 16 }, () => guest.sendFetchHistory(cursor, 64 * 1024));
 			await running.handled(guest);
 			running.probe.unthrottle();
 			const finals = await Promise.all(reqIds.map(reqId => guest.page(reqId)));
-			expect(finals.map(page => page.last.error)).toEqual([undefined, ...Array(39).fill("busy")]);
+			expect(finals.map(page => page.last.error)).toEqual([undefined, ...Array(15).fill("busy")]);
 			// Replies leave in request order: the FIFO queue never reorders a peer's work.
 			const order = guest.frames
 				.filter((f): f is HistoryFrame => f.t === "history" && f.final)

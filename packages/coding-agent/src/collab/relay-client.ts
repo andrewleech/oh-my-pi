@@ -277,20 +277,20 @@ export class CollabSocket {
 	}
 
 	/**
-	 * Queue a welcome-plus-snapshot as one entry, so welcome and chunks are admitted
-	 * together and nothing interleaves with them. A newer batch for the same peer
-	 * supersedes a queued one.
+	 * Queue frames as one entry, so nothing interleaves with them. Welcome
+	 * batches supersede a queued welcome for the same peer; history and value
+	 * replies pass `supersede = false` to remain in FIFO order.
 	 *
 	 * @param retainedBytes bytes {@link frames} keeps reachable until it drains; the batch's charge.
 	 * @returns whether the batch was admitted.
 	 */
-	sendBatch(frames: Iterable<CollabFrame | EncodedFrame>, targetPeer: number, retainedBytes: number): boolean {
+	sendBatch(frames: Iterable<CollabFrame | EncodedFrame>, targetPeer: number, retainedBytes: number, supersede = true): boolean {
 		if (this.#closed) return false;
 		return this.#enqueueSend({
 			frames: frames[Symbol.iterator](),
 			targetPeer,
 			bytes: retainedBytes,
-			lazy: true,
+			lazy: supersede,
 			advisory: false,
 			cancelled: false,
 			eager: false,
