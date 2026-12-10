@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `ctx.models.roles()` and `ctx.models.setRole()` for extension access to role metadata, eligible models, validated assignments, and resets. Role edits follow `modelRoleStorage`, including session-only storage and sessions on a model preset.
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed

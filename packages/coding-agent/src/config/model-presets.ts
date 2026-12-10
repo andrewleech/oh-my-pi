@@ -288,7 +288,7 @@ export function modelPresetSaveOutcome(settings: Settings, name: string): { mess
 	};
 }
 
-/** Serialize default-role mutations with the model hub's assign/unassign paths. */
+/** Serialize default-role mutations across presets, the model hub, and extension APIs. */
 let modelRoleMutationTail: Promise<void> = Promise.resolve();
 export async function acquireModelRoleMutation(): Promise<() => void> {
 	const previous = modelRoleMutationTail;
@@ -296,6 +296,16 @@ export async function acquireModelRoleMutation(): Promise<() => void> {
 	modelRoleMutationTail = previous.then(() => promise);
 	await previous;
 	return resolve;
+}
+
+export async function withModelRoleMutation<T>(role: string, operation: () => Promise<T>): Promise<T> {
+	if (role !== "default") return operation();
+	const release = await acquireModelRoleMutation();
+	try {
+		return await operation();
+	} finally {
+		release();
+	}
 }
 
 export type ModelPresetSwitchResult =
@@ -389,12 +399,7 @@ export async function applyModelPreset(
 	session: ModelPresetSession,
 	name: string | undefined,
 ): Promise<ModelPresetSwitchResult> {
-	const release = await acquireModelRoleMutation();
-	try {
-		return await applyModelPresetLocked(settings, session, name);
-	} finally {
-		release();
-	}
+	return withModelRoleMutation("default", () => applyModelPresetLocked(settings, session, name));
 }
 
 async function applyModelPresetLocked(

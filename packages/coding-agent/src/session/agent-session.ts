@@ -12650,7 +12650,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			agent: TOP_LEVEL_AGENT,
 
 			model: this.model ?? undefined,
-			models: createExtensionModelQuery(this.#modelRegistry, this.settings, () => this.model ?? undefined),
+			models: createExtensionModelQuery(this.#modelRegistry, this.settings, () => this.model ?? undefined, {
+				setModel: (model, role, options) => this.setModel(model, role, options),
+				setThinkingLevel: (level, persist) => this.setThinkingLevel(level, persist),
+				getAvailableModels: () => this.getAvailableModels(),
+				getScopedModels: () => this.scopedModels,
+				setModelPreset: preset => this.setModelPreset(preset),
+			}),
 			isIdle: () => !this.isStreaming,
 			abort: () => {
 				void this.abort();
