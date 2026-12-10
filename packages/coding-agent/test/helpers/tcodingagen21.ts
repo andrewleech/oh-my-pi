@@ -91,6 +91,7 @@ export function hostContext(
 			model: undefined,
 			thinkingLevel: undefined,
 			subscribe: () => noop,
+			subscribeCommandMetadataChanged: () => noop,
 			emitNotice: noop,
 			promptCustomMessage: resolved,
 			abort: resolved,
