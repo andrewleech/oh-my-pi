@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added up/down prompt history from transcript user messages, with keyboard and swipe navigation that restores an unsent draft.
+- Added browser-persisted composer prompt history so submitted prompts remain available after reconnects or transcript rewinds, with keyboard and swipe navigation that restores an unsent draft.
+- Added browser-persisted prompt history and per-room unsent composer drafts, with keyboard and swipe navigation for submitted prompts.
+
 ## [19.4.10] - 2026-12-09
 
 ### Fixed
@@ -73,9 +79,6 @@
 ### Changed
 
 - Updated Bun engine requirement to ≥1.4.4
-- Added up/down prompt history from transcript user messages, with keyboard and swipe navigation that restores an unsent draft.
-- Added browser-persisted composer prompt history so submitted prompts remain available after reconnects or transcript rewinds, with keyboard and swipe navigation that restores an unsent draft.
-- Added browser-persisted prompt history and per-room unsent composer drafts, with keyboard and swipe navigation for submitted prompts.
 
 ## [18.8.0] - 2026-10-07
 
