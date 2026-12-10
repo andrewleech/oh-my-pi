@@ -429,6 +429,7 @@ export class CollabHost {
 	 */
 	#uiReqSeq = 0;
 	#pendingUi = new Map<number, PendingCollabUiRequest>();
+	#oversizeForms = new Map<AbortSignal, () => boolean>();
 	#lastStateJson = "";
 	#stateDebounce: Timer | null = null;
 	/** An end edge was seen whose settled snapshot has not gone out yet; see `#scheduleStateBroadcast`. */
@@ -598,6 +599,10 @@ export class CollabHost {
 				? encodeFrame({ t: "ui-request", request: fullRequest })
 				: undefined;
 		if (!frame || Buffer.byteLength(frame) > MAX_REPLICATED_PAYLOAD_BYTES) {
+			if (request.kind === "form" && options?.canDeliverForm && !formDeliveryChecked && signal) {
+				this.#oversizeForms.set(signal, options.canDeliverForm);
+				signal.addEventListener("abort", () => this.#oversizeForms.delete(signal), { once: true });
+			}
 			this.#ctx.session.emitNotice("warning", "Prompt too large to share; answer on the host terminal.", "collab");
 			return null;
 		}
@@ -1311,6 +1316,12 @@ export class CollabHost {
 			values: new Map(),
 		};
 		this.#peers.set(fromPeer, peer);
+		if (canWrite && peerCapabilities.includes("form-v2")) {
+			for (const [signal, notify] of this.#oversizeForms) {
+				this.#oversizeForms.delete(signal);
+				notify();
+			}
+		}
 		const socket = this.#socket;
 		if (!socket) return;
 		// A joining guest is welcomed by the path a resync uses, so both carry the same fields, asks and bookkeeping.
