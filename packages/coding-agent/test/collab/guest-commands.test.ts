@@ -98,6 +98,7 @@ function makeHostContext(cwd: string): HostHarness {
 				getRegisteredCommands: () => extensionCommands,
 			},
 			setSlashCommands: () => {},
+			isSpotlightCompactionAvailable: () => false,
 			subscribe: (listener: (event: { type: string }) => void) => {
 				listeners.push(listener);
 				return () => {
@@ -128,8 +129,8 @@ function makeHostContext(cwd: string): HostHarness {
 		eventBus: undefined,
 		statusLine: {
 			setCollabStatus: () => {},
-			invalidate: () => {},
-			getCachedContextBreakdown: () => ({ usedTokens: 0, contextWindow: 0 }),
+			refresh: () => {},
+			facts: () => ({ context: { tokens: 0, window: 0 } }),
 		},
 		ui: { requestRender: () => {} },
 		showStatus: (message: string) => {
@@ -142,6 +143,10 @@ function makeHostContext(cwd: string): HostHarness {
 			hostMessages.push(message);
 		},
 		handleCompactCommand: (instructions?: string, mode?: string) => {
+			if (mode === "handoff") {
+				tuiCalls.push({ handler: "handoff", args: [instructions] });
+				return harness.tui.handoff(instructions);
+			}
 			tuiCalls.push({ handler: "compact", args: [instructions, mode] });
 			return harness.tui.compact(instructions, mode);
 		},
@@ -385,7 +390,7 @@ describe("collab guest commands", () => {
 			expect(names).not.toContain(denied);
 		}
 		const session = commands.find(command => command.name === "session");
-		expect(session?.subcommands?.map(subcommand => subcommand.name)).toEqual(["info", "pin"]);
+		expect(session?.subcommands?.map(subcommand => subcommand.name)).toEqual(["info", "pin", "unpin"]);
 
 		guest.socket.send({ t: "command", reqId: 20, text: "/worktree feature" });
 		expect(await guest.nextFrame()).toEqual({ t: "command-result", reqId: 20, error: "unknown command /worktree" });
@@ -441,7 +446,7 @@ describe("collab guest commands", () => {
 		expect(await guest.nextFrame()).toEqual({
 			t: "command-result",
 			reqId: 32,
-			output: "/compact snapcompact does not take focus instructions (it archives history without an LLM summary).",
+			output: "/compact snapcompact does not take focus instructions.",
 		});
 		expect(harness.tuiCalls).toEqual([]);
 	});

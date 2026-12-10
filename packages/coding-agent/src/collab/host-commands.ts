@@ -9,21 +9,31 @@
  * for everything that expands or runs inside the session.
  */
 
-import { formatNumber, logger, truncate } from "@oh-my-pi/pi-utils";
+import { errorMessage, formatNumber, logger, truncate } from "@oh-my-pi/pi-utils";
 import type { InteractiveModeContext } from "../modes/types";
 import { buildSkillCommandPrompt } from "../modes/skill-command";
 import type { AgentSession } from "../session/agent-session";
-import { parseCompactArgs } from "../session/compact-modes";
+import { parseCompactArgs } from "../session/compaction";
 import type { CompactionEntry } from "../session/session-entries";
 import { executeAcpBuiltinSlashCommand } from "../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands } from "../slash-commands/available-commands";
-import { parseShakeMode } from "../slash-commands/builtin-lifecycle";
+import { localHandoffNotice, parseShakeMode } from "../slash-commands/builtin-lifecycle";
 import { reloadTuiPluginState } from "../slash-commands/builtin-marketplace";
 import { BUILTIN_SLASH_COMMANDS_INTERNAL } from "../slash-commands/builtin-registry";
-import { errorMessage, parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
+import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
+import type { SlashCommandHostFeature } from "../slash-commands/types";
 import type { CollabCommand } from "./protocol";
 
 const DESCRIPTION_MAX_CHARS = 200;
+/**
+ * Builtins needing a host feature are advertised only where the host supplies it. The collab runner's
+ * text-mode runtime has no plan-mode, `/loop` or `/goal` controller, so a guest is not offered them.
+ */
+const COLLAB_HOST_FEATURES: Readonly<Record<SlashCommandHostFeature, boolean>> = {
+	plan: false,
+	loop: false,
+	goal: false,
+};
 /** Byte cap on the joined output returned in one `command-result`. */
 export const COMMAND_OUTPUT_MAX_BYTES = 256 * 1024;
 
@@ -84,7 +94,12 @@ const TUI_ROUTED_BUILTINS: Record<string, (ctx: InteractiveModeContext, args: st
 			await ctx.handleShakeCommand(mode);
 		},
 		handoff: async (ctx, args) => {
-			await ctx.handleHandoffCommand(args || undefined);
+			// `--local` writes a handoff file without a model call; it is no instruction for the summary.
+			if (args.trim() === "--local") {
+				const { sessionManager } = ctx;
+				return localHandoffNotice(sessionManager.getBranchView(), sessionManager.getCwd(), sessionManager);
+			}
+			await ctx.handleCompactCommand(args || undefined, "handoff");
 		},
 		// Resets the context in place: the session id, transcript file and collab
 		// room survive, unlike `/new`, which switches the host to another session.
@@ -108,7 +123,7 @@ export type CollabCommandOutcome = { output: string } | { error: string };
 
 /** Build the guest-runnable command list for `session`. */
 export async function buildCollabCommands(session: AgentSession): Promise<CollabCommand[]> {
-	const available = await buildAvailableSlashCommands(session);
+	const available = await buildAvailableSlashCommands(session, COLLAB_HOST_FEATURES);
 	const commands: CollabCommand[] = [];
 	// TUI-only builtins are absent from the text-mode list. The TUI dispatches
 	// builtins before any other command, so their names and aliases also hide
@@ -256,8 +271,7 @@ export async function runCollabCommand(
 }
 
 function refreshHostUi(ctx: InteractiveModeContext): void {
-	ctx.statusLine.invalidate();
-	ctx.ui.requestRender();
+	ctx.statusLine.refresh();
 }
 
 type UiMessageMethod = "showStatus" | "showWarning" | "showError";
