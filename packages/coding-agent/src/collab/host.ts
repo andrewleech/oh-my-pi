@@ -1400,7 +1400,15 @@ export class CollabHost {
 		if (this.#commandRuns.has(fromPeer)) return reject("another command is still running");
 		const run = {};
 		this.#commandRuns.set(fromPeer, run);
-		void this.#runGuestCommand(text, peer.name, () => this.#commandRuns.get(fromPeer) === run)
+		void this.#runGuestCommand(
+			text,
+			peer.name,
+			() =>
+				this.#commandRuns.get(fromPeer) === run &&
+				this.#peers.get(fromPeer) === peer &&
+				peer.canWrite &&
+				this.#guestActionsReady(),
+		)
 			.catch((err: unknown): CollabCommandOutcome => ({ error: err instanceof Error ? err.message : String(err) }))
 			.then(outcome => {
 				if (this.#commandRuns.get(fromPeer) !== run) return;

@@ -238,7 +238,6 @@ export const Composer = memo(function Composer({
 		taRef.current?.focus();
 	};
 
-
 	useEffect(() => {
 		const urls = liveUrls.current;
 		mounted.current = true;
@@ -430,7 +429,12 @@ export const Composer = memo(function Composer({
 	const trayNotice = preparing ? "preparing images…" : checking > 0 ? "checking images…" : attachNotice;
 
 	return (
-		<div className={`sh-composer${dragging ? " sh-composer-dropping" : ""}`} onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop}>
+		<div
+			className={`sh-composer${dragging ? " sh-composer-dropping" : ""}`}
+			onDragOver={onDragOver}
+			onDragLeave={onDragLeave}
+			onDrop={onDrop}
+		>
 			{command && <CommandResultPanel run={command} onDismiss={() => client.dismissCommand()} />}
 			<div className="sh-composer-field">
 				{listOpen && (
@@ -443,14 +447,25 @@ export const Composer = memo(function Composer({
 								{attachments.map(attachment => (
 									<li key={attachment.id} className="sh-attachment">
 										<img src={attachment.url} alt={attachment.file.name} className="sh-attachment-thumb" />
-										<button type="button" className="sh-attachment-remove" onClick={() => removeAttachment(attachment)} disabled={preparing} title="remove image" aria-label={`remove ${attachment.file.name || "image"}`}>
+										<button
+											type="button"
+											className="sh-attachment-remove"
+											onClick={() => removeAttachment(attachment)}
+											disabled={preparing}
+											title="remove image"
+											aria-label={`remove ${attachment.file.name || "image"}`}
+										>
 											<X size={11} />
 										</button>
 									</li>
 								))}
 							</ul>
 						)}
-						{trayNotice && <div className="sh-attach-notice" role="status">{trayNotice}</div>}
+						{trayNotice && (
+							<div className="sh-attach-notice" role="status">
+								{trayNotice}
+							</div>
+						)}
 					</div>
 				)}
 				<div className="sh-composer-inner">
@@ -497,41 +512,41 @@ export const Composer = memo(function Composer({
 								<Square size={11} /> <span className="sh-btn-label">Stop</span>
 							</button>
 						)}
-					{!readOnly && (
-						<>
-							<input
-								ref={fileRef}
-								type="file"
-								accept="image/*"
-								multiple
-								hidden
-								onChange={e => {
-									void addFiles([...(e.target.files ?? [])]);
-									e.target.value = "";
-								}}
-							/>
-							<button
-								type="button"
-								className="sh-btn sh-btn-icon"
-								onClick={() => fileRef.current?.click()}
-								disabled={!canAttach}
-								title="attach images"
-								aria-label="attach images"
-							>
-								<ImagePlus size={12} />
-							</button>
-						</>
-					)}
-					<button
-						type="button"
-						className="sh-btn sh-btn-primary"
-						onClick={() => void send()}
-						disabled={!canSend}
-						title={attachments.length > 0 && !hasText ? "add a message to send the images" : "send (Enter)"}
-					>
-						<SendHorizontal size={12} /> <span className="sh-btn-label">Send</span>
-					</button>
-				</div>
+						{!readOnly && (
+							<>
+								<input
+									ref={fileRef}
+									type="file"
+									accept="image/*"
+									multiple
+									hidden
+									onChange={e => {
+										void addFiles([...(e.target.files ?? [])]);
+										e.target.value = "";
+									}}
+								/>
+								<button
+									type="button"
+									className="sh-btn sh-btn-icon"
+									onClick={() => fileRef.current?.click()}
+									disabled={!canAttach}
+									title="attach images"
+									aria-label="attach images"
+								>
+									<ImagePlus size={12} />
+								</button>
+							</>
+						)}
+						<button
+							type="button"
+							className="sh-btn sh-btn-primary"
+							onClick={() => void send()}
+							disabled={!canSend}
+							title={attachments.length > 0 && !hasText ? "add a message to send the images" : "send (Enter)"}
+						>
+							<SendHorizontal size={12} /> <span className="sh-btn-label">Send</span>
+						</button>
+					</div>
 				</div>
 			</div>
 		</div>

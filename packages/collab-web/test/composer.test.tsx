@@ -1,7 +1,14 @@
 import { expect, it } from "bun:test";
 import type { KeyboardEvent } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { Composer, type ComposerProps, type PastedData, partitionImageFiles, pastedFiles, shouldSubmitOnEnter } from "../src/components/shell/Composer";
+import {
+	Composer,
+	type ComposerProps,
+	type PastedData,
+	partitionImageFiles,
+	pastedFiles,
+	shouldSubmitOnEnter,
+} from "../src/components/shell/Composer";
 import { guestClient } from "./helpers/Ucollabweb1";
 
 function render(uiRequest: ComposerProps["uiRequest"]): string {
@@ -58,12 +65,29 @@ it.each([
 
 it.each([false, true])("shows attachment controls only for writable guests (readOnly=%s)", readOnly => {
 	const html = renderToStaticMarkup(
-		<Composer client={guestClient()} phase="live" readOnly={readOnly} uiRequest={null} working queuedMessageCount={0} />,
+		<Composer
+			client={guestClient()}
+			phase="live"
+			readOnly={readOnly}
+			uiRequest={null}
+			working
+			queuedMessageCount={0}
+			commands={null}
+			command={null}
+		/>,
 	);
 	const found = { button: false, input: null as string | null };
 	new HTMLRewriter()
-		.on('button[aria-label="attach images"]', { element() { found.button = true; } })
-		.on('input[type="file"]', { element(el) { found.input = `${el.getAttribute("accept")}|${el.hasAttribute("multiple")}`; } })
+		.on('button[aria-label="attach images"]', {
+			element() {
+				found.button = true;
+			},
+		})
+		.on('input[type="file"]', {
+			element(el) {
+				found.input = `${el.getAttribute("accept")}|${el.hasAttribute("multiple")}`;
+			},
+		})
 		.transform(html);
 	expect(found).toEqual(readOnly ? { button: false, input: null } : { button: true, input: "image/*|true" });
 });
@@ -81,11 +105,29 @@ it("distinguishes pasted image files from text", () => {
 	const clipboard = (text: string, files: File[], items: File[] = []): PastedData => ({
 		files,
 		items: items.map(file => ({ kind: "file", getAsFile: () => file })),
-		getData: format => format === "text/plain" ? text : "",
+		getData: format => (format === "text/plain" ? text : ""),
 	});
 	expect(pastedFiles(clipboard("", [shot]))).toEqual([shot]);
 	expect(pastedFiles(clipboard("", [], [shot]))).toEqual([shot]);
 	expect(pastedFiles(clipboard("A1\tB1", [shot], [shot]))).toEqual([]);
 	expect(pastedFiles(clipboard("https://example.com/a.png", [shot]))).toEqual([shot]);
 	expect(pastedFiles(clipboard("see https://example.com/a.png", [shot]))).toEqual([]);
+});
+
+it("shows command availability and a finished result", () => {
+	const html = renderToStaticMarkup(
+		<Composer
+			client={guestClient()}
+			phase="live"
+			readOnly={false}
+			uiRequest={null}
+			working={false}
+			queuedMessageCount={0}
+			commands={[{ name: "compact", source: "builtin" }]}
+			command={{ reqId: 1, text: "/compact", status: "done", output: "compacted" }}
+		/>,
+	);
+	expect(html).toContain("/ for commands");
+	expect(html).toContain("compacted");
+	expect(html).toContain("Dismiss command result");
 });
