@@ -3496,6 +3496,12 @@ export class AcpAgent implements Agent {
 				setSkillHidden: (name, hidden) => record.session.setSkillHidden(name, hidden),
 				getContextBreakdown: () => computeSessionContextBreakdownWithSavings(record.session),
 				runEphemeralTurn: args => record.session.runEphemeralTurn(args),
+				modelRoleActions: {
+					setModel: (model, role, modelOptions) => record.session.setModel(model, role, modelOptions),
+					setThinkingLevel: (level, persist) => record.session.setThinkingLevel(level, persist),
+					getAvailableModels: () => record.session.getAvailableModels(),
+					getScopedModels: () => record.session.scopedModels,
+				},
 				compact: instructionsOrOptions => runExtensionCompact(record.session, instructionsOrOptions),
 			},
 			{

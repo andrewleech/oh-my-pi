@@ -431,7 +431,6 @@ describe("model presets", () => {
 		expect({ ...settings.getModelRoles() }).toEqual({ default: OPUS });
 		expect(session.model?.id).toBe("claude-opus-4-5");
 	});
-
 	it("applies the preset's thinking level live and names the layer that still owns the setting", async () => {
 		const settings = await projectSettings({ project: "defaultThinkingLevel: high\n" });
 		const { session, result } = await applyPreset(settings, {

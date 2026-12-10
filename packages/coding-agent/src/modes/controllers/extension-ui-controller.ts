@@ -15,6 +15,8 @@ import { decodeInput } from "@oh-my-pi/pi-tui/driver/input/decoder";
 import { widgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, logger } from "@oh-my-pi/pi-utils";
+import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { CollabUiRequestDraft, CollabUiSelectItem } from "@oh-my-pi/pi-wire";
 import type { CollabHost } from "../../collab/host";
 import type {
@@ -426,6 +428,17 @@ export class ExtensionUiController {
 			getContextBreakdown: () => computeSessionContextBreakdownWithSavings(session),
 			runEphemeralTurn: args => session.runEphemeralTurn(args),
 			startLive: options => this.ctx.startRemoteLive(options),
+			modelRoleActions: {
+				setModel: (model, role, options) =>
+					this.ctx.session.setModel(model, role, {
+						...options,
+						thinkingLevel: options.thinkingLevel as ThinkingLevel | undefined,
+					}),
+				setThinkingLevel: (level, persist) =>
+					this.ctx.session.setThinkingLevel(level as ConfiguredThinkingLevel, persist),
+				getAvailableModels: () => this.ctx.session.getAvailableModels(),
+				getScopedModels: () => this.ctx.session.scopedModels,
+			},
 		};
 		const commandActions: ExtensionCommandContextActions = {
 			getContextUsage: () => session.getContextUsage(),
@@ -507,6 +520,7 @@ export class ExtensionUiController {
 	getToolUIContext(): ExtensionUIContext | undefined {
 		return this.#toolUIContext;
 	}
+
 
 	/**
 	 * Set widget `key` above or below the composer: lines as they are; a factory's output (pi-tui
