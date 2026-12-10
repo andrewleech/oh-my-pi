@@ -123,8 +123,8 @@ export async function startSideRequestHost(
 		),
 	);
 	const settings = Settings.isolated({
-		"async.enabled": true,
 		"marketplace.autoUpdate": "off",
+		"bash.allowCompoundCommands": true,
 		"compaction.enabled": false,
 		"task.enableLsp": false,
 		"task.agentIdleTtlMs": 0,
