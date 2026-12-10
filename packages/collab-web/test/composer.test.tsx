@@ -114,6 +114,8 @@ it.each([false, true])("shows attachment controls only for writable guests (read
 			uiRequest={null}
 			working
 			queuedMessageCount={0}
+			commands={null}
+			command={null}
 		/>,
 	);
 	const found = { button: false, input: null as string | null };
@@ -173,4 +175,22 @@ it("distinguishes pasted image files from text", () => {
 	expect(pastedFiles(clipboard("A1\tB1", [shot], [shot]))).toEqual([]);
 	expect(pastedFiles(clipboard("https://example.com/a.png", [shot]))).toEqual([shot]);
 	expect(pastedFiles(clipboard("see https://example.com/a.png", [shot]))).toEqual([]);
+});
+
+it("shows command availability and a finished result", () => {
+	const html = renderToStaticMarkup(
+		<Composer
+			client={guestClient()}
+			phase="live"
+			readOnly={false}
+			uiRequest={null}
+			working={false}
+			queuedMessageCount={0}
+			commands={[{ name: "compact", source: "builtin" }]}
+			command={{ reqId: 1, text: "/compact", status: "done", output: "compacted" }}
+		/>,
+	);
+	expect(html).toContain("/ for commands");
+	expect(html).toContain("compacted");
+	expect(html).toContain("Dismiss command result");
 });
