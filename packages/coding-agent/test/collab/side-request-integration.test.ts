@@ -420,7 +420,8 @@ describe("Collab side request, real host and engine", () => {
 			{ content: ["parent finished"] },
 		);
 		const parentTurn = h.session.prompt("parent task");
-		await waitFor(() => Bun.file(log).size > 0, "the parent's command never started");
+		// Shell startup can include a cold environment snapshot; allow it longer than the relay's polling deadline.
+		await waitFor(() => Bun.file(log).size > 0, "the parent's command never started", 30_000);
 
 		h.script.side.push(
 			{
@@ -454,5 +455,5 @@ describe("Collab side request, real host and engine", () => {
 		const results = [...h.session.messages, ...child.messages].filter(message => message.role === "toolResult");
 		expect(results).toHaveLength(2);
 		expect(results.every(message => message.isError !== true)).toBe(true);
-	});
+	}, 60_000);
 });
