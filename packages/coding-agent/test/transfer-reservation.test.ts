@@ -108,8 +108,8 @@ describe("transfer reservations", () => {
 			const file = reservationPath(id);
 			reserveSession(id, "op-a", "source");
 			const read = fs.readFileSync;
-			const spy = spyOn(fs, "readFileSync").mockImplementationOnce((...args) => {
-				const old = read(...args);
+			const spy = spyOn(fs, "readFileSync").mockImplementationOnce((...args: unknown[]) => {
+				const old = Reflect.apply(read, fs, args);
 				// A concurrent releaser removes A, then another operation reserves B.
 				fs.unlinkSync(file);
 				reserveSession(id, "op-b", "source");
