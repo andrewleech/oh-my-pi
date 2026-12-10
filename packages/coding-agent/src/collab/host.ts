@@ -1783,48 +1783,36 @@ export class CollabHost {
 					}
 					slice = slice.subarray(1);
 				}
-				const reachedEof = fromByte + slice.byteLength >= size;
-				if (!reachedEof) {
-					// Trim to the last complete JSONL line so no line or UTF-8 char is split.
-					const lastNewline = slice.lastIndexOf(0x0a);
-					if (lastNewline < 0) {
-						reply("", fromByte, TRANSCRIPT_ENTRY_TOO_LARGE_ERROR);
-						return;
-					}
+				let reachedEof = fromByte + slice.byteLength >= size;
+				// Trim to the last complete JSONL line (at or before `limit`) so no line or UTF-8 char is split.
+				const trimToLine = (limit: number): boolean => {
+					const lastNewline = limit > 0 ? slice.lastIndexOf(0x0a, limit - 1) : -1;
+					if (lastNewline < 0) return false;
 					slice = slice.subarray(0, lastNewline + 1);
-				}
-				reply(slice.toString("utf-8"), reachedEof ? size : fromByte + slice.byteLength, undefined, identity);
-			} finally {
-				await handle.close();
-			}
-			let slice = buf.subarray(0, bytesRead);
-			let reachedEof = fromByte + bytesRead >= stat.size;
-			// Trim to the last complete JSONL line (at or before `limit`) so no line or UTF-8 char is split.
-			const trimToLine = (limit: number): boolean => {
-				const lastNewline = limit > 0 ? slice.lastIndexOf(0x0a, limit - 1) : -1;
-				if (lastNewline < 0) return false;
-				slice = slice.subarray(0, lastNewline + 1);
-				reachedEof = false;
-				return true;
-			};
-			if (!reachedEof && !trimToLine(slice.byteLength)) {
-				reply("", fromByte, TRANSCRIPT_ENTRY_TOO_LARGE_ERROR);
-				return;
-			}
-			for (;;) {
-				const text = slice.toString("utf-8");
-				const newSize = reachedEof ? stat.size : fromByte + slice.byteLength;
-				const frameBytes = Buffer.byteLength(JSON.stringify({ t: "transcript", reqId, text, newSize }));
-				if (frameBytes <= TRANSCRIPT_REPLY_MAX_BYTES) {
-					reply(text, newSize);
-					return;
-				}
-				// Escaping inflated the text past the frame budget: retry with a proportionally smaller slice.
-				const limit = Math.floor((slice.byteLength * TRANSCRIPT_REPLY_MAX_BYTES) / frameBytes);
-				if (!trimToLine(limit)) {
+					reachedEof = false;
+					return true;
+				};
+				if (!reachedEof && !trimToLine(slice.byteLength)) {
 					reply("", fromByte, TRANSCRIPT_ENTRY_TOO_LARGE_ERROR);
 					return;
 				}
+				for (;;) {
+					const text = slice.toString("utf-8");
+					const newSize = reachedEof ? size : fromByte + slice.byteLength;
+					const frameBytes = Buffer.byteLength(JSON.stringify({ t: "transcript", reqId, text, newSize }));
+					if (frameBytes <= TRANSCRIPT_REPLY_MAX_BYTES) {
+						reply(text, newSize, undefined, identity);
+						return;
+					}
+					// Escaping inflated the text past the frame budget: retry with a proportionally smaller slice.
+					const limit = Math.floor((slice.byteLength * TRANSCRIPT_REPLY_MAX_BYTES) / frameBytes);
+					if (!trimToLine(limit)) {
+						reply("", fromByte, TRANSCRIPT_ENTRY_TOO_LARGE_ERROR);
+						return;
+					}
+				}
+			} finally {
+				await handle.close();
 			}
 		} catch (err) {
 			logger.debug("collab transcript read failed", { agentId, error: String(err) });
