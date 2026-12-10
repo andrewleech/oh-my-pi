@@ -218,7 +218,7 @@ describe("collab snapshot trains over a real relay", () => {
 		expect(replicaBranch(entries)).toEqual(["small-1", "deep-1"]);
 	});
 
-	it("strips images from the guest's snapshot without touching the host's live entry", async () => {
+	it("replaces images in the guest's snapshot without touching the host's live entry", async () => {
 		// 25 MB of filler pushes the snapshot past the host's 24 MB welcome threshold.
 		const manager = SessionManager.inMemory();
 		manager.ingestReplicatedEntry(userMessage("filler-1", null, "x".repeat(25 * MiB)));
@@ -231,12 +231,28 @@ describe("collab snapshot trains over a real relay", () => {
 			timestamp: "2026-09-13T00:00:01Z",
 			message: { role: "user", content, timestamp: 0 },
 		});
+		const liveEntry = manager.getEntry("image-1");
+		const original = structuredClone(liveEntry);
 
 		const { entries, entry } = await snapshotTrain(manager);
 		expect(entries.map(e => e.id)).toEqual(["filler-1", "image-1"]);
-		expect(entry("image-1")).toMatchObject({ message: { content: [{ type: "text", text: "look" }] } });
-		// The host reads live entries without a copy: an in-place strip would edit its own transcript.
-		expect(manager.getEntry("image-1")).toMatchObject({ message: { content } });
+		const shipped = entry("image-1") as ReplicatedEntry;
+		expect(shipped).toMatchObject({
+			message: {
+				content: [
+					{ type: "text", text: "look" },
+					{ type: "text", text: expect.stringMatching(/^\[image image\/png, .+ not sent\]$/) },
+				],
+			},
+		});
+		const [record, ...rest] = shipped.collabElided ?? [];
+		if (!record) throw new Error("expected an image record");
+		expect(rest).toEqual([]);
+		expect(record).toMatchObject({ kind: "image", path: ["message", "content", 1], mimeType: "image/png" });
+		expect(record.removed).toBeUndefined();
+		expect(expectFetchable(original, record)).toEqual(image);
+		// Snapshot preparation must not mutate the host's live entry.
+		expect(manager.getEntry("image-1")).toEqual(original);
 	});
 });
 

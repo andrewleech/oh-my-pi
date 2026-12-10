@@ -571,7 +571,7 @@ describe("GuestClient tail-first sessions", () => {
 		mimeType: "image/png",
 	};
 	const screenshot = (): SessionEntry => ({
-		...messageEntry("u1", {
+		...message("u1", {
 			role: "user",
 			content: [
 				{ type: "text", text: "the layout is broken" },

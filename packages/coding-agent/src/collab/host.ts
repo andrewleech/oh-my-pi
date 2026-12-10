@@ -1326,45 +1326,27 @@ export class CollabHost {
 		};
 	}
 
-	/** Replace images in private history copies when their combined payload is oversized. */
-	#stripImagesIfOversized(measured: unknown, entries: readonly StoredSessionEntry[]): void {
-		const bytes = replicationByteLength(measured);
-		if (bytes !== null && bytes <= WELCOME_IMAGE_STRIP_THRESHOLD) return;
-		let stripped = 0;
-		for (const entry of entries) {
-			if (isWireSessionEntry(entry)) stripped += placeholdImagesForReplication(entry);
-		}
-		logger.info("collab payload exceeded size threshold; replaced images with placeholders", { stripped });
-	}
-
 	*#entryChunks(
-		entries: ReplicatedEntry[],
+		entries: { json: string[]; bytes: number[] },
 		frame: (batch: string[], final: boolean) => EncodedFrame,
 	): Generator<EncodedFrame> {
-		if (entries.length === 0) {
+		if (entries.json.length === 0) {
 			yield frame([], true);
 			return;
 		}
 		let i = 0;
-		let pendingJson: string | undefined;
-		let pendingBytes = 0;
-		while (i < entries.length) {
-			const batch: string[] = [];
+		while (i < entries.json.length) {
+			const start = i;
 			let batchBytes = 0;
-			while (i < entries.length) {
-				const entry = entries[i];
-				if (!entry) break;
-				if (pendingJson === undefined) {
-					pendingJson = serializeReplicatedEntry(entry).json;
-					pendingBytes = Buffer.byteLength(pendingJson, "utf8");
-				}
-				if (batch.length > 0 && batchBytes + pendingBytes > SNAPSHOT_CHUNK_BYTES) break;
-				batch.push(pendingJson);
-				batchBytes += pendingBytes;
-				pendingJson = undefined;
+			while (i < entries.json.length) {
+				const entryBytes = entries.bytes[i] ?? 0;
+				if (i > start && batchBytes + entryBytes > SNAPSHOT_CHUNK_BYTES) break;
+				batchBytes += entryBytes;
 				i++;
 			}
-			yield frame(batch, i >= entries.length);
+			const batch = entries.json.slice(start, i);
+			entries.json.fill("", start, i);
+			yield frame(batch, i >= entries.json.length);
 		}
 	}
 
@@ -1386,16 +1368,20 @@ export class CollabHost {
 		if (end < 0) return fail("stale");
 		const start = selectTurnWindow(path, end, budget);
 		const entries = path.slice(start, end).map(entry => this.#replicateEntry(copyForReplication(entry)));
-		this.#stripImagesIfOversized(entries, entries);
+		const serialized = this.#serializeSnapshotEntries(entries);
+		const retainedBytes = serialized.bytes.reduce((sum, size) => sum + size, 0);
 		const startId = start < end ? (path[start]?.id ?? null) : null;
 		const hasEarlier = start > 0;
 		peer.paging = true;
-		socket.sendBatch(this.#historyFrames(reqId, entries, startId, hasEarlier, peer), fromPeer);
+		if (!socket.sendBatch(this.#historyFrames(reqId, serialized, startId, hasEarlier, peer), fromPeer, retainedBytes, false)) {
+			peer.paging = false;
+			fail("busy");
+		}
 	}
 
 	*#historyFrames(
 		reqId: number,
-		entries: ReplicatedEntry[],
+		entries: { json: string[]; bytes: number[] },
 		startId: string | null,
 		hasEarlier: boolean,
 		peer: { paging: boolean },
@@ -1474,16 +1460,20 @@ export class CollabHost {
 				peer.values.delete(oldest);
 			}
 		}
-		const frame: CollabFrame = {
+		const frame = encodeFrame({
 			t: "value",
 			reqId,
 			offset,
 			data: json.slice(offset, end),
 			total: json.length,
 			final,
-		};
+		});
 		peer.fetches++;
-		socket.sendBatch(this.#oneFrame(frame, peer), fromPeer);
+		if (!socket.sendBatch(this.#oneFrame(frame, peer), fromPeer, Buffer.byteLength(frame), false)) {
+			peer.fetches--;
+			peer.values.delete(key);
+			fail("busy");
+		}
 	}
 
 	/**
@@ -1505,8 +1495,8 @@ export class CollabHost {
 		}
 	}
 
-	/** A lazily serialized single frame that holds one of the peer's fetch slots until it is sent. */
-	*#oneFrame(frame: CollabFrame, peer: { fetches: number }): Generator<CollabFrame> {
+	/** Hold one of the peer's fetch slots until its frame is sent. */
+	*#oneFrame(frame: EncodedFrame, peer: { fetches: number }): Generator<EncodedFrame> {
 		try {
 			yield frame;
 		} finally {
