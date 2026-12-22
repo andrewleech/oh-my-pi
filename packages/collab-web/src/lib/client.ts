@@ -594,7 +594,12 @@ export class GuestClient {
 		this.#clearSnapshotProgressTimer();
 		this.#snapshotProgressTimer = setTimeout(() => {
 			this.#snapshotProgressTimer = null;
-			this.#end("timed out waiting for the host's session snapshot");
+			const reason = "timed out waiting for the host's session snapshot";
+			// Live traffic and other guests' snapshots share the host's uplink, so a
+			// resync can stall without the host being gone: a live replica says
+			// hello again instead of ending the session.
+			if (this.#phase === "live") this.#rejoin(reason);
+			else this.#end(reason);
 		}, SNAPSHOT_PROGRESS_TIMEOUT_MS);
 	}
 

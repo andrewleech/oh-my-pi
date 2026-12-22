@@ -123,6 +123,17 @@ it("restarts the snapshot timeout on progress and cancels it once the advertised
 	expect(complete.snap()).toMatchObject({ phase: "live", entries: [FIRST], loading: null });
 });
 
+it("rejoins instead of ending when a live replica's resync snapshot stalls", () => {
+	vi.useFakeTimers();
+	const { hellos } = captureSent();
+	const { welcome, chunk, snap } = guest(true, [FIRST]);
+	welcome(2);
+	chunk([FIRST], false);
+	vi.advanceTimersByTime(30_000);
+	expect(hellos()).toBe(1);
+	expect(snap()).toMatchObject({ phase: "reconnecting", entries: [FIRST] });
+});
+
 it("synthesizes a missed stream start and keeps the finished ghost until its entry lands", () => {
 	const { snap, event, entry } = guest();
 	const reply = textMessage("hello");
