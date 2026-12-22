@@ -25,6 +25,18 @@
 ### Added
 
 - Writable collab guests can run supported slash commands on the host and receive their text output.
+### Added
+
+- Added Collab guest rewind requests that use the host's transcript rewind path and restore the selected prompt in the guest editor
+- Added forked-session copies that preserve the original session and write to a separate session file
+- Collab guests can rewind to and fork from any assistant message; a rewind to a reply leaves the guest's composer draft untouched, and a fork cut inside a tool-call batch keeps the batch's tool results
+
+### Fixed
+
+- Collab guests stay on the host's active branch: the host sends its leaf with the snapshot and on every branch change, and guests rebuild their transcript and model context to match
+- Fixed touch prompt action menus closing when releasing a long press
+- Fixed idle native Collab guests ignoring the double-Escape rewind shortcut
+- Collab guests can fork a prior transcript entry while the host turn continues, without interrupting the source session
 
 ## [19.8.8] - 2026-12-21
 

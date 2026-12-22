@@ -37,6 +37,7 @@ export interface ComposerProps {
 	queuedMessageCount: number;
 	commands: GuestSnapshot["commands"];
 	command: GuestSnapshot["command"];
+	rewindDraft?: { id: number; text?: string; images?: ImageContent[] };
 }
 
 /** Textarea metrics: line-height 20px + 8px vertical padding × 2 (kept in sync with shell.css). */
@@ -216,6 +217,7 @@ export const Composer = memo(function Composer({
 	queuedMessageCount,
 	commands,
 	command,
+	rewindDraft,
 }: ComposerProps): ReactNode {
 	const [text, setText] = useState("");
 	const [highlight, setHighlight] = useState<number | null>(null);
@@ -236,6 +238,8 @@ export const Composer = memo(function Composer({
 	const sendingPrompt = useRef(false);
 	const draftTouched = useRef(false);
 	const mounted = useRef(false);
+	const restoredDraftId = useRef<number | null>(null);
+	const [rewindImages, setRewindImages] = useState<readonly ImageContent[]>([]);
 	const { composingRef, onCompositionStart, onCompositionEnd } = useCompositionGuard();
 	const roomId = useMemo(() => {
 		if (typeof window === "undefined") return null;
@@ -258,12 +262,18 @@ export const Composer = memo(function Composer({
 	const queued = queuedMessageCount;
 	const trimmed = text.trim();
 	const hasText = trimmed.length > 0;
-	const matched = attachments.length === 0 && commands ? matchCommand(commands, trimmed) : undefined;
+	const hasImages = attachments.length > 0 || rewindImages.length > 0;
+	const matched = !hasImages && commands ? matchCommand(commands, trimmed) : undefined;
 	const canSend =
-		canPrompt && !preparing && checking === 0 && hasText && !(matched && commandRunning) && !savingHistory;
+		canPrompt &&
+		!preparing &&
+		checking === 0 &&
+		(hasText || rewindImages.length > 0) &&
+		!(matched && commandRunning) &&
+		!savingHistory;
 	const suggestions = useMemo(
-		() => (attachments.length === 0 && commands && text.startsWith("/") ? commandSuggestions(commands, text) : []),
-		[attachments.length, commands, text],
+		() => (!hasImages && commands && text.startsWith("/") ? commandSuggestions(commands, text) : []),
+		[hasImages, commands, text],
 	);
 	const listOpen = canPrompt && suggestions.length > 0 && dismissedAt !== text;
 	const active = Math.min(highlight ?? 0, suggestions.length - 1);
@@ -316,6 +326,14 @@ export const Composer = memo(function Composer({
 		changeText(suggestion.replacement);
 		taRef.current?.focus();
 	};
+
+	useEffect(() => {
+		if (rewindDraft === undefined || restoredDraftId.current === rewindDraft.id) return;
+		restoredDraftId.current = rewindDraft.id;
+		changeText(rewindDraft.text ?? "");
+		setRewindImages(rewindDraft.images ?? []);
+		taRef.current?.focus();
+	}, [rewindDraft]);
 
 	useEffect(() => {
 		const urls = liveUrls.current;
@@ -375,8 +393,9 @@ export const Composer = memo(function Composer({
 		setSavingHistory(true);
 		setHistoryError(null);
 		const sent = attachments;
+		const restored = rewindImages;
 		try {
-			let images: ImageContent[] | undefined;
+			let images: ImageContent[] | undefined = restored.length > 0 ? [...restored] : undefined;
 			if (!matched && sent.length > 0) {
 				setPreparing(true);
 				const decision = await decidePromptSend(
@@ -391,20 +410,22 @@ export const Composer = memo(function Composer({
 					setAttachNotice(decision.notice);
 					return;
 				}
-				images = decision.images;
+				images = [...(images ?? []), ...decision.images];
 			}
-			const item: PromptHistoryItem = { id: crypto.randomUUID(), text: trimmed, createdAt: Date.now() };
-			try {
-				await savePromptHistory(roomId, item);
-			} catch {
-				if (mounted.current) {
-					setHistoryError(
-						"The prompt was not sent because it could not be saved in browser history. The text is still in the composer.",
-					);
+			if (hasText) {
+				const item: PromptHistoryItem = { id: crypto.randomUUID(), text: trimmed, createdAt: Date.now() };
+				try {
+					await savePromptHistory(roomId, item);
+				} catch {
+					if (mounted.current) {
+						setHistoryError(
+							"The prompt was not sent because it could not be saved in browser history. The text is still in the composer.",
+						);
+					}
+					return;
 				}
-				return;
+				if (mounted.current) setSubmittedHistory(current => [...current, item]);
 			}
-			if (mounted.current) setSubmittedHistory(current => [...current, item]);
 			try {
 				if (matched) client.sendCommand(trimmed);
 				else client.sendPrompt(trimmed, images);
@@ -421,6 +442,7 @@ export const Composer = memo(function Composer({
 					liveUrls.current.delete(attachment.url);
 				}
 				setAttachments([]);
+				setRewindImages([]);
 				setAttachNotice(null);
 			}
 		} finally {
@@ -430,7 +452,7 @@ export const Composer = memo(function Composer({
 				setSavingHistory(false);
 			}
 		}
-	}, [attachments, canSend, client, matched, roomId, trimmed]);
+	}, [attachments, canSend, client, hasText, matched, rewindImages, roomId, trimmed]);
 
 	const navigateHistory = (direction: "up" | "down"): boolean => {
 		const next = navigatePromptHistory(historyCursor.current, direction, promptHistory, text);
@@ -641,6 +663,23 @@ export const Composer = memo(function Composer({
 						)}
 					</div>
 				)}
+				{rewindImages.length > 0 && (
+					<div className="sh-rewind-images" aria-label="Images restored from the selected prompt">
+						{rewindImages.map((image, index) => (
+							<div className="sh-rewind-image" key={`${index}-${image.mimeType}`}>
+								<img src={`data:${image.mimeType};base64,${image.data}`} alt={`Restored image ${index + 1}`} />
+								<button
+									type="button"
+									onClick={() => setRewindImages(current => current.filter((_, i) => i !== index))}
+									disabled={preparing}
+									aria-label={`Remove restored image ${index + 1}`}
+								>
+									×
+								</button>
+							</div>
+						))}
+					</div>
+				)}
 				<div className="sh-composer-inner">
 					<textarea
 						ref={taRef}
@@ -670,7 +709,7 @@ export const Composer = memo(function Composer({
 						readOnly={preparing}
 						rows={1}
 						spellCheck={false}
-						aria-autocomplete={commands && attachments.length === 0 ? "list" : undefined}
+						aria-autocomplete={commands && !hasImages ? "list" : undefined}
 						aria-controls={listOpen ? listId : undefined}
 						aria-activedescendant={listOpen ? `${listId}-${active}` : undefined}
 					/>

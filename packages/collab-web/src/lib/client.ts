@@ -102,6 +102,7 @@ export interface GuestSnapshot {
 	working: boolean;
 	/** True when this guest joined through a read-only (view) link. */
 	readOnly: boolean;
+	canRewind: boolean;
 	/** Pending host-side UI request (`ask` select/editor) this guest can answer. */
 	uiRequest: CollabUiRequest | null;
 	/** Capped at 50, newest last. */
@@ -193,6 +194,17 @@ interface PendingValue {
 	resolve: (result: ValueResult) => void;
 }
 
+export interface RewindResult {
+	draft?: string;
+	images?: ImageContent[];
+	replaceDraft?: boolean;
+}
+
+interface PendingAction<T> {
+	resolve: (value: T) => void;
+	reject: (error: Error) => void;
+	timer: Timer;
+}
 export class GuestClient {
 	readonly #socket: CollabSocket;
 	readonly #name: string;
@@ -202,6 +214,8 @@ export class GuestClient {
 	readonly #pendingTranscripts = new Map<number, PendingTranscript>();
 	/** Keyed by the reqId of the slice in flight. */
 	readonly #pendingValues = new Map<number, PendingValue>();
+	readonly #pendingRewinds = new Map<number, PendingAction<RewindResult>>();
+	readonly #pendingForks = new Map<number, PendingAction<void>>();
 	#reqSeq = 0;
 	#noticeSeq = 0;
 	#everConnected = false;
@@ -239,6 +253,9 @@ export class GuestClient {
 	#activeTools: ReadonlyMap<string, ActiveTool> = new Map();
 	#working = false;
 	#readOnly = false;
+	#canRewind = false;
+	#hasHostLeaf = false;
+	#hostLeafId: string | null = null;
 	#uiRequest: CollabUiRequest | null = null;
 	#uiRequestQueue: CollabUiRequest[] = [];
 	#notices: readonly Notice[] = [];
@@ -341,6 +358,31 @@ export class GuestClient {
 
 	sendAbort(): void {
 		this.#socket.send({ t: "abort" });
+	}
+	sendRewind(entryId: string): Promise<RewindResult> {
+		if (!this.#canRewind) return Promise.reject(new Error("the host does not support rewind"));
+		const reqId = ++this.#reqSeq;
+		const { promise, resolve, reject } = Promise.withResolvers<RewindResult>();
+		const timer = setTimeout(() => {
+			this.#pendingRewinds.delete(reqId);
+			reject(new Error("the host did not answer the rewind request"));
+		}, 30_000);
+		this.#pendingRewinds.set(reqId, { resolve, reject, timer });
+		this.#socket.send({ t: "rewind", reqId, entryId });
+		return promise;
+	}
+
+	sendFork(entryId: string, name: string): Promise<void> {
+		if (!this.#canRewind) return Promise.reject(new Error("the host does not support forking"));
+		const reqId = ++this.#reqSeq;
+		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		const timer = setTimeout(() => {
+			this.#pendingForks.delete(reqId);
+			reject(new Error("the host did not answer the fork request"));
+		}, 30_000);
+		this.#pendingForks.set(reqId, { resolve, reject, timer });
+		this.#socket.send({ t: "fork", reqId, entryId, name });
+		return promise;
 	}
 
 	/** The `.`/`c` continue shortcut: the host resumes its agent, interrupting a running turn first. */
@@ -510,6 +552,7 @@ export class GuestClient {
 		// The host discards this peer's queued replies with the connection.
 		this.#dropPendingHistory(null);
 		this.#failPendingValues("connection lost; try again");
+		this.#failPendingActions("connection lost; try again");
 		if (this.#phase === "ended") return;
 		if (willReconnect) {
 			this.#phase = "reconnecting";
@@ -539,6 +582,7 @@ export class GuestClient {
 		this.#dropPendingHistory(null);
 		this.#failPendingValues("the session ended");
 		this.#failRunningCommand();
+		this.#failPendingActions("the session ended");
 		this.#clearUiRequests();
 		this.#commit();
 		this.#socket.close();
@@ -628,6 +672,18 @@ export class GuestClient {
 		this.#pendingTranscripts.clear();
 	}
 
+	#failPendingActions(message: string): void {
+		for (const pending of this.#pendingRewinds.values()) {
+			clearTimeout(pending.timer);
+			pending.reject(new Error(message));
+		}
+		this.#pendingRewinds.clear();
+		for (const pending of this.#pendingForks.values()) {
+			clearTimeout(pending.timer);
+			pending.reject(new Error(message));
+		}
+		this.#pendingForks.clear();
+	}
 	#armSnapshotProgressTimer(): void {
 		this.#clearSnapshotProgressTimer();
 		this.#snapshotProgressTimer = setTimeout(() => {
@@ -690,6 +746,9 @@ export class GuestClient {
 				// Entries already on screen stay until the new snapshot replaces
 				// them once complete, so a resync never blanks the transcript.
 				this.#header = frame.header;
+				this.#hasHostLeaf = frame.leafId !== undefined;
+				this.#hostLeafId = frame.leafId ?? null;
+				this.#canRewind = frame.rewind === true && frame.readOnly !== true;
 				if (frame.entryCount === 0) {
 					this.#entries = [];
 					this.#publishedEntries = [];
@@ -712,6 +771,7 @@ export class GuestClient {
 							error: null,
 						}
 					: null;
+				this.#failPendingActions("the host session reloaded; try again");
 				this.#state = frame.state;
 				this.#agents = agents;
 				this.#stream = null;
@@ -755,8 +815,8 @@ export class GuestClient {
 				}
 				this.#entries = pending.entries;
 				this.#entries.push(...pending.live);
-				this.#publishedEntries = [...this.#entries];
 				this.#pendingSnapshot = null;
+				this.#publishActiveBranch();
 				this.#clearSnapshotProgressTimer();
 				this.#phase = "live";
 				break;
@@ -780,12 +840,18 @@ export class GuestClient {
 					this.#stream = null;
 					this.#streamDone = false;
 				}
+				if (this.#hasHostLeaf) this.#hostLeafId = frame.entry.id;
 				if (this.#pendingSnapshot !== null) {
 					this.#pendingSnapshot.live.push(frame.entry);
 					break;
 				}
 				this.#entries.push(frame.entry);
-				this.#publishedEntries = [...this.#entries];
+				this.#publishAppendedEntry(frame.entry);
+				break;
+			case "leaf":
+				this.#hasHostLeaf = true;
+				this.#hostLeafId = frame.leafId;
+				this.#publishActiveBranch();
 				break;
 			case "event":
 				this.#applyEvent(frame.event);
@@ -936,6 +1002,24 @@ export class GuestClient {
 							: { ...this.#command, status: "done", output: frame.output ?? "" };
 				}
 				break;
+			case "rewind-result": {
+				const pending = this.#pendingRewinds.get(frame.reqId);
+				if (!pending) return;
+				this.#pendingRewinds.delete(frame.reqId);
+				clearTimeout(pending.timer);
+				if (frame.error !== undefined) pending.reject(new Error(frame.error));
+				else pending.resolve({ draft: frame.draft, images: frame.images, replaceDraft: frame.replaceDraft });
+				break;
+			}
+			case "fork-result": {
+				const pending = this.#pendingForks.get(frame.reqId);
+				if (!pending) return;
+				this.#pendingForks.delete(frame.reqId);
+				clearTimeout(pending.timer);
+				if (frame.error !== undefined) pending.reject(new Error(frame.error));
+				else pending.resolve();
+				break;
+			}
 			case "bye":
 				this.#end(frame.reason);
 				return; // #end already committed
@@ -1099,6 +1183,48 @@ export class GuestClient {
 		this.#uiRequestQueue = rest;
 	}
 
+	#publishAppendedEntry(entry: SessionEntry): void {
+		if (!this.#hasHostLeaf) {
+			this.#publishedEntries = [...this.#entries];
+			return;
+		}
+		const activeTail = this.#publishedEntries.at(-1);
+		if (entry.parentId === (activeTail?.id ?? null)) {
+			this.#publishedEntries = [...this.#publishedEntries, entry];
+			return;
+		}
+		this.#publishActiveBranch();
+	}
+
+	#publishActiveBranch(): void {
+		if (!this.#hasHostLeaf) {
+			this.#publishedEntries = [...this.#entries];
+			return;
+		}
+		if (this.#hostLeafId === null) {
+			this.#publishedEntries = [];
+			return;
+		}
+
+		const byId = new Map(this.#entries.map(entry => [entry.id, entry]));
+		let entry = byId.get(this.#hostLeafId);
+		if (!entry) {
+			if (this.#pendingSnapshot === null && this.#welcomed) {
+				this.#pushNotice("warning", "host transcript moved outside the entries held here; reloading");
+				this.#rejoin("host transcript moved outside the entries held here");
+			}
+			return;
+		}
+
+		const branch: SessionEntry[] = [];
+		while (entry) {
+			branch.push(entry);
+			entry = entry.parentId ? byId.get(entry.parentId) : undefined;
+		}
+		branch.reverse();
+		this.#publishedEntries = branch;
+	}
+
 	#buildSnapshot(): GuestSnapshot {
 		return {
 			phase: this.#phase,
@@ -1118,6 +1244,7 @@ export class GuestClient {
 			activeTools: this.#activeTools,
 			working: this.#working,
 			readOnly: this.#readOnly,
+			canRewind: this.#canRewind,
 			uiRequest: this.#uiRequest,
 			notices: this.#notices,
 			commands: this.#commands,

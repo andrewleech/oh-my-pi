@@ -9,13 +9,14 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fsp from "node:fs/promises";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import type { CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { MappedExtensionEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/lifecycle-mirror";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgTerminalShowProgress } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { cfgSpeechEnabled, cfgSpeechMode } from "@oh-my-pi/pi-coding-agent/tts/settings";
 import { vocalizer } from "@oh-my-pi/pi-coding-agent/tts/vocalizer";
@@ -422,3 +423,162 @@ function messageText(message: AgentMessage): string {
 	if (message.role !== "assistant") return "";
 	return message.content.map(block => (block.type === "text" ? block.text : "")).join("");
 }
+
+function userMessage(text: string): Extract<AgentMessage, { role: "user" }> {
+	return { role: "user", content: text, timestamp: Date.now() };
+}
+
+/** A room whose guest replica is a real SessionManager, so host `leaf` frames move a real branch. */
+async function branchRoom(opts: { isStreaming?: boolean; rewind?: boolean } = {}) {
+	const sessionManager = Object.assign(SessionManager.inMemory(), {
+		getSessionFile: () => null,
+		getSessionName: () => "local session",
+		getCwd: () => "/local",
+	});
+	const agentMessages: AgentMessage[] = [];
+	const drafts: { text: string; images?: ImageContent[] }[] = [];
+	const statuses: string[] = [];
+	const renderInitialMessages = vi.fn(async () => {});
+	const reloadTodos = vi.fn(async () => {});
+	const ensureWorkingRow = vi.fn();
+	const room = await scriptedRoom({
+		ctx: {
+			sessionManager,
+			composer: { setDraft: (text: string, images?: ImageContent[]) => drafts.push({ text, images }) },
+			session: {
+				messages: agentMessages,
+				buildDisplaySessionContext: () => ({
+					messages: sessionManager.getBranch().flatMap(entry => (entry.type === "message" ? [entry.message] : [])),
+				}),
+				agent: {
+					replaceMessages: (messages: AgentMessage[]) => {
+						agentMessages.splice(0, agentMessages.length, ...messages);
+					},
+				},
+			},
+			renderInitialMessages,
+			reloadTodos,
+			ensureWorkingRow,
+			showStatus: (message: string) => statuses.push(message),
+		},
+		welcome: {
+			rewind: opts.rewind ?? true,
+			...(opts.isStreaming && { state: { ...welcomeState, isStreaming: true } }),
+		},
+	});
+	const showError = spyOn(room.ctx, "showError");
+	return {
+		room,
+		sessionManager,
+		agentMessages,
+		drafts,
+		statuses,
+		renderInitialMessages,
+		reloadTodos,
+		ensureWorkingRow,
+		/** Guest errors, minus the barrier's own sentinel frames. */
+		errors: () =>
+			showError.mock.calls.map(([message]) => String(message)).filter(message => !message.includes("__barrier_")),
+		helloCount: () => room.received.filter(frame => frame.t === "hello").length,
+	};
+}
+
+describe("collab guest branch and rewind frames", () => {
+	it("rebuilds the guest transcript and model context when the host changes branches", async () => {
+		const harness = await branchRoom();
+		const { room, sessionManager } = harness;
+		const firstPrompt = userMessage("first prompt");
+		const firstId = sessionManager.appendMessage(firstPrompt);
+		sessionManager.appendMessage(userMessage("abandoned prompt"));
+		const renderBefore = harness.renderInitialMessages.mock.calls.length;
+
+		room.send({ t: "leaf", leafId: firstId });
+		await room.barrier();
+		expect(sessionManager.getLeafId()).toBe(firstId);
+		expect(harness.agentMessages).toEqual([firstPrompt]);
+		expect(harness.renderInitialMessages).toHaveBeenCalledTimes(renderBefore + 1);
+		expect(harness.reloadTodos).toHaveBeenCalledTimes(2);
+
+		const image = { type: "image", data: "aGVsbG8=", mimeType: "image/png" } as ImageContent;
+		room.guest.rewind(firstId);
+		expect(await room.nextReceived("rewind")).toEqual({ t: "rewind", reqId: 1, entryId: firstId });
+		room.send({ t: "rewind-result", reqId: 1, draft: "restore this", images: [image], replaceDraft: true });
+		await room.barrier();
+		expect(harness.drafts).toEqual([{ text: "restore this", images: [image] }]);
+		expect(harness.errors()).toEqual([]);
+
+		room.send({ t: "leaf", leafId: null });
+		await room.barrier();
+		expect(sessionManager.getLeafId()).toBeNull();
+		expect(harness.agentMessages).toEqual([]);
+		expect(harness.renderInitialMessages).toHaveBeenCalledTimes(renderBefore + 2);
+	});
+
+	it("keeps a streaming guest aligned after a host branch change and turn completion", async () => {
+		const harness = await branchRoom({ isStreaming: true });
+		const { room, sessionManager } = harness;
+		const prompt = userMessage("active prompt");
+		const promptId = sessionManager.appendMessage(prompt);
+		sessionManager.appendMessage(userMessage("abandoned prompt"));
+		const renderBefore = harness.renderInitialMessages.mock.calls.length;
+		const workingBefore = harness.ensureWorkingRow.mock.calls.length;
+
+		room.send({ t: "leaf", leafId: promptId });
+		await room.barrier();
+		expect(harness.agentMessages).toEqual([prompt]);
+		expect(harness.renderInitialMessages).toHaveBeenCalledTimes(renderBefore + 1);
+		expect(harness.ensureWorkingRow.mock.calls.length).toBeGreaterThan(workingBefore);
+		expect(room.guest.state?.isStreaming).toBe(true);
+
+		const answer = assistantMessage("answer");
+		const responseEntry = {
+			type: "message",
+			id: "host-answer",
+			parentId: promptId,
+			timestamp: new Date().toISOString(),
+			message: answer,
+		} as Extract<CollabFrame, { t: "entry" }>["entry"];
+		room.send({ t: "entry", entry: responseEntry });
+		await room.barrier();
+		room.send({ t: "state", state: { ...welcomeState, isStreaming: false } });
+		await room.barrier();
+
+		expect(sessionManager.getBranch().map(entry => entry.id)).toEqual([promptId, responseEntry.id]);
+		expect(harness.agentMessages).toEqual([prompt, answer]);
+		expect(room.guest.state?.isStreaming).toBe(false);
+	});
+
+	it("surfaces rewind errors without changing the draft", async () => {
+		const harness = await branchRoom();
+		const { room } = harness;
+		room.guest.rewind("known-entry");
+		await room.nextReceived("rewind");
+		room.send({ t: "rewind-result", reqId: 1, error: "selected prompt unavailable" });
+		await room.barrier();
+		expect(harness.drafts).toEqual([]);
+		expect(harness.errors()).toContain("Collab rewind failed: selected prompt unavailable");
+	});
+
+	it("requests a fresh snapshot when the host leaf is missing from the replica", async () => {
+		const harness = await branchRoom();
+		const { room, sessionManager } = harness;
+		room.send({ t: "leaf", leafId: "not-held" });
+		await room.barrier();
+		await room.nextReceived("hello");
+		await room.nextReceived("hello");
+		await room.barrier();
+		expect(harness.helloCount()).toBe(2);
+		expect(sessionManager.getLeafId()).toBeNull();
+		expect(harness.errors()).toEqual([]);
+	});
+
+	it("does not send rewind when the host has not advertised support", async () => {
+		const harness = await branchRoom({ rewind: false });
+		const { room } = harness;
+		expect(room.guest.canRewind).toBe(false);
+		room.guest.rewind("known-entry");
+		expect(harness.statuses).toContain("This collab host does not support rewind");
+		expect(room.received.some(frame => frame.t === "rewind")).toBe(false);
+		expect(harness.drafts).toEqual([]);
+	});
+});

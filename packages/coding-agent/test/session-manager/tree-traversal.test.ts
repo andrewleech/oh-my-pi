@@ -1,6 +1,29 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { assistantMsg, userMsg } from "../utilities";
+import { TempDir } from "@oh-my-pi/pi-utils";
+function userMsg(text: string) {
+	return { role: "user" as const, content: text, timestamp: Date.now() };
+}
+
+function assistantMsg(text: string) {
+	return {
+		role: "assistant" as const,
+		content: [{ type: "text" as const, text }],
+		api: "anthropic-messages" as const,
+		provider: "anthropic",
+		model: "test",
+		usage: {
+			input: 1,
+			output: 1,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 2,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop" as const,
+		timestamp: Date.now(),
+	};
+}
 
 /** Appends alternating user/assistant messages; returns their ids. */
 function appendAlternating(session: SessionManager, ...texts: string[]): string[] {
@@ -32,6 +55,24 @@ describe("SessionManager append and tree traversal", () => {
 		expect(session.getBranch(id2).map(e => e.id)).toEqual([id1, id2]);
 		expect(session.getEntry(id1)).toMatchObject({ type: "message", message: { content: "first" } });
 		expect(session.getEntry(id2)).toMatchObject({ type: "message", message: { content: [{ text: "second" }] } });
+	});
+
+	it("reports every leaf move to the collab tap, and none for an off-branch append", () => {
+		const session = SessionManager.inMemory();
+		let leafChanges = 0;
+		session.onLeafChanged = () => leafChanges++;
+
+		const id1 = session.appendMessage(userMsg("1"));
+		session.appendMessage(assistantMsg("2"));
+		session.appendThinkingLevelChange("high");
+		expect(leafChanges).toBe(3);
+
+		session.branch(id1);
+		expect(leafChanges).toBe(4);
+		session.appendMessageToBranch(userMsg("inactive"), null);
+		expect(leafChanges).toBe(4);
+		session.resetLeaf();
+		expect(leafChanges).toBe(5);
 	});
 
 	it("appendCompaction integrates into tree", () => {
@@ -137,5 +178,129 @@ describe("createBranchedSession", () => {
 		expect(session.titleSource).toBe("user");
 		expect(await session.setSessionName("automatic", "auto")).toBe(false);
 		expect(session.getSessionName()).toBe("new-ds");
+	});
+});
+
+function toolCallBatch(ids: string[]) {
+	const base = assistantMsg("calling tools");
+	return {
+		...base,
+		content: ids.map(id => ({ type: "toolCall" as const, id, name: "read", arguments: {} })),
+		stopReason: "toolUse" as const,
+	};
+}
+
+function toolResultMsg(toolCallId: string) {
+	return {
+		role: "toolResult" as const,
+		toolCallId,
+		toolName: "read",
+		content: [{ type: "text" as const, text: "ok" }],
+		isError: false,
+		timestamp: Date.now(),
+	};
+}
+
+describe("resolveCutLeaf", () => {
+	it("returns the entry itself outside a tool-call batch", () => {
+		const session = SessionManager.inMemory();
+		const user = session.appendMessage(userMsg("question"));
+		const reply = session.appendMessage(assistantMsg("answer"));
+		expect(session.resolveCutLeaf(user)).toBe(user);
+		expect(session.resolveCutLeaf(reply)).toBe(reply);
+	});
+
+	it("extends a cut at a tool-call assistant over its recorded results", () => {
+		const session = SessionManager.inMemory();
+		session.appendMessage(userMsg("question"));
+		const batch = session.appendMessage(toolCallBatch(["a", "b"]));
+		const resultA = session.appendMessage(toolResultMsg("a"));
+		const resultB = session.appendMessage(toolResultMsg("b"));
+		session.appendMessage(assistantMsg("done"));
+		expect(session.resolveCutLeaf(batch)).toBe(resultB);
+		expect(session.resolveCutLeaf(resultA)).toBe(resultB);
+		expect(session.resolveCutLeaf(resultB)).toBe(resultB);
+	});
+
+	it("keeps a batch whose results were never recorded as is", () => {
+		const session = SessionManager.inMemory();
+		const batch = session.appendMessage(toolCallBatch(["a"]));
+		expect(session.resolveCutLeaf(batch)).toBe(batch);
+	});
+
+	it("forks a persisted session through the batch's tool results", async () => {
+		const tempDir = TempDir.createSync("@omp-fork-batch-");
+		const source = SessionManager.create(tempDir.path(), tempDir.path());
+		let forked: SessionManager | undefined;
+		try {
+			const user = source.appendMessage(userMsg("question"));
+			const batch = source.appendMessage(toolCallBatch(["a", "b"]));
+			const resultA = source.appendMessage(toolResultMsg("a"));
+			const resultB = source.appendMessage(toolResultMsg("b"));
+			source.appendMessage(assistantMsg("done"));
+			const file = await source.createForkedBranchSessionFile(batch);
+			forked = await SessionManager.open(file, undefined, undefined, { suppressBreadcrumb: true });
+			expect(forked.getBranch().map(entry => entry.id)).toEqual([user, batch, resultA, resultB]);
+		} finally {
+			await forked?.close();
+			await source.close();
+			tempDir.removeSync();
+		}
+	});
+});
+
+describe("createForkedBranchSessionFile", () => {
+	it("writes a selected branch without changing the source and copies artifacts", async () => {
+		const tempDir = TempDir.createSync("@omp-branched-session-file-");
+		const source = SessionManager.create(tempDir.path(), tempDir.path());
+		let branched: SessionManager | undefined;
+		try {
+			const rootId = source.appendMessage(userMsg("root"));
+			const selectedId = source.appendMessage(assistantMsg("selected"));
+			const inactiveId = source.appendMessage(userMsg("inactive continuation"));
+			source.branch(selectedId);
+			const activeLeafId = source.appendMessage(userMsg("active leaf"));
+			const artifactId = await source.saveArtifact("artifact body", "read");
+			if (!artifactId) throw new Error("Expected a persisted artifact");
+
+			const sourceFile = source.getSessionFile();
+			await expect(source.createForkedBranchSessionFile(inactiveId)).rejects.toThrow("not on the active branch");
+			const destinationFile = await source.createForkedBranchSessionFile(selectedId, { copyArtifacts: true });
+
+			expect(destinationFile).toBeDefined();
+			expect(destinationFile).not.toBe(sourceFile);
+			expect(source.getSessionFile()).toBe(sourceFile);
+			expect(source.getLeafId()).toBe(activeLeafId);
+			expect(source.getBranch().map(entry => entry.id)).toEqual([rootId, selectedId, activeLeafId]);
+			expect(source.getEntries().map(entry => entry.id)).toEqual([rootId, selectedId, inactiveId, activeLeafId]);
+
+			branched = await SessionManager.open(destinationFile, undefined, undefined, { suppressBreadcrumb: true });
+			expect(branched.getBranch().map(entry => entry.id)).toEqual([rootId, selectedId]);
+			expect(branched.getHeader()?.parentSession).toBe(sourceFile);
+			expect(await Bun.file(`${destinationFile!.slice(0, -6)}/${artifactId}.read.log`).text()).toBe("artifact body");
+		} finally {
+			await branched?.close();
+			await source.close();
+			tempDir.removeSync();
+		}
+	});
+
+	it("rejects non-persistent sessions and unknown entries", async () => {
+		const session = SessionManager.inMemory();
+		const entryId = session.appendMessage(userMsg("in memory"));
+		await expect(session.createForkedBranchSessionFile(entryId)).rejects.toThrow("non-persistent");
+		await expect(session.createForkedBranchSessionFile("missing")).rejects.toThrow("Entry missing not found");
+		await session.close();
+
+		const tempDir = TempDir.createSync("@omp-branched-session-invalid-");
+		const persistent = SessionManager.create(tempDir.path(), tempDir.path());
+		try {
+			persistent.appendMessage(userMsg("persisted"));
+			await expect(persistent.createForkedBranchSessionFile("missing")).rejects.toThrow("Entry missing not found");
+			expect(persistent.getSessionFile()).toBeDefined();
+		} finally {
+			await persistent.close();
+			tempDir.removeSync();
+		}
 	});
 });

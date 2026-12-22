@@ -80,8 +80,11 @@ export function hostContext(
 		sessionManager: {
 			getSessionId: () => snapshot.header.id,
 			getCwd: () => snapshot.header.cwd,
+			getLeafId: () => (snapshot.entries as readonly { id: string }[]).at(-1)?.id ?? null,
+			getEntry: (id: string) => (snapshot.entries as readonly { id: string }[]).find(entry => entry.id === id),
 			snapshotForReplication: () => snapshot,
 			onEntryAppended: undefined,
+			onLeafChanged: undefined,
 		},
 		session: {
 			isStreaming: false,
@@ -110,7 +113,15 @@ export function guestContext(over: object = {}): InteractiveModeContext {
 	const ctx: Record<string, unknown> = {
 		collabGuest: undefined,
 		settings: Settings.isolated(),
-		sessionManager: { getSessionFile: () => null, getSessionName: () => "local session", getCwd: () => "/local" },
+		// Leaf restoration after replica activation calls resetLeaf/getEntry/branch on the real SessionManager.
+		sessionManager: {
+			getSessionFile: () => null,
+			getSessionName: () => "local session",
+			getCwd: () => "/local",
+			getEntry: () => undefined,
+			resetLeaf: noop,
+			branch: noop,
+		},
 		session: {
 			messages: [],
 			switchSession: async () => true,

@@ -4,6 +4,7 @@ import { cfgDefaultThinkingLevel } from "./settings";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type {
+	AssistantMessage,
 	ImageContent,
 	Message,
 	MessageAttribution,
@@ -1387,6 +1388,8 @@ export class SessionManager {
 	 * in-memory (pre-blob-externalization) entry, so inline images survive.
 	 */
 	onEntryAppended?: (entry: SessionEntry) => void;
+	/** Collab replication tap: invoked after the active leaf moves (a branch switch, a clear, a reload). */
+	onLeafChanged?: () => void;
 
 	#turnBudgetTotal: number | null = null;
 	#turnBudgetHard = false;
@@ -2772,7 +2775,9 @@ export class SessionManager {
 		this.#titleUpdatedAt = timestamp;
 
 		this.#entries = [];
+		const previousLeaf = this.#index.leafId();
 		this.#index.clear();
+		this.#notifyLeafChanged(previousLeaf);
 		this.#cold = undefined;
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = false;
@@ -2810,7 +2815,25 @@ export class SessionManager {
 		this.#titleUpdatedAt = header.timestamp;
 		const repairedUsage = normalizeLoadedUsage(entries);
 		if (repairedUsage > 0) logger.warn("Loaded assistant messages with incomplete usage", { count: repairedUsage });
+		this.#rebuildIndex(entries);
+	}
+
+	/** Rebuild the index from `entries`, then select `leafId` (the replay leaf when omitted). */
+	#rebuildIndex(entries: SessionEntry[], leafId?: string | null): void {
+		const previousLeaf = this.#index.leafId();
 		this.#index.rebuild(entries);
+		if (leafId !== undefined) this.#index.setLeaf(leafId);
+		this.#notifyLeafChanged(previousLeaf);
+	}
+
+	/** Tell the collab tap the active leaf moved, when it differs from `previousLeaf`. */
+	#notifyLeafChanged(previousLeaf: string | null): void {
+		if (previousLeaf === this.#index.leafId()) return;
+		try {
+			this.onLeafChanged?.();
+		} catch (err) {
+			logger.warn("collab leaf hook failed", { error: String(err) });
+		}
 	}
 
 	#freshEntryFields(): { id: string; parentId: string | null; timestamp: string; runtime: RuntimeIdentity } {
@@ -2823,7 +2846,9 @@ export class SessionManager {
 	}
 
 	#setLeaf(id: string | null): void {
+		const previousLeaf = this.#index.leafId();
 		this.#index.setLeaf(id);
+		this.#notifyLeafChanged(previousLeaf);
 		const batch = this.#atomicEntryBatch;
 		if (batch && !batch.collecting) {
 			batch.externalLeafChanged = true;
@@ -2840,8 +2865,10 @@ export class SessionManager {
 		if (entry.type === "message" && entry.message.role === "assistant" && normalizeAssistantUsage(entry.message)) {
 			logger.warn("Assistant message recorded with incomplete usage", { id: entry.id });
 		}
+		const previousLeaf = this.#index.leafId();
 		this.#entries.push(entry);
 		this.#index.insert(entry);
+		this.#notifyLeafChanged(previousLeaf);
 		const batch = this.#atomicEntryBatch;
 		if (batch?.collecting) batch.entryIds.add(entry.id);
 		if (batch && !batch.collecting) {
@@ -2873,8 +2900,10 @@ export class SessionManager {
 		}
 		const restoredLeaf = retainedAncestor(batch.externalLeafChanged ? batch.externalLeafId : batch.preBatchLeafId);
 		this.#entries = retained;
-		this.#index.rebuild(retained);
-		this.#index.setLeaf(restoredLeaf && this.#index.has(restoredLeaf) ? restoredLeaf : null);
+		this.#rebuildIndex(
+			retained,
+			restoredLeaf && retained.some(entry => entry.id === restoredLeaf) ? restoredLeaf : null,
+		);
 	}
 
 	#draftPath(): string | null {
@@ -4127,7 +4156,9 @@ export class SessionManager {
 	releaseRetainedEntries(): void {
 		this.seal();
 		this.#entries = [];
+		const previousLeaf = this.#index.leafId();
 		this.#index.clear();
+		this.#notifyLeafChanged(previousLeaf);
 		this.#cold = undefined;
 		this.#unsavedWaitingEntry = undefined;
 		this.#landedRewrite = undefined;
@@ -4593,8 +4624,10 @@ export class SessionManager {
 		};
 		if (previousTitle) entry.previousTitle = previousTitle;
 		if (trigger) entry.trigger = trigger;
+		const previousLeaf = this.#index.leafId();
 		this.#entries.push(entry);
 		this.#index.insert(entry);
+		this.#notifyLeafChanged(previousLeaf);
 		this.#notifyEntryAppended(entry);
 		await this.#persistTitleChangeEntry(entry, { title, source, updatedAt: timestamp });
 		// Keep the recent-sessions title index current so welcome-screen lookups
@@ -5393,7 +5426,7 @@ export class SessionManager {
 				else leafId = child.id;
 			}
 			this.#entries = this.#entries.filter(candidate => candidate.id !== entryId);
-			this.#index.rebuild(this.#entries);
+			this.#rebuildIndex(this.#entries);
 			if (entry.type === "message" && entry.message.role === "assistant") {
 				const { api, provider, model, usage, stopReason, errorMessage } = entry.message;
 				// Off-branch like late usage: totals count every entry, and the kept
@@ -5540,7 +5573,7 @@ export class SessionManager {
 		this.#titleSource = header.titleSource;
 		this.#titleUpdatedAt = timestamp;
 		this.#hasTitleSlot = true;
-		this.#index.rebuild(this.#entries);
+		this.#rebuildIndex(this.#entries);
 		if (options?.subagentTree) header.forkBaseline = this.#forkBaseline(options.subagentTree);
 		this.#artifactManager = null;
 		this.#artifactManagerLocalRoot = null;
@@ -5564,6 +5597,99 @@ export class SessionManager {
 		this.#rewriteSynchronously();
 		this.#rememberBreadcrumb(this.#cwd, newSessionFile);
 		return newSessionFile;
+	}
+
+	/**
+	 * Extend `entryId` through its tool-call batch's tool results on the selected branch, never
+	 * beyond the active leaf (an entry fork, a navigation onto a non-user entry, a forked-branch
+	 * session file). Off that branch no answer is authoritative: follow the newest recorded result
+	 * rather than replay answered calls as unanswered. Bookkeeping entries are kept
+	 * only when a later matching result follows them.
+	 */
+	resolveCutLeaf(entryId: string): string {
+		// Context-reset entries end a tool-call batch's cut resolution.
+		const isBatchBoundary = (entry: SessionEntry): boolean =>
+			entry.type === "reset_boundary" || entry.type === "compaction" || entry.type === "branch_summary";
+		const answered = new Set<string>();
+		let batch: AssistantMessage | undefined;
+		const path = this.getBranch(entryId);
+		for (let index = path.length - 1; index >= 0; index--) {
+			const entry = path[index];
+			if (isBatchBoundary(entry)) break;
+			if (entry.type !== "message") continue;
+			if (entry.message.role === "toolResult") {
+				answered.add(entry.message.toolCallId);
+				continue;
+			}
+			if (entry.message.role === "assistant") batch = entry.message;
+			break;
+		}
+		const pending = new Set<string>();
+		for (const block of batch?.content ?? []) {
+			if (block.type === "toolCall" && !answered.has(block.id)) pending.add(block.id);
+		}
+
+		if (pending.size === 0) return entryId;
+		const active = this.getBranchView();
+		const onActivePath = active[path.length - 1]?.id === entryId;
+		let index = path.length;
+		let leafId = entryId;
+		let cursor = entryId;
+		while (pending.size > 0) {
+			// The active path, including its leaf, is authoritative: never pick a sibling
+			// answer there. Off it, the newest result beats replaying calls as unanswered.
+			let next: SessionEntry | undefined;
+			if (onActivePath) next = active[index++];
+			else {
+				const children = this.getChildren(cursor);
+				next =
+					children.findLast(
+						child =>
+							child.type === "message" &&
+							child.message.role === "toolResult" &&
+							pending.has(child.message.toolCallId),
+					) ?? (children.length === 1 ? children[0] : undefined);
+			}
+			if (!next) break;
+			if (next.type === "message") {
+				if (next.message.role !== "toolResult" || !pending.delete(next.message.toolCallId)) break;
+				leafId = next.id;
+			} else if (isBatchBoundary(next)) break;
+			cursor = next.id;
+		}
+		return leafId;
+	}
+
+	/**
+	 * Persist the active-branch path through `entryId` in a separate session
+	 * without changing this manager's identity, active branch, writer, or breadcrumb.
+	 * The cut is extended through the tool results of the tool-call batch it sits in
+	 * (see {@link resolveCutLeaf}).
+	 */
+	async createForkedBranchSessionFile(entryId: string, options?: { copyArtifacts?: boolean }): Promise<string> {
+		if (!this.#index.has(entryId)) throw new Error(`Entry ${entryId} not found`);
+		const activeBranch = this.getBranch();
+		if (!activeBranch.some(entry => entry.id === entryId)) {
+			throw new Error(`Entry ${entryId} is not on the active branch`);
+		}
+		const leafId = this.resolveCutLeaf(entryId);
+		if (!activeBranch.some(entry => entry.id === leafId)) {
+			throw new Error(`Entry ${leafId} is not on the active branch`);
+		}
+		if (!this.#persist || !this.#sessionFile) {
+			throw new Error("Cannot create a forked branch from a non-persistent session");
+		}
+
+		const clone = this.cloneCurrentSession();
+		try {
+			const sessionFile = clone.createBranchedSession(leafId, options);
+			if (!sessionFile) throw new Error("Could not persist the forked branch session");
+			await clone.close();
+			return sessionFile;
+		} catch (error) {
+			await clone.close().catch(() => undefined);
+			throw error;
+		}
 	}
 
 	/** Resolve the canonical default session directory for a cwd. */

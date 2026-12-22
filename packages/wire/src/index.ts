@@ -162,6 +162,8 @@ export interface CustomMessageEntry extends EntryBase {
 	content: string | (TextContent | ImageContent)[];
 	details?: unknown;
 	display: boolean;
+	/** Identifies user-authored skill prompts without exposing runtime message types. */
+	attribution?: "user" | "agent";
 }
 
 /** Bookkeeping in raw subagent transcripts; not broadcast as live collab entries. */
@@ -489,7 +491,9 @@ export type GuestFrame =
 			file?: TranscriptFileIdentity;
 	  }
 	| { t: "fetch-history"; reqId: number; before: string; maxBytes?: number }
-	| { t: "fetch-value"; reqId: number; entryId: string; path: (string | number)[]; hash: string; offset: number };
+	| { t: "fetch-value"; reqId: number; entryId: string; path: (string | number)[]; hash: string; offset: number }
+	| { t: "rewind"; reqId: number; entryId: string }
+	| { t: "fork"; reqId: number; entryId: string; name: string };
 
 export interface TailSnapshotRequest {
 	mode: "tail";
@@ -527,6 +531,10 @@ export type HostFrame =
 			 * and `fetch-value` are available.
 			 */
 			history?: HistoryWindow;
+			/** Host leaf within the entries sent to this guest. */
+			leafId?: string | null;
+			/** Guest tree navigation is available on writable links. */
+			rewind?: true;
 	  }
 	/**
 	 * Targeted snapshot fragment delivered after `welcome`. Hosts split the
@@ -557,6 +565,17 @@ export type HostFrame =
 	| { t: "command-result"; reqId: number; output?: string; error?: string }
 	| { t: "ui-request"; request: CollabUiRequest }
 	| { t: "ui-request-end"; reqId: number }
+	/** A host-side move to a different active branch. */
+	| { t: "leaf"; leafId: string | null }
+	| {
+			t: "rewind-result";
+			reqId: number;
+			draft?: string;
+			images?: ImageContent[];
+			replaceDraft?: boolean;
+			error?: string;
+	  }
+	| { t: "fork-result"; reqId: number; error?: string }
 	/**
 	 * Targeted reply to fetch-transcript; `text` is decoded JSONL from `fromByte`, `newSize` the next offset base.
 	 * `file`: the identity of the file read, absent on an error or a start-over.
