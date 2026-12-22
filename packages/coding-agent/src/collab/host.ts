@@ -1146,7 +1146,9 @@ export class CollabHost {
 		// transport drains.
 		const snapshot = tail ?? this.#ctx.sessionManager.snapshotForReplication();
 		const snapshotEntries = this.#serializeSnapshotEntries(
-			snapshot.entries.filter(isWireSessionEntry).map(entry => linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id))),
+			snapshot.entries
+				.filter(isWireSessionEntry)
+				.map(entry => linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id))),
 		);
 		const state = this.#buildState();
 		const welcome = encodeFrame({
@@ -1273,7 +1275,8 @@ export class CollabHost {
 			}
 			json.push(text);
 		}
-		if (stripImages) logger.info("collab welcome exceeded size threshold; replaced images with placeholders", { stripped });
+		if (stripImages)
+			logger.info("collab welcome exceeded size threshold; replaced images with placeholders", { stripped });
 		return { json, bytes };
 	}
 
@@ -1380,7 +1383,14 @@ export class CollabHost {
 		const startId = start < end ? (path[start]?.id ?? null) : null;
 		const hasEarlier = start > 0;
 		peer.paging = true;
-		if (!socket.sendBatch(this.#historyFrames(reqId, serialized, startId, hasEarlier, peer), fromPeer, retainedBytes, false)) {
+		if (
+			!socket.sendBatch(
+				this.#historyFrames(reqId, serialized, startId, hasEarlier, peer),
+				fromPeer,
+				retainedBytes,
+				false,
+			)
+		) {
 			peer.paging = false;
 			fail("busy");
 		}

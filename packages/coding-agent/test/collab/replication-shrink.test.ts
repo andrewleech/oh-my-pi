@@ -21,7 +21,6 @@ import {
 	replicationByteLength,
 	serializeReplicatedEntry,
 	serializeReplicatedEvent,
-
 } from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";

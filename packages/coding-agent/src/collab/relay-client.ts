@@ -284,7 +284,12 @@ export class CollabSocket {
 	 * @param retainedBytes bytes {@link frames} keeps reachable until it drains; the batch's charge.
 	 * @returns whether the batch was admitted.
 	 */
-	sendBatch(frames: Iterable<CollabFrame | EncodedFrame>, targetPeer: number, retainedBytes: number, supersede = true): boolean {
+	sendBatch(
+		frames: Iterable<CollabFrame | EncodedFrame>,
+		targetPeer: number,
+		retainedBytes: number,
+		supersede = true,
+	): boolean {
 		if (this.#closed) return false;
 		return this.#enqueueSend({
 			frames: frames[Symbol.iterator](),
