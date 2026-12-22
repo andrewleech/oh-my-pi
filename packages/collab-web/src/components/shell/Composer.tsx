@@ -8,6 +8,7 @@ import { parseCollabLink } from "../../lib/link";
 import { canDecodeImage, decidePromptSend, prepareImageFiles } from "../../lib/prompt-images";
 import { AskOptions } from "./AskOptions";
 import { CommandResultPanel, CommandSuggestionList } from "./CommandUi";
+import { htmlClipboardToMarkdown } from "./html-to-markdown";
 import {
 	mergePromptHistory,
 	navigatePromptHistory,
@@ -70,6 +71,14 @@ function autosize(el: HTMLTextAreaElement | null): void {
 export function shouldSubmitOnEnter(e: KeyboardEvent<HTMLTextAreaElement>, composing: boolean): boolean {
 	if (e.key !== "Enter" || e.shiftKey) return false;
 	return !(e.nativeEvent.isComposing || composing);
+}
+
+/**
+ * True for the paste-as-plain-text shortcut (Ctrl/Cmd+Shift+V). The paste event does not say
+ * whether plain paste was requested, so the keydown is tracked to leave that paste to the browser.
+ */
+export function isPlainPasteShortcut(e: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "shiftKey">): boolean {
+	return e.shiftKey && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v";
 }
 
 /**
@@ -254,6 +263,7 @@ export const Composer = memo(function Composer({
 	);
 	const historyCursor = useRef<PromptHistoryCursor>({ index: -1, draft: "" });
 	const touchStart = useRef<{ x: number; y: number } | null>(null);
+	const plainPasteRef = useRef(false);
 	const live = phase === "live";
 	const commandRunning = command?.status === "running";
 	const canPrompt = live && !readOnly;
@@ -487,6 +497,7 @@ export const Composer = memo(function Composer({
 	};
 
 	const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>): void => {
+		plainPasteRef.current = isPlainPasteShortcut(e);
 		const composing = e.nativeEvent.isComposing || composingRef.current;
 		if (listOpen && !composing) {
 			const suggestion = suggestions[active]!;
@@ -557,12 +568,32 @@ export const Composer = memo(function Composer({
 		}
 	};
 
+	/** Pasted images attach; pasted rich text (`text/html`) is inserted as Markdown; everything else pastes natively. */
 	const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>): void => {
-		if (!canAttach) return;
+		const plainRequested = plainPasteRef.current;
+		plainPasteRef.current = false;
 		const files = pastedFiles(e.clipboardData);
-		if (files.length === 0) return;
+		if (files.length > 0) {
+			if (!canAttach) return;
+			e.preventDefault();
+			void addFiles(files);
+			return;
+		}
+		if (plainRequested) return;
+		const { clipboardData, currentTarget } = e;
+		const html = clipboardData.getData("text/html");
+		if (html.length === 0) return;
+		const markdown = htmlClipboardToMarkdown({
+			html,
+			plain: clipboardData.getData("text/plain"),
+			types: Array.from(clipboardData.types),
+		});
+		if (markdown === null) return;
 		e.preventDefault();
-		void addFiles(files);
+		// execCommand keeps the native undo stack and fires the input event that drives onChange.
+		if (document.execCommand("insertText", false, markdown)) return;
+		currentTarget.setRangeText(markdown, currentTarget.selectionStart, currentTarget.selectionEnd, "end");
+		onTextChange(currentTarget.value);
 	};
 
 	// A file drag is always claimed, so a drop while attaching is unavailable never
@@ -687,6 +718,9 @@ export const Composer = memo(function Composer({
 						value={text}
 						onChange={e => onTextChange(e.target.value)}
 						onKeyDown={onKeyDown}
+						onKeyUp={() => {
+							plainPasteRef.current = false;
+						}}
 						onPaste={onPaste}
 						onTouchStart={onTouchStart}
 						onTouchMove={onTouchMove}

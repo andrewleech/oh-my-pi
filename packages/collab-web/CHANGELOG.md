@@ -31,6 +31,7 @@
 ### Fixed
 
 - Hid the host's collab join notice in the web guest.
+- Pasting rich text (web pages, Google Docs, Word, spreadsheets) into the prompt box inserts Markdown instead of flattened text; Ctrl/Cmd+Shift+V still pastes plain text
 
 ## [19.5.1] - 2026-12-11
 
