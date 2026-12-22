@@ -164,7 +164,10 @@ describe("promptMenuActions", () => {
 
 	it("keeps the no-op rewind hidden and offers nothing without copy", () => {
 		expect(
-			promptMenuActions({ ...target, canRewind: false }, { rewindEnabled: true, forkEnabled: true, copyEnabled: false }),
+			promptMenuActions(
+				{ ...target, canRewind: false },
+				{ rewindEnabled: true, forkEnabled: true, copyEnabled: false },
+			),
 		).toEqual({
 			rewind: false,
 			fork: true,
