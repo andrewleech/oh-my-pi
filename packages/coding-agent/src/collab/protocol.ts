@@ -123,7 +123,15 @@ export type CollabFrame =
 			error?: string;
 	  }
 	| { t: "fork-result"; reqId: number; error?: string }
-	| { t: "history"; reqId: number; entries: SessionEntry[]; final: boolean; startId?: string | null; hasEarlier?: boolean; error?: string }
+	| {
+			t: "history";
+			reqId: number;
+			entries: SessionEntry[];
+			final: boolean;
+			startId?: string | null;
+			hasEarlier?: boolean;
+			error?: string;
+	  }
 	| { t: "value"; reqId: number; offset: number; data: string; total: number; final: boolean; error?: string }
 	| { t: "bye"; reason: string }
 	/** `resync`: the host no longer counts this guest as joined; the guest should send `hello` again. */
