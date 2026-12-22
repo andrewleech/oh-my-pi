@@ -40,6 +40,9 @@
 ### Added
 
 - Collab hosts accept a Snapcompact-from-here request from a writable guest, archiving the selected prompt through the active leaf while earlier messages leave the model context
+### Added
+
+- Added `ctx.models.roles()` and `ctx.models.setRole()` for extension access to role metadata, eligible models, validated assignments, and resets. Role edits follow `modelRoleStorage`, including session-only storage and sessions on a model preset.
 
 ## [19.8.8] - 2026-12-21
 

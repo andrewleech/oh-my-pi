@@ -16,4 +16,6 @@ export * from "./runner";
 export * from "./search-select";
 // Type guards
 export * from "./types";
+export { ModelRoleApiError } from "./model-role-api";
+export type { ModelRoleApiErrorCode } from "./model-role-api";
 export * from "./wrapper";
