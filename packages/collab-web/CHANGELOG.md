@@ -6,9 +6,14 @@
 
 - Added tail-first joining: the web guest loads the latest turns first, earlier messages as you scroll up, and trimmed images, tool output and entries in full when you tap them ([#9469](https://github.com/can1357/oh-my-pi/issues/9469), [#9328](https://github.com/can1357/oh-my-pi/issues/9328), [#11859](https://github.com/can1357/oh-my-pi/issues/11859), [#13389](https://github.com/can1357/oh-my-pi/pull/13389) by [@andrewleech](https://github.com/andrewleech)).
 
+### Changed
+
+- Collab guests speak protocol version 4 and say hello again as version 3 when an older host refuses the join.
+
 ### Fixed
 
 - Collab web guests now render only the host's active session branch and follow later leaf changes
+- A live replica whose resync snapshot stops arriving says hello again instead of ending the session.
 
 ## [19.5.1] - 2026-12-11
 
