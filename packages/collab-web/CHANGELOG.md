@@ -13,6 +13,8 @@
 ### Fixed
 
 - A live replica whose resync snapshot stops arriving says hello again instead of ending the session.
+- Writable guests can use slash command autocomplete and see command results from the host.
+- Added image attachments to the browser guest prompt: paste, drop or pick images, which are downscaled and re-encoded to fit the relay frame before sending.
 
 ## [19.5.1] - 2026-12-11
 

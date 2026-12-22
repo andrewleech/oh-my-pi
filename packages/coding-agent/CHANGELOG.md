@@ -22,6 +22,9 @@
 - A guest's new welcome replaces only the snapshot still queued for it, so refused prompts and transcript or history replies queued for that guest survive a resync, and a welcome and its replayed host questions precede later frames, including a question's end.
 - A Collab guest that runs out of automatic rejoins before its replica finished loading returns to its local session instead of sitting on a half-loaded replica.
 - Fixed tail-first Collab snapshots and history pages losing earlier transcript entries when a non-replicated record separates visible entries; they now preserve the nearest replicated parent.
+### Added
+
+- Writable collab guests can run supported slash commands on the host and receive their text output.
 
 ## [19.8.8] - 2026-12-21
 
