@@ -138,7 +138,6 @@ function makeHostContext(): { ctx: InteractiveModeContext; state: HostState } {
 			setCollabStatus: (status: unknown) => {
 				if (status === null) state.tornDown.resolve();
 			},
-			refresh: () => {},
 		},
 		showStatus: (message: string) => state.showStatus.push(message),
 	});

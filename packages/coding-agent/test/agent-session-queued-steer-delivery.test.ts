@@ -450,7 +450,6 @@ describe("AgentSession queued steer delivery", () => {
 				label: "Pause",
 				description: "Wait for the queued steer",
 				parameters: schema,
-				concurrency: "exclusive",
 				interruptible: false,
 				async execute(_id, params) {
 					started.resolve();
