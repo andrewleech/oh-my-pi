@@ -201,13 +201,13 @@ function toolResultMsg(toolCallId: string) {
 	};
 }
 
-describe("resolveForkLeaf", () => {
+describe("resolveCutLeaf", () => {
 	it("returns the entry itself outside a tool-call batch", () => {
 		const session = SessionManager.inMemory();
 		const user = session.appendMessage(userMsg("question"));
 		const reply = session.appendMessage(assistantMsg("answer"));
-		expect(session.resolveForkLeaf(user)).toBe(user);
-		expect(session.resolveForkLeaf(reply)).toBe(reply);
+		expect(session.resolveCutLeaf(user)).toBe(user);
+		expect(session.resolveCutLeaf(reply)).toBe(reply);
 	});
 
 	it("extends a cut at a tool-call assistant over its recorded results", () => {
@@ -217,15 +217,15 @@ describe("resolveForkLeaf", () => {
 		const resultA = session.appendMessage(toolResultMsg("a"));
 		const resultB = session.appendMessage(toolResultMsg("b"));
 		session.appendMessage(assistantMsg("done"));
-		expect(session.resolveForkLeaf(batch)).toBe(resultB);
-		expect(session.resolveForkLeaf(resultA)).toBe(resultB);
-		expect(session.resolveForkLeaf(resultB)).toBe(resultB);
+		expect(session.resolveCutLeaf(batch)).toBe(resultB);
+		expect(session.resolveCutLeaf(resultA)).toBe(resultB);
+		expect(session.resolveCutLeaf(resultB)).toBe(resultB);
 	});
 
 	it("keeps a batch whose results were never recorded as is", () => {
 		const session = SessionManager.inMemory();
 		const batch = session.appendMessage(toolCallBatch(["a"]));
-		expect(session.resolveForkLeaf(batch)).toBe(batch);
+		expect(session.resolveCutLeaf(batch)).toBe(batch);
 	});
 
 	it("forks a persisted session through the batch's tool results", async () => {
