@@ -360,8 +360,7 @@ it("includes prompt images in the wire frame and omits an empty list", () => {
 });
 
 describe("GuestClient tail-first sessions", () => {
-	const turn = (n: number): SessionEntry =>
-		message(`t${n}`, { role: "user", content: `Turn ${n}`, timestamp: n });
+	const turn = (n: number): SessionEntry => message(`t${n}`, { role: "user", content: `Turn ${n}`, timestamp: n });
 	const snapshotChunk = (entries: SessionEntry[]): HostFrame => ({ t: "snapshot-chunk", entries, final: true });
 
 	function tailWelcome(entryCount: number, startId: string | null, hasEarlier: boolean): HostFrame {
