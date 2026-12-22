@@ -4,6 +4,7 @@ import type { ClipboardEvent, DragEvent, KeyboardEvent, ReactNode, RefObject, To
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ConnectionPhase, GuestClient, GuestSnapshot } from "../../lib/client";
 import { type CommandSuggestion, commandSuggestions, matchCommand } from "../../lib/commands";
+import { createGuestSideRequestSource, useCollabGuestEmbed } from "../../lib/guest-embed";
 import { parseCollabLink } from "../../lib/link";
 import { canDecodeImage, decidePromptSend, prepareImageFiles } from "../../lib/prompt-images";
 import { AskOptions } from "./AskOptions";
@@ -39,6 +40,8 @@ export interface ComposerProps {
 	commands: GuestSnapshot["commands"];
 	command: GuestSnapshot["command"];
 	rewindDraft?: { id: number; text?: string; images?: ImageContent[] };
+	/** Called after a side request started through `window.ompCollabGuest`. */
+	onSideRequestStarted?(agentId: string): void;
 }
 
 /** Textarea metrics: line-height 20px + 8px vertical padding × 2 (kept in sync with shell.css). */
@@ -227,8 +230,15 @@ export const Composer = memo(function Composer({
 	commands,
 	command,
 	rewindDraft,
+	onSideRequestStarted,
 }: ComposerProps): ReactNode {
-	const [text, setText] = useState("");
+	const [text, setTextState] = useState("");
+	// Read by the embed API, which must see keystrokes before React re-renders.
+	const textRef = useRef("");
+	const setText = useCallback((value: string): void => {
+		textRef.current = value;
+		setTextState(value);
+	}, []);
 	const [highlight, setHighlight] = useState<number | null>(null);
 	const [dismissedAt, setDismissedAt] = useState<string | null>(null);
 	const [attachments, setAttachments] = useState<readonly Attachment[]>([]);
@@ -264,6 +274,26 @@ export const Composer = memo(function Composer({
 	const historyCursor = useRef<PromptHistoryCursor>({ index: -1, draft: "" });
 	const touchStart = useRef<{ x: number; y: number } | null>(null);
 	const plainPasteRef = useRef(false);
+	const startedRef = useRef(onSideRequestStarted);
+	startedRef.current = onSideRequestStarted;
+	// Refreshed below once the attachments are known; the embed API reads it on demand.
+	const hasImagesRef = useRef(false);
+
+	const sideSource = useMemo(
+		() =>
+			createGuestSideRequestSource(client, {
+				read: () => textRef.current,
+				clear: () => {
+					setText("");
+					historyCursor.current = { index: -1, draft: "" };
+					if (roomId) void clearPromptDraft(roomId).catch(() => {});
+				},
+				hasImages: () => hasImagesRef.current,
+				onStarted: agentId => startedRef.current?.(agentId),
+			}),
+		[client, roomId, setText],
+	);
+	useCollabGuestEmbed(sideSource);
 	const live = phase === "live";
 	const commandRunning = command?.status === "running";
 	const canPrompt = live && !readOnly;
@@ -273,6 +303,7 @@ export const Composer = memo(function Composer({
 	const trimmed = text.trim();
 	const hasText = trimmed.length > 0;
 	const hasImages = attachments.length > 0 || rewindImages.length > 0;
+	hasImagesRef.current = hasImages;
 	const matched = !hasImages && commands ? matchCommand(commands, trimmed) : undefined;
 	const canSend =
 		canPrompt &&

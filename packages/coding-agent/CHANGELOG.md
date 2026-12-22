@@ -49,6 +49,14 @@
 ### Fixed
 
 - Collab guest prompts retain user attribution and apply configured magic keywords. Auto-thinking classifies idle guest prompts and queued user follow-ups; queued steers retain their effort unless enabled `ultrathink` selects the highest supported level within the session ceiling ([#17870](https://github.com/can1357/oh-my-pi/pull/17870) by [@andrewleech](https://github.com/andrewleech)).
+### Added
+
+- Collab hosts start an independent subagent from a snapshot of the session when a full-control guest sends a side request, and answer only that guest with the new subagent's id or the reason it failed.
+- Side request subagents start from the persisted conversation at the request, keep the parent's tool approval mode, and send nothing to the parent.
+
+### Fixed
+
+- Fixed the Collab web guest showing no conversation and reconnecting in a loop when a subagent's transcript was large: transcript replies are now kept under the relay's 1 MiB frame limit.
 
 ## [19.8.8] - 2026-12-21
 
