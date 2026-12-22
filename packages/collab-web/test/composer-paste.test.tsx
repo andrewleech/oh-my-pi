@@ -64,7 +64,11 @@ async function mount(): Promise<{ textarea: HTMLTextAreaElement; sendDisabled: (
 		root?.render(
 			<Composer
 				client={client}
-				snapshot={{ ...client.getSnapshot(), phase: "live", readOnly: false, uiRequest: null, working: false }}
+				phase="live"
+				readOnly={false}
+				uiRequest={null}
+				working={false}
+				queuedMessageCount={0}
 			/>,
 		);
 	});
