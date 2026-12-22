@@ -6,7 +6,7 @@ import type { ConnectionPhase, GuestClient, GuestSnapshot } from "../../lib/clie
 import { type CommandSuggestion, commandSuggestions, matchCommand } from "../../lib/commands";
 import { createGuestSideRequestSource, useCollabGuestEmbed } from "../../lib/guest-embed";
 import { parseCollabLink } from "../../lib/link";
-import { canDecodeImage, decidePromptSend, prepareImageFiles } from "../../lib/prompt-images";
+import { canDecodeImage, decidePromptSend, type PrepareResult, prepareImageFiles } from "../../lib/prompt-images";
 import { AskForm } from "./AskForm";
 import { AskOptions } from "./AskOptions";
 import { CommandResultPanel, CommandSuggestionList } from "./CommandUi";
@@ -57,6 +57,17 @@ function mergeStoredHistory(
 	const byId = new Map(current.map(item => [item.id, item]));
 	for (const item of incoming) byId.set(item.id, item);
 	return [...byId.values()].sort((a, b) => a.createdAt - b.createdAt);
+}
+
+/**
+ * Image preparer for `decidePromptSend` that prepends the images restored by a rewind to the newly
+ * attached ones, so the prompt size check covers the combined prompt.
+ */
+function prepareWithRestored(restored: readonly ImageContent[]): (files: readonly File[]) => Promise<PrepareResult> {
+	return async files => {
+		const prepared: PrepareResult = files.length > 0 ? await prepareImageFiles(files) : { ok: true, images: [] };
+		return prepared.ok ? { ok: true, images: [...restored, ...prepared.images] } : prepared;
+	};
 }
 
 function autosize(el: HTMLTextAreaElement | null): void {
@@ -320,11 +331,7 @@ export const Composer = memo(function Composer({
 				const decision = await decidePromptSend(
 					message,
 					sent.map(a => a.file),
-					async files => {
-						const prepared =
-							files.length > 0 ? await prepareImageFiles(files) : { ok: true as const, images: [] };
-						return prepared.ok ? { ok: true, images: [...restored, ...prepared.images] } : prepared;
-					},
+					prepareWithRestored(restored),
 					() => client.getSnapshot(),
 				);
 				if (!decision.ok) throw new Error(decision.notice);
@@ -479,13 +486,13 @@ export const Composer = memo(function Composer({
 		const sent = attachments;
 		const restored = rewindImages;
 		try {
-			let images: ImageContent[] | undefined = restored.length > 0 ? [...restored] : undefined;
-			if (!matched && sent.length > 0) {
+			let images: ImageContent[] | undefined;
+			if (!matched && (sent.length > 0 || restored.length > 0)) {
 				setPreparing(true);
 				const decision = await decidePromptSend(
 					trimmed,
 					sent.map(a => a.file),
-					prepareImageFiles,
+					prepareWithRestored(restored),
 					() => client.getSnapshot(),
 				);
 				if (!mounted.current) return;
@@ -494,7 +501,7 @@ export const Composer = memo(function Composer({
 					setAttachNotice(decision.notice);
 					return;
 				}
-				images = [...(images ?? []), ...decision.images];
+				images = decision.images;
 			}
 			if (hasText) {
 				const item: PromptHistoryItem = { id: crypto.randomUUID(), text: trimmed, createdAt: Date.now() };
@@ -777,24 +784,27 @@ export const Composer = memo(function Composer({
 						)}
 					</div>
 				)}
-				{rewindImages.length > 0 && (
-					<div className="sh-rewind-images" aria-label="Images restored from the selected prompt">
-						{rewindImages.map((image, index) => (
-							<div className="sh-rewind-image" key={`${index}-${image.mimeType}`}>
-								<img src={`data:${image.mimeType};base64,${image.data}`} alt={`Restored image ${index + 1}`} />
-								<button
-									type="button"
-									onClick={() => setRewindImages(current => current.filter((_, i) => i !== index))}
-									disabled={preparing}
-									aria-label={`Remove restored image ${index + 1}`}
-								>
-									×
-								</button>
-							</div>
-						))}
-					</div>
-				)}
 				<div className="sh-composer-inner">
+					{rewindImages.length > 0 && (
+						<div className="sh-rewind-images" aria-label="Images restored from the selected prompt">
+							{rewindImages.map((image, index) => (
+								<div className="sh-rewind-image" key={`${index}-${image.mimeType}`}>
+									<img
+										src={`data:${image.mimeType};base64,${image.data}`}
+										alt={`Restored image ${index + 1}`}
+									/>
+									<button
+										type="button"
+										onClick={() => setRewindImages(current => current.filter((_, i) => i !== index))}
+										disabled={preparing}
+										aria-label={`Remove restored image ${index + 1}`}
+									>
+										×
+									</button>
+								</div>
+							))}
+						</div>
+					)}
 					<textarea
 						ref={taRef}
 						className="sh-composer-input"
@@ -816,11 +826,13 @@ export const Composer = memo(function Composer({
 						placeholder={
 							readOnly
 								? "Read-only session — watching only"
-								: live
-									? commands
-										? "Prompt the host agent, or / for commands…"
-										: "Prompt the host agent…"
-									: "Waiting for the session…"
+								: !live
+									? "Waiting for the session…"
+									: attachments.length > 0
+										? "Add a message to send with the images…"
+										: commands
+											? "Prompt the host agent, or / for commands…"
+											: "Prompt the host agent…"
 						}
 						disabled={!canPrompt || savingHistory}
 						readOnly={preparing}
