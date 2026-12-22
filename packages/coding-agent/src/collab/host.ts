@@ -267,7 +267,7 @@ const TRANSCRIPT_ENTRY_TOO_LARGE_ERROR = `transcript entry exceeds transcript fe
  */
 const SNAPSHOT_CHUNK_BYTES = 512 * 1024;
 const MAX_PENDING_UI_REQUESTS = 64;
-const RESYNC_MESSAGE = "the host discarded your backlog; rejoin to resync";
+const RESYNC_MESSAGE = "the host discarded your backlog; rejoin to resync. Pending commands may have run; check before retrying";
 /**
  * Value slices one peer may have queued at once. Every reply is a lazy batch
  * holding one slot of the socket's shared 256-entry send queue, whose overflow
@@ -1414,6 +1414,7 @@ export class CollabHost {
 			tail: tail !== null,
 			values: new Map(),
 		};
+		this.#commandRuns.delete(fromPeer);
 		this.#peers.set(fromPeer, peer);
 		if (canWrite && peerCapabilities.includes("form-v2")) {
 			for (const [signal, notify] of this.#oversizeForms) {
@@ -2325,8 +2326,10 @@ export class CollabHost {
 	}
 
 	#handleRewind(reqId: number, entryId: string, fromPeer: number): void {
-		const reject = (error: string): void => this.#send({ t: "rewind-result", reqId, error }, fromPeer);
 		const peer = this.#peers.get(fromPeer);
+		const reject = (error: string): void => {
+			if (this.#peers.get(fromPeer) === peer) this.#send({ t: "rewind-result", reqId, error }, fromPeer);
+		};
 		if (!peer?.canWrite) return reject("rewind is disabled on a read-only link");
 		const unavailable = this.#unavailableWhileStarting("rewinding");
 		if (unavailable !== undefined) return reject(unavailable);
@@ -2349,6 +2352,7 @@ export class CollabHost {
 			.then(result => {
 				if (!this.#guestTrafficAllowed()) return;
 				this.#ctx.session.emitNotice("info", `${peer.name} rewound the conversation`, "collab");
+				if (this.#peers.get(fromPeer) !== peer) return;
 				this.#send(
 					{
 						t: "rewind-result",
@@ -2415,13 +2419,22 @@ export class CollabHost {
 			});
 	}
 
+	/** Send a command result, or force a resync when the peer's queue cannot take it. */
+	#sendCommandResult(frame: Extract<CollabFrame, { t: "command-result" }>, peerId: number): void {
+		const socket = this.#socket;
+		if (!socket || this.#sendSuppressed(frame) || socket.send(frame, peerId)) return;
+		if (!socket.isAdmitting(peerId)) return;
+		socket.dropPeer(peerId);
+		this.#handlePeerOverload(peerId);
+	}
+
 	/**
 	 * Run a guest slash command. Every request gets exactly one `command-result`:
 	 * refusals (starting up, read-only, a command from this peer still running,
 	 * unknown command) and failures carry `error`, success carries the output.
 	 */
 	#handleCommand(reqId: number, text: string, fromPeer: number): void {
-		const reject = (error: string): void => this.#send({ t: "command-result", reqId, error }, fromPeer);
+		const reject = (error: string): void => this.#sendCommandResult({ t: "command-result", reqId, error }, fromPeer);
 		const starting = this.#unavailableWhileStarting("running commands");
 		if (starting !== undefined) return reject(starting);
 		const peer = this.#peers.get(fromPeer);
@@ -2440,9 +2453,9 @@ export class CollabHost {
 		)
 			.catch((err: unknown): CollabCommandOutcome => ({ error: err instanceof Error ? err.message : String(err) }))
 			.then(outcome => {
-				if (this.#commandRuns.get(fromPeer) !== run) return;
+				if (this.#commandRuns.get(fromPeer) !== run || this.#peers.get(fromPeer) !== peer) return;
 				this.#commandRuns.delete(fromPeer);
-				this.#send({ t: "command-result", reqId, ...outcome }, fromPeer);
+				this.#sendCommandResult({ t: "command-result", reqId, ...outcome }, fromPeer);
 			});
 	}
 

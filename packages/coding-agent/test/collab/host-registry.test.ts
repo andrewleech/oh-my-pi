@@ -1739,6 +1739,7 @@ describe("host rewind and fork to any message", () => {
 		state.entries = [prompt, reply, marker, offBranch];
 		state.branchEntries = [prompt, reply, marker];
 		state.leafId = marker.id;
+		state.isStreaming = true;
 		const forked: string[] = [];
 		Object.assign(ctx.sessionManager, {
 			createForkedBranchSessionFile: async (id: string) => {
@@ -1755,6 +1756,10 @@ describe("host rewind and fork to any message", () => {
 		const writer = await joinWelcomed(host!.link, { name: "writer" });
 		expect((await requestFork(writer, 1, reply.id)).error).toBeUndefined();
 		expect(forked).toEqual([reply.id]);
+		expect(state.isStreaming).toBe(true);
+		expect(state.leafId).toBe(marker.id);
+		expect(state.entries).toEqual([prompt, reply, marker, offBranch]);
+		expect(state.branchEntries).toEqual([prompt, reply, marker]);
 		expect((await requestFork(writer, 2, "missing")).error).toContain("unknown or no longer on the active branch");
 		expect((await requestFork(writer, 3, offBranch.id)).error).toContain("unknown or no longer on the active branch");
 		expect((await requestFork(writer, 4, marker.id)).error).toContain("unknown or no longer on the active branch");

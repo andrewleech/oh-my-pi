@@ -66,9 +66,12 @@ async function mount(): Promise<{ textarea: HTMLTextAreaElement; sendDisabled: (
 				client={client}
 				phase="live"
 				readOnly={false}
+				entries={[]}
 				uiRequest={null}
 				working={false}
 				queuedMessageCount={0}
+				commands={null}
+				command={null}
 			/>,
 		);
 	});
