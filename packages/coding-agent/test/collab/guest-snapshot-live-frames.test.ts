@@ -11,10 +11,10 @@ import { generateRoomKey, importRoomKey } from "@oh-my-pi/pi-coding-agent/collab
 import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
 import { COLLAB_PROTO, type CollabFrame, formatCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { guestContext } from "../helpers/tcodingagen21";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 
 function messageEntry(id: string): SessionEntry {
@@ -53,70 +53,22 @@ function makeGuestContext(
 	onApply: (id: string) => void,
 	dispatched: string[] = [],
 ): InteractiveModeContext {
-	const ctx = {
-		collabGuest: undefined as CollabGuestLink | undefined,
-		setCollabGuest: (guest: InteractiveModeContext["collabGuest"]) => {
-			Object.assign(ctx, { collabGuest: guest });
-		},
-		settings: Settings.isolated(),
+	return guestContext({
 		sessionManager: {
-			getSessionFile: () => null,
-			getSessionName: () => "local session",
-			getCwd: () => "/local",
 			ingestReplicatedEntry: (entry: SessionEntry) => {
 				log.push(`apply ${entry.id}`);
 				onApply(entry.id);
 			},
 		},
 		session: {
-			messages: [],
 			switchSession: () => {
 				log.push("load snapshot");
-				return Promise.resolve();
+				return Promise.resolve(true);
 			},
-			newSession: () => Promise.resolve(),
-			agent: {
-				state: { model: undefined },
-				setModel: () => {},
-				setThinkingLevel: () => {},
-				setDisableReasoning: () => {},
-				replaceMessages: () => {},
-			},
+			agent: { replaceMessages: () => {} },
 		},
-		statusContainer: { clear: () => {} },
-		pendingShellContainer: { clear: () => {} },
-		pendingMessagesContainer: { clear: () => {} },
-		compactionQueuedMessages: [],
-		streamingComponent: undefined,
-		streamingMessage: undefined,
-		transcriptMessageComponents: new WeakMap(),
-		pendingTools: new Map(),
-		loadingAnimation: undefined,
-		autoCompactionLoader: undefined,
-		retryLoader: undefined,
-		ensureLoadingAnimation: () => {},
-		statusLine: {
-			setSubagentCount: () => {},
-			get subagentCount() {
-				return 0;
-			},
-			setCollabStatus: () => {},
-			invalidate: () => {},
-			resetActiveTime: () => {},
-			markActivityStart: () => {},
-			markActivityEnd: () => {},
-		},
-		ui: { requestRender: () => {} },
-		chatContainer: { clear: () => {}, disposeChildren: () => {} },
-		resetObserverRegistry: () => {},
-		renderInitialMessages: () => {},
-		reloadTodos: () => Promise.resolve(),
-		showStatus: () => {},
-		showError: () => {},
-		updateEditorTopBorder: () => {},
-		updateEditorBorderColor: () => {},
 		eventController: {
-			dispatchSessionEvent: (event: {
+			dispatchMainEvent: (event: {
 				type: string;
 				message?: { content?: { text?: string }[] };
 				assistantMessageEvent?: { type: string; delta?: string };
@@ -129,12 +81,8 @@ function makeGuestContext(
 				dispatched.push(`${event.type}${detail}`);
 				return Promise.resolve();
 			},
-			takeDisplaceableComponents: () => [],
-			resetTranscriptAnchors: () => {},
 		},
-		syncRunningSubagentBadge: () => {},
-	} as unknown as InteractiveModeContext;
-	return ctx;
+	});
 }
 
 beforeEach(() => {
@@ -246,6 +194,82 @@ it("merges buffered updates of a message while the snapshot loads, keeping every
 			"message_start",
 			"message_update b1b2 text_delta:b1b2",
 		]);
+	} finally {
+		hostSocket.close();
+		writeSpy.mockRestore();
+		renameSpy.mockRestore();
+		await guest.leave("test cleanup").catch(() => {});
+	}
+});
+
+/** A host that welcomes a guest with `entryCount` entries and then waits for the test to send its snapshot. */
+async function holdingHost(roomId: string, entryCount: number) {
+	const roomKey = generateRoomKey();
+	const hostSocket = new CollabSocket({
+		wsUrl: `ws://localhost:8788/r/${roomId}`,
+		role: "host",
+		key: await importRoomKey(roomKey),
+	});
+	const opened = Promise.withResolvers<void>();
+	const hello = Promise.withResolvers<number>();
+	const received: CollabFrame[] = [];
+	hostSocket.onOpen = () => opened.resolve();
+	hostSocket.onFrame = (frame, fromPeer) => {
+		received.push(frame);
+		if (frame.t !== "hello") return;
+		hostSocket.send(welcome(entryCount), fromPeer);
+		hello.resolve(fromPeer);
+	};
+	hostSocket.connect();
+	await opened.promise;
+	return {
+		hostSocket,
+		received,
+		hello: hello.promise,
+		link: formatCollabLink("ws://localhost:8788", roomId, roomKey),
+	};
+}
+
+it("answers a transcript read while the snapshot is still loading", async () => {
+	const writeSpy = spyOn(Bun, "write").mockResolvedValue(0);
+	const renameSpy = spyOn(fsp, "rename").mockResolvedValue(undefined);
+	const { hostSocket, received, hello, link } = await holdingHost("snapshot-live-frames-transcript", 1);
+	const guest = new CollabGuestLink(makeGuestContext([], () => {}));
+	try {
+		const joined = guest.join(link);
+		const peer = await hello;
+		const read = guest.hubRemote.readTranscript("agent-1", 0);
+		const request = await Bun.sleep(20).then(() => received.find(frame => frame.t === "fetch-transcript"));
+		if (request?.t !== "fetch-transcript") throw new Error("the guest never asked for the transcript");
+		// The reply overtakes the snapshot, which has not started.
+		hostSocket.send({ t: "transcript", reqId: request.reqId, text: "tail", newSize: 4 }, peer);
+		expect(await read).toMatchObject({ text: "tail", newSize: 4 });
+		hostSocket.send({ t: "snapshot-chunk", entries: [messageEntry("snap-1")], final: true }, peer);
+		await joined;
+	} finally {
+		hostSocket.close();
+		writeSpy.mockRestore();
+		renameSpy.mockRestore();
+		await guest.leave("test cleanup").catch(() => {});
+	}
+});
+
+it("ends the session on a goodbye that arrives ahead of the snapshot's chunks", async () => {
+	const writeSpy = spyOn(Bun, "write").mockResolvedValue(0);
+	const renameSpy = spyOn(fsp, "rename").mockResolvedValue(undefined);
+	const { hostSocket, hello, link } = await holdingHost("snapshot-live-frames-bye", 2);
+	const statuses: string[] = [];
+	const guest = new CollabGuestLink(guestContext({ showStatus: (message: string) => void statuses.push(message) }));
+	try {
+		const joined = guest.join(link);
+		const settled = joined.then(
+			() => "joined",
+			(err: Error) => err.message,
+		);
+		const peer = await hello;
+		hostSocket.send({ t: "bye", reason: "host left" }, peer);
+		expect(await settled).toBe("Collab join cancelled");
+		expect(statuses).toContain("Collab session ended (host left)");
 	} finally {
 		hostSocket.close();
 		writeSpy.mockRestore();

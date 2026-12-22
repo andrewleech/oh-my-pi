@@ -376,7 +376,12 @@ export class CollabGuestLink {
 
 		let helloProto = COLLAB_PROTO;
 		const sendHello = (): void => {
-			socket.send({ t: "hello", proto: helloProto, name: collabDisplayName(this.#ctx), writeToken: this.#writeToken });
+			socket.send({
+				t: "hello",
+				proto: helloProto,
+				name: collabDisplayName(this.#ctx),
+				writeToken: this.#writeToken,
+			});
 		};
 		const introduce = (): void => {
 			this.#welcomed = false;
@@ -387,10 +392,18 @@ export class CollabGuestLink {
 		};
 		// The host dropped us (or never answered) while the relay link stayed up: say
 		// hello again, within the auto-rejoin budget.
-		const rejoin = (message: string): void => {
+		const rejoin = (message: string, preserveOnLimit = false): void => {
 			if (this.#left) return;
 			if (!takeAutoRejoin(this.#autoRejoins)) {
-				this.#ctx.showError(`Collab host: ${message}`);
+				// Out of rejoins: a replica that never finished loading is no use, so
+				// go back to the local session. One that did stays readable when the
+				// host asked for the resync (`preserveOnLimit`).
+				if (joined) {
+					this.#ctx.showError(`Collab host: ${message}`);
+					if (!preserveOnLimit || !this.#welcomed) this.#restoreAfterDisconnect();
+				} else {
+					firstWelcome.reject(new Error(message));
+				}
 				return;
 			}
 			this.#ctx.showStatus(`Collab host: ${message}; rejoining…`, { dim: true });
@@ -415,6 +428,12 @@ export class CollabGuestLink {
 			introduce();
 		};
 		socket.onFrame = frame => {
+			// A transcript reply changes nothing in the replica, so it need not wait
+			// for the snapshot to load or its replica to activate.
+			if (frame.t === "transcript") {
+				if (!this.#left) this.#applyFrame(frame);
+				return;
+			}
 			this.#applyChain = this.#applyChain
 				.then(async () => {
 					if (this.#left) return;
@@ -437,7 +456,7 @@ export class CollabGuestLink {
 					}
 					if (frame.t === "error" && frame.resync) {
 						// A hello still awaiting its welcome is retried by the welcome timer.
-						if (this.#welcomeTimer === null) rejoin(frame.message);
+						if (this.#welcomeTimer === null) rejoin(frame.message, true);
 						return;
 					}
 					if (frame.t === "error" && !this.#welcomed && !this.#left) {
@@ -457,10 +476,15 @@ export class CollabGuestLink {
 						else firstWelcome.reject(new Error(frame.message));
 						return;
 					}
+					// The host's goodbye can arrive ahead of the snapshot's chunks, and
+					// it ends the session whatever the snapshot's state.
+					if (frame.t === "bye") {
+						this.#applyFrame(frame);
+						return;
+					}
 					// The host sends live traffic alongside the chunks, and all of it
-					// follows the snapshot. A goodbye and transcript replies do not
-					// depend on the snapshot.
-					if (this.#pendingSnapshot && frame.t !== "bye" && frame.t !== "transcript") {
+					// follows the snapshot.
+					if (this.#pendingSnapshot) {
 						const live = this.#pendingSnapshot.live;
 						let held: CollabFrame = frame;
 						// Consecutive updates of one message merge into the latest, keeping
@@ -571,6 +595,9 @@ export class CollabGuestLink {
 	 */
 	#beginWelcome(frame: WelcomeFrame, isResync: boolean): void {
 		if (this.#left) return;
+		// The welcome replays every dialog the host still has open to this guest,
+		// whether it answers our hello or a resync the host started itself.
+		this.#clearUiRequests();
 		this.#pendingSnapshot = {
 			header: frame.header,
 			state: frame.state,
