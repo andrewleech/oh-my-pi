@@ -43,8 +43,10 @@ import {
 	type AgentSnapshot,
 	COLLAB_PROTO,
 	type CollabFrame,
+	collabProtoFallback,
 	type CollabSessionState,
 	type CollabUiRequest,
+	mergeMessageUpdates,
 	parseCollabLink,
 } from "./protocol";
 import { CollabSocket } from "./relay-client";
@@ -92,6 +94,8 @@ interface PendingSnapshot {
 	readOnly: boolean;
 	entryCount: number;
 	entries: SessionEntry[];
+	/** Live frames received behind the welcome; they apply on top of the snapshot. */
+	live: CollabFrame[];
 	isResync: boolean;
 }
 
@@ -357,27 +361,36 @@ export class CollabGuestLink {
 			firstWelcome.resolve();
 		};
 
-		// Re-introduce ourselves; the host answers with a fresh welcome which
-		// (re)syncs the replica. Discard any partially-streamed snapshot: the host
-		// will resend the full chunk train.
+		let helloProto = COLLAB_PROTO;
+		const sendHello = (): void => {
+			socket.send({
+				t: "hello",
+				proto: helloProto,
+				name: collabDisplayName(this.#ctx),
+				writeToken: this.#writeToken,
+			});
+		};
 		const introduce = (): void => {
 			this.#welcomed = false;
 			this.#pendingSnapshot = null;
 			this.#clearSnapshotProgressTimer();
 			this.#armWelcomeTimer(onWelcomeTimeout);
-			socket.send({
-				t: "hello",
-				proto: COLLAB_PROTO,
-				name: collabDisplayName(this.#ctx),
-				writeToken: this.#writeToken,
-			});
+			sendHello();
 		};
 		// The host dropped us (or never answered) while the relay link stayed up: say
 		// hello again, within the auto-rejoin budget.
-		const rejoin = (message: string): void => {
+		const rejoin = (message: string, preserveOnLimit = false): void => {
 			if (this.#left) return;
 			if (!takeAutoRejoin(this.#autoRejoins)) {
-				this.#ctx.showError(`Collab host: ${message}`);
+				// Out of rejoins: a replica that never finished loading is no use, so
+				// go back to the local session. One that did stays readable when the
+				// host asked for the resync (`preserveOnLimit`).
+				if (joined) {
+					this.#ctx.showError(`Collab host: ${message}`);
+					if (!preserveOnLimit || !this.#welcomed) this.#restoreAfterDisconnect();
+				} else {
+					firstWelcome.reject(new Error(message));
+				}
 				return;
 			}
 			this.#ctx.showStatus(`Collab host: ${message}; rejoining…`, { dim: true });
@@ -397,9 +410,16 @@ export class CollabGuestLink {
 		};
 		socket.onOpen = () => {
 			if (this.#left) return;
+			helloProto = COLLAB_PROTO;
 			introduce();
 		};
 		socket.onFrame = frame => {
+			// A transcript reply changes nothing in the replica, so it need not wait
+			// for the snapshot to load or its replica to activate.
+			if (frame.t === "transcript") {
+				if (!this.#left) this.#applyFrame(frame);
+				return;
+			}
 			this.#applyChain = this.#applyChain
 				.then(async () => {
 					if (this.#left) return;
@@ -422,7 +442,7 @@ export class CollabGuestLink {
 					}
 					if (frame.t === "error" && frame.resync) {
 						// A hello still awaiting its welcome is retried by the welcome timer.
-						if (this.#welcomeTimer === null) rejoin(frame.message);
+						if (this.#welcomeTimer === null) rejoin(frame.message, true);
 						return;
 					}
 					if (frame.t === "error" && !this.#welcomed && !this.#left) {
@@ -431,8 +451,46 @@ export class CollabGuestLink {
 						// Fail the join with the host's message instead of hanging
 						// until the welcome timeout.
 						this.#clearWelcomeTimer();
+						const fallback = collabProtoFallback(frame.message, helloProto);
+						if (fallback !== undefined) {
+							helloProto = fallback;
+							this.#armWelcomeTimer(onWelcomeTimeout);
+							sendHello();
+							return;
+						}
 						if (joined) this.#ctx.showError(`Collab host: ${frame.message}`);
 						else firstWelcome.reject(new Error(frame.message));
+						return;
+					}
+					// The host's goodbye can arrive ahead of the snapshot's chunks, and
+					// it ends the session whatever the snapshot's state.
+					if (frame.t === "bye") {
+						this.#applyFrame(frame);
+						return;
+					}
+					// The host sends live traffic alongside the chunks, and all of it
+					// follows the snapshot.
+					if (this.#pendingSnapshot) {
+						const live = this.#pendingSnapshot.live;
+						let held: CollabFrame = frame;
+						// Consecutive updates of one message merge into the latest, keeping
+						// every streamed delta; another session event in between ends the run.
+						if (frame.t === "event" && frame.event.type === "message_update") {
+							for (let i = live.length - 1; i >= 0; i--) {
+								const prior = live[i];
+								if (prior?.t !== "event") continue;
+								const merged =
+									prior.event.type === "message_update"
+										? mergeMessageUpdates(prior.event, frame.event)
+										: undefined;
+								if (merged) {
+									live.splice(i, 1);
+									held = { t: "event", event: merged };
+								}
+								break;
+							}
+						}
+						live.push(held);
 						return;
 					}
 					if (!this.#welcomed || this.#left) return;
@@ -506,6 +564,9 @@ export class CollabGuestLink {
 	 */
 	#beginWelcome(frame: WelcomeFrame, isResync: boolean): void {
 		if (this.#left) return;
+		// The welcome replays every dialog the host still has open to this guest,
+		// whether it answers our hello or a resync the host started itself.
+		this.#clearUiRequests();
 		this.#pendingSnapshot = {
 			header: frame.header,
 			state: frame.state,
@@ -513,6 +574,7 @@ export class CollabGuestLink {
 			readOnly: frame.readOnly === true,
 			entryCount: frame.entryCount,
 			entries: [],
+			live: [],
 			isResync,
 		};
 		this.#armSnapshotProgressTimer();
@@ -540,7 +602,11 @@ export class CollabGuestLink {
 		return complete;
 	}
 
-	/** Write the accumulated welcome snapshot to the replica file and (re)load it through the resume machinery. */
+	/**
+	 * Write the accumulated welcome snapshot to the replica file, (re)load it
+	 * through the resume machinery, then apply the live frames that arrived
+	 * behind the welcome.
+	 */
 	async #finalizeSnapshot(): Promise<void> {
 		const pending = this.#pendingSnapshot;
 		this.#pendingSnapshot = null;
@@ -642,6 +708,15 @@ export class CollabGuestLink {
 		this.#ctx.showStatus(
 			pending.isResync ? `Reconnected to collab session${suffix}` : `Joined collab session${suffix}`,
 		);
+		for (const frame of pending.live) {
+			// A replayed frame can start a fresh hello; remaining frames belong to the old snapshot.
+			if (this.#left || !this.#welcomed) return;
+			try {
+				this.#applyFrame(frame);
+			} catch (err) {
+				logger.warn("collab guest frame apply failed", { type: frame.t, error: String(err) });
+			}
+		}
 	}
 
 	#armWelcomeTimer(onTimeout: () => void): void {

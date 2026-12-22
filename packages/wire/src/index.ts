@@ -118,10 +118,37 @@ export interface SessionHeader {
 	cwd: string;
 }
 
+/**
+ * A value the host trimmed from an entry before sending it (clipped string or
+ * array, stripped image, or the whole entry). The visible placeholder keeps
+ * its ordinary type; this record lets a guest fetch the original with
+ * `fetch-value`.
+ */
+export interface CollabElided {
+	/** Path into the original entry; `[]` is the whole entry. */
+	path: (string | number)[];
+	kind: "string" | "array" | "image" | "entry";
+	/** UTF-8 bytes of `JSON.stringify` of the original value. */
+	bytes: number;
+	/** Hex hash of that JSON; the host re-checks it on fetch. */
+	hash: string;
+	/** Images only. */
+	mimeType?: string;
+	/**
+	 * The value was removed rather than replaced in place: image-only arrays
+	 * (`bashExecution.images`, tool `details.images`) can't hold a text
+	 * placeholder, because renderers draw every element as an image. Restore
+	 * it by inserting at `path`'s index, in ascending index order.
+	 */
+	removed?: true;
+}
+
 export interface EntryBase {
 	id: string;
 	parentId: string | null;
 	timestamp: string;
+	/** Present when the host trimmed part of this entry for the wire. */
+	collabElided?: CollabElided[];
 }
 
 export interface MessageEntry extends EntryBase {
@@ -184,6 +211,9 @@ export type SessionEntry =
 
 /** customType of collab guest prompts injected on the host. */
 export const COLLAB_PROMPT_MESSAGE_TYPE = "collab-prompt";
+
+/** `customType` of the entry a guest receives in place of one too large to replicate. */
+export const COLLAB_ENTRY_OMITTED_CUSTOM_TYPE = "collab-entry-too-large";
 
 /** `details` shape of `custom_message` entries with `customType === "collab-prompt"`. */
 export interface CollabPromptDetails {
@@ -408,6 +438,12 @@ export type GuestFrame =
 			 * read-only and rejects their mutating frames.
 			 */
 			writeToken?: string;
+			/**
+			 * Ask for only the recent end of the active branch. Hosts that don't
+			 * support it ignore the field and send the full snapshot; hosts that do
+			 * answer with `welcome.history`.
+			 */
+			snapshot?: TailSnapshotRequest;
 	  }
 	/** `followUp`: wait for the running turn to finish instead of steering it (the TUI's Ctrl+Enter). */
 	| { t: "prompt"; text: string; images?: ImageContent[]; followUp?: true }
@@ -431,7 +467,20 @@ export type GuestFrame =
 			fromByte: number;
 			atRecordStart?: true;
 			file?: TranscriptFileIdentity;
-	  };
+	  }
+	| { t: "fetch-history"; reqId: number; before: string; maxBytes?: number }
+	| { t: "fetch-value"; reqId: number; entryId: string; path: (string | number)[]; hash: string; offset: number };
+
+export interface TailSnapshotRequest {
+	mode: "tail";
+	maxBytes?: number;
+}
+
+export interface HistoryWindow {
+	v: 1;
+	startId: string | null;
+	hasEarlier: boolean;
+}
 
 /** EventBus channels mirrored to guests (task subagent traffic only). */
 export type BusChannel = "task:subagent:progress" | "task:subagent:lifecycle";
@@ -452,12 +501,20 @@ export type HostFrame =
 			entryCount: number;
 			/** True when this peer joined through a read-only (view) link. */
 			readOnly?: boolean;
+			/**
+			 * Present only when the host honoured `hello.snapshot`: the chunks
+			 * that follow are the tail of the active branch, and `fetch-history`
+			 * and `fetch-value` are available.
+			 */
+			history?: HistoryWindow;
 	  }
 	/**
 	 * Targeted snapshot fragment delivered after `welcome`. Hosts split the
 	 * transcript into chunks bounded by byte size so a multi-MB session is not
 	 * forced through one giant frame the relay may stall on. The last chunk
-	 * carries `final: true`; guests finalize the replica on that frame.
+	 * carries `final: true`; guests finalize the replica on that frame. Live
+	 * frames may arrive between the chunks: they follow the snapshot, and
+	 * guests apply them on top of it once it is complete.
 	 */
 	| { t: "snapshot-chunk"; entries: SessionEntry[]; final: boolean }
 	| { t: "entry"; entry: SessionEntry }
@@ -473,6 +530,16 @@ export type HostFrame =
 	 * `file`: the identity of the file read, absent on an error or a start-over.
 	 */
 	| { t: "transcript"; reqId: number; text: string; newSize: number; error?: string; file?: TranscriptFileIdentity }
+	| {
+			t: "history";
+			reqId: number;
+			entries: SessionEntry[];
+			final: boolean;
+			startId?: string | null;
+			hasEarlier?: boolean;
+			error?: string;
+	  }
+	| { t: "value"; reqId: number; offset: number; data: string; total: number; final: boolean; error?: string }
 	| { t: "bye"; reason: string }
 	/** `resync`: the host no longer counts this guest as joined; the guest should send `hello` again. */
 	| { t: "error"; message: string; resync?: true };
@@ -491,8 +558,38 @@ export type WireFrame = GuestFrame | HostFrame;
  *   answered by the `ui-response` guest frame. Guests that predate the
  *   grammar would silently drop `ui-request` (asks hang forever on the
  *   host), so they must be rejected at hello.
+ * - `4`: hosts send live frames between a joining guest's `snapshot-chunk`
+ *   frames instead of holding them until the snapshot ends. Guests that
+ *   predate this drop them and would miss entries, so they must be rejected
+ *   at hello.
+ *
+ * Tail-first snapshots (`hello.snapshot`, `welcome.history`, `fetch-history`,
+ * `fetch-value`, `collabElided`) need no version of their own: every field
+ * is optional, old hosts ignore the request and old guests the extra fields,
+ * and a guest uses the new frames only after `welcome.history` says it may.
  */
-export const COLLAB_PROTO = 3;
+export const COLLAB_PROTO = 4;
+
+/**
+ * Older versions a guest falls back to when a host refuses its hello. Version
+ * 4 only changes what hosts send: a v3 host never sends live frames between
+ * snapshot chunks, and v4 adds no guest frame, so a v4 guest is correct
+ * against a v3 host when it says v3. Hosts still accept only
+ * {@link COLLAB_PROTO}.
+ */
+export const COLLAB_PROTO_GUEST_COMPAT: readonly number[] = [3];
+
+/**
+ * The version to send a second hello with after a host refused a hello of
+ * version `sent` with `message`, or undefined to surface the refusal. Only a
+ * hello of {@link COLLAB_PROTO} falls back, so a guest retries at most once.
+ */
+export function collabProtoFallback(message: string, sent: number): number | undefined {
+	if (sent !== COLLAB_PROTO) return undefined;
+	const match = /^protocol mismatch: host speaks v(\d+), guest sent v\d+/.exec(message);
+	const host = match ? Number(match[1]) : undefined;
+	return host !== undefined && COLLAB_PROTO_GUEST_COMPAT.includes(host) ? host : undefined;
+}
 
 /** Parameter key used for intent tracing (e.g. prompt explanation/reasoning) */
 export const INTENT_FIELD = "i";
