@@ -2,7 +2,12 @@ import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { parseModelString, formatModelSelectorValue } from "../../config/model-selector";
-import { AUTO_THINKING, canTurnThinkingOff, concreteThinkingLevel, parseConfiguredThinkingLevel } from "../../thinking/levels";
+import {
+	AUTO_THINKING,
+	canTurnThinkingOff,
+	concreteThinkingLevel,
+	parseConfiguredThinkingLevel,
+} from "../../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import { cfgDefaultThinkingLevel } from "../../session/settings";
 import { cfgModelRoleStorage } from "../../config/model-settings";
@@ -187,12 +192,14 @@ export async function assignModelRole(
 		if (role === "default") {
 			const switched = await session.setModel(model, "default", {
 				selector,
-				thinkingLevel: isAuto || concreteThinking === undefined ? ThinkingLevel.Inherit : (concreteThinking as ThinkingLevel),
+				thinkingLevel:
+					isAuto || concreteThinking === undefined ? ThinkingLevel.Inherit : (concreteThinking as ThinkingLevel),
 				persist: false,
 			});
 			if (!switched.switched) return false;
 			if (isAuto) session.setThinkingLevel(AUTO_THINKING, false);
-			else if (concreteThinking && concreteThinking !== ThinkingLevel.Inherit) session.setThinkingLevel(concreteThinking);
+			else if (concreteThinking && concreteThinking !== ThinkingLevel.Inherit)
+				session.setThinkingLevel(concreteThinking);
 		}
 		editSessionModelRole(settings, session, role, formatModelSelectorValue(selector, thinkingLevel));
 		return true;

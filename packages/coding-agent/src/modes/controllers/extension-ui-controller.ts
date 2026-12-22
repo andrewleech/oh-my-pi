@@ -525,7 +525,6 @@ export class ExtensionUiController {
 		return this.#toolUIContext;
 	}
 
-
 	/**
 	 * Set widget `key` above or below the composer: lines as they are; a factory's output (pi-tui
 	 * nodes or a rows object) adapted, repainting rows when the factory's host asks.
