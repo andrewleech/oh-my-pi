@@ -61,6 +61,9 @@
 
 - Writable Collab browser guests can answer a complete Ask form with its context. Older guests keep field-by-field prompts ([#20344](https://github.com/can1357/oh-my-pi/pull/20344) by [@andrewleech](https://github.com/andrewleech)).
 - Added the `mediaNotices` option to the HTML form parser ([#20344](https://github.com/can1357/oh-my-pi/pull/20344) by [@andrewleech](https://github.com/andrewleech)).
+### Added
+
+- Anthropic OAuth requests are attributed to the claude.ai Project named by `attributionProject` in `.claude/settings.local.json`, `.claude/settings.json` or `~/.claude/settings.json` (or `CLAUDE_CODE_ATTRIBUTION_PROJECT`), as Claude Code does, so enterprise spend shows under that Project's cost-code tags. `providers.anthropic.claudeAttributionProject` turns it off.
 
 ## [19.8.8] - 2026-12-21
 
