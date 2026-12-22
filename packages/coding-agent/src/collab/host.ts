@@ -240,11 +240,14 @@ const CONNECT_TIMEOUT_MS = 15_000;
  * so the reply is measured after serialization, not by raw bytes.
  */
 const TRANSCRIPT_REPLY_MAX_BYTES = 900_000;
+/** Room the reply envelope (frame type, request id, cursor) takes next to the text; far above its real size. */
+const TRANSCRIPT_REPLY_ENVELOPE_BYTES = 4096;
 /**
- * Max raw transcript bytes read per fetch-transcript reply (guest re-requests from `newSize`). Escaping never
- * shrinks text, so no larger slice can fit {@link TRANSCRIPT_REPLY_MAX_BYTES}.
+ * Max raw transcript bytes read per fetch-transcript reply (guest re-requests from `newSize`), and so the largest
+ * record served. Escaping never shrinks text, so no larger slice can fit {@link TRANSCRIPT_REPLY_MAX_BYTES}; the
+ * envelope room lets a record of exactly this size still fit the frame.
  */
-export const TRANSCRIPT_READ_CAP = TRANSCRIPT_REPLY_MAX_BYTES;
+export const TRANSCRIPT_READ_CAP = TRANSCRIPT_REPLY_MAX_BYTES - TRANSCRIPT_REPLY_ENVELOPE_BYTES;
 const TRANSCRIPT_ENTRY_TOO_LARGE_ERROR = `transcript entry exceeds transcript fetch cap (${TRANSCRIPT_READ_CAP} bytes)`;
 /**
  * Soft byte cap per `snapshot-chunk` frame. The first MB of a snapshot takes
