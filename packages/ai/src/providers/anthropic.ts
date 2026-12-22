@@ -3226,7 +3226,10 @@ export function buildAnthropicSystemBlocks(
 		const identityBlock: AnthropicSystemBlock = { type: "text", text: claudeCodeSystemInstruction };
 		if (!dropCacheControl) identityBlock.cache_control = cacheControl ? { ...cacheControl } : { type: "ephemeral" };
 		blocks.push(
-			{ type: "text", text: createClaudeBillingHeader(firstUserMessageText ?? "", claudeCodeTurn, attributionProject) },
+			{
+				type: "text",
+				text: createClaudeBillingHeader(firstUserMessageText ?? "", claudeCodeTurn, attributionProject),
+			},
 			identityBlock,
 		);
 	}
