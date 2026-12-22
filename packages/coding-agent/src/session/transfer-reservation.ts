@@ -111,7 +111,11 @@ function inspect(sessionId: string): Inspection {
 				fs.lstatSync(file);
 			} catch (statError) {
 				if (isEnoent(statError)) return { kind: "free" };
-				return { kind: "unreadable", file, reason: statError instanceof Error ? statError.message : String(statError) };
+				return {
+					kind: "unreadable",
+					file,
+					reason: statError instanceof Error ? statError.message : String(statError),
+				};
 			}
 		}
 		return { kind: "unreadable", file, reason: error instanceof Error ? error.message : String(error) };
