@@ -694,7 +694,9 @@ import {
 	type SkillVisibilitySnapshot,
 } from "./session-tools";
 import { resolveWebsocketPreference } from "./settings-stream-fn";
+import { readSessionHeaderId } from "./session-loader";
 import { ToolChoiceQueue } from "./tool-choice-queue";
+import { assertNotReserved, assertNotTransferFenced, isTransferFenced } from "./transfer-reservation";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { type TextOutputSink, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
 import { type IdleDelivery, YieldQueue, yieldQueueStaleMessage } from "./yield-queue";
@@ -4899,6 +4901,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Run session work outside an agent run (prompt setup, manual maintenance) under the agent's log context. */
 	#inLogContext<T>(work: () => T): T {
 		return this.agent.logContext ? logger.withContext(this.agent.logContext, work) : work();
+	}
+
+	/**
+	 * Refuse new user-originated input while a transfer holds this session as its
+	 * source. Agent-attributed input (IRC wakes, async job results, subagent
+	 * returns, extension messages without `attribution: "user"`), queued work and
+	 * the turn in flight are exempt, so the session still drains, flushes and
+	 * shuts down normally.
+	 * @throws {SessionTransferError} code `reserved`: "session is being transferred (operation <id>)".
+	 */
+	#assertAcceptsUserInput(attribution?: MessageAttribution): void {
+		if (attribution === "agent") return;
+		assertNotTransferFenced(this.sessionManager.getSessionId());
 	}
 
 	async #admitSubmission<T>(work: () => Promise<T>): Promise<T> {
@@ -11137,6 +11152,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<boolean> {
 		if (this.#collabReplica) throw new CollabReplicaTurnError();
+		this.#assertAcceptsUserInput(options?.attribution);
 		return this.#admitSubmission(() => this.#prompt(text, options));
 	}
 
@@ -11157,6 +11173,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @throws {Error} when there is no conversation to resume.
 	 */
 	async resume(options?: { onAdmitted?: () => void }): Promise<void> {
+		this.#assertAcceptsUserInput();
 		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
 		const onAdmitted = options?.onAdmitted;
 		if (!this.isStreaming) return this.#resumeIdle(onAdmitted);
@@ -11754,6 +11771,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onPromptQueued?: PromptOptions["onPromptQueued"];
 		},
 	): Promise<boolean> {
+		this.#assertAcceptsUserInput(message.attribution);
 		return this.#admitSubmission(() => this.#promptCustomMessage(message, options));
 	}
 
@@ -12838,6 +12856,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Queue a steering message to interrupt the agent mid-run.
 	 */
 	async steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<void> {
+		this.#assertAcceptsUserInput(options?.attribution);
 		if (text.startsWith("/")) {
 			this.#throwIfExtensionCommand(text);
 		}
@@ -12904,6 +12923,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * flipping advisor auto-resume.
 	 */
 	async followUp(text: string, images?: ImageContent[], options?: FollowUpOptions): Promise<void> {
+		if (!options?.synthetic) this.#assertAcceptsUserInput(options?.attribution);
 		if (text.startsWith("/")) {
 			this.#throwIfExtensionCommand(text);
 		}
@@ -12989,6 +13009,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// client side (the ACP promptTurn has already settled and
 		// unsubscribed) — refuse instead so the caller keeps its content.
 		if (this.#abortInProgress) return false;
+		// A fenced session admits nothing new; the host resubmits through prompt(), which states why.
+		if (isTransferFenced(this.sessionManager.getSessionId()).fenced) return false;
 		// A client-owned prompt must own the run: `#clientPromptInFlightCount`
 		// is raised by `#prompt` (the session.prompt — ACP session/prompt —
 		// path) synchronously at submission, before any dispatch
@@ -13899,6 +13921,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			| undefined,
 		outcome: PromptDispatchOutcome,
 	): Promise<boolean> {
+		// A user-attributed custom message that starts, queues into or steers a turn is new user input.
+		if (options?.triggerTurn === true || (options?.deliverAs !== undefined && options.deliverAs !== "nextTurn")) {
+			this.#assertAcceptsUserInput(normalizeCustomMessagePayload<T>(message).attribution);
+		}
 		// Captured before the awaits below — see #sessionGeneration's doc comment.
 		const sessionGeneration = this.#sessionGeneration;
 		// A turn-triggering message waits out context replacement; plain appends do not.
@@ -14084,6 +14110,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		content: string | (TextContent | ImageContent)[],
 		options?: SendUserMessageOptions,
 	): Promise<void> {
+		this.#assertAcceptsUserInput(options?.attribution);
 		// Normalize content to text string + optional images
 		let text: string;
 		let images: ImageContent[] | undefined;
@@ -16929,6 +16956,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Retry the last failed assistant turn when the session is idle. */
 	retry(): Promise<boolean> {
+		this.#assertAcceptsUserInput();
 		return this.#retry();
 	}
 
@@ -16959,6 +16987,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * a model, or with nothing left unfinished.
 	 */
 	async restoreInterruptedTurn(continuing: ContinuingSubagents = {}): Promise<boolean> {
+		this.#assertAcceptsUserInput();
 		const branch = this.sessionManager.getBranch();
 		if (this.isStreaming || !hasRestorableTurn(branch)) return false;
 		const model = this.model;
@@ -17817,6 +17846,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throw new Error(`No API key for ${explicitModel.provider}/${explicitModel.id}`);
 		}
 		using _transition = this.#beginSessionTransition();
+		// A reserved target is refused before anything running is disturbed: no abort, no disconnect.
+		const targetId = await readSessionHeaderId(path.resolve(sessionPath));
+		if (targetId !== undefined) assertNotReserved(targetId);
 		const previousSessionFile = this.sessionManager.getSessionFile();
 		const switchingToDifferentSession = previousSessionFile
 			? path.resolve(previousSessionFile) !== path.resolve(sessionPath)

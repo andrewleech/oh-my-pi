@@ -64,6 +64,17 @@
 ### Added
 
 - Anthropic OAuth requests are attributed to the claude.ai Project named by `attributionProject` in `.claude/settings.local.json`, `.claude/settings.json` or `~/.claude/settings.json` (or `CLAUDE_CODE_ATTRIBUTION_PROJECT`), as Claude Code does, so enterprise spend shows under that Project's cost-code tags. `providers.anthropic.claudeAttributionProject` turns it off.
+### Added
+
+- `omp session unpack` can refuse instead of forking: a strict unpack keeps the session id, compares local copies in every project bucket by entry id and content (as the session loader normalises them), and refuses a diverged copy, or an older copy without explicit confirmation, before writing anything. Re-running an operation that already unpacked an archive reports `replayed`, changes nothing and clears backups an interrupted unpack left behind. A copy another omp process owns is refused before any file is written
+- Session transfer failures carry a machine-readable `code`; arrival and departure markers can record the transfer operation id; `omp session pack` also reports the child journal count, archive size, skipped symlinks and absolute paths that do not travel with the archive
+- Added transfer reservations for moving a session to another machine: `omp session reserve|release|reservation <id>` hold a session so that `--resume`, `--continue`, `--fork`, the resume picker and in-process session switches refuse it with a clear message until the holding operation releases it (a switch to a reserved session no longer aborts the running turn first). Implicit auto-resume warns on stderr and starts a new session instead. A reservation never expires, and an unreadable reservation file counts as reserved
+- Added `omp session locate <id> --cwd <dir>` to find a session's journal file in any project directory, and `--json`, `--operation` and `-o` options on `omp session pack`, `unpack` and `moved` (`--label` names the destination for `moved`; `--to` still works). With `--json` each prints one JSON object: a failure prints `{ok: false, code, message}` and exits 2, and a usage error prints it with code `usage` and exits 1
+- A running session whose transfer reservation has the `source` role refuses new prompts, steers, follow-ups, `/retry`, `--restore`, `pi.sendUserMessage` calls, user-attributed `pi.sendMessage` calls that start or queue a turn, custom prompts and Collab guest prompts with "session is being transferred (operation <id>)"; the turn in flight, queued messages and shutdown are unaffected. Agent-attributed input (IRC wakes, async job results, subagent returns) is exempt by design. `omp session fence-status <id> --json` reports `{ok, fenced, operationId?}` and every check reads the reservation file, so a reservation made by another process takes effect at once
+
+### Fixed
+
+- Transfer reservation releases cannot remove a newer holder's reservation, and inaccessible reservation paths fence session input.
 
 ## [19.8.8] - 2026-12-21
 

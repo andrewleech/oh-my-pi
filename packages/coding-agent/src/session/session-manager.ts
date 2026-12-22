@@ -180,6 +180,7 @@ import {
 	recordSessionRecap,
 	recordSessionTitle,
 } from "./session-index";
+import { assertNotReserved } from "./transfer-reservation";
 
 const JSONL_SUFFIX_LENGTH = ".jsonl".length;
 const DRAFT_ONLY_SESSION_MARKER = ".draft-only-session";
@@ -3280,6 +3281,9 @@ export class SessionManager {
 				`Cannot resume session "${resolvedSessionFile}": the session header is missing or malformed. The file was not modified.`,
 			);
 		}
+		// Every open, resume and continue of an existing session lands here.
+		const loadedHeader = loaded.entries[0];
+		if (loadedHeader?.type === "session") assertNotReserved(loadedHeader.id);
 
 		// A switch gives up the previous file only once the target has loaded with a valid header.
 		// Opening claims nothing: the first write does, so inspecting a session never counts as owning it.
@@ -3468,6 +3472,7 @@ export class SessionManager {
 	): Promise<{ oldSessionFile: string; newSessionFile: string } | undefined> {
 		using _writer = this.#moveWriter.enter();
 		if (!this.#persist || !this.#sessionFile) return undefined;
+		assertNotReserved(this.#sessionId);
 
 		const oldSessionFile = this.#sessionFile;
 		const parentSessionId = this.#sessionId;
@@ -5803,6 +5808,7 @@ export class SessionManager {
 		const sourceHistory = sourceEntries.filter(entry => entry.type !== "session") as SessionEntry[];
 		const history =
 			options?.leafId === undefined ? sourceHistory : SessionManager.#pathToLeaf(sourceHistory, options.leafId);
+		if (sourceHeader) assertNotReserved(sourceHeader.id);
 		const repairedUsage = normalizeLoadedUsage(history);
 		if (options?.resetInheritedCost) SessionManager.#resetInheritedUsageCost(history);
 		// The copy loads as the source does when nothing here changed what the source's lines hold:
