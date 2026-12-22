@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Collab hosts speak protocol version 4 and reject older guests: they send live frames between a joining guest's snapshot chunks, which a version 3 guest would drop. Version 4 guests say hello again as version 3 when an older host refuses the join.
+
 ### Added
 
 - Added tail-first collab joins: guests that ask receive only the latest turns, then fetch earlier history and trimmed content on demand ([#9469](https://github.com/can1357/oh-my-pi/issues/9469), [#9328](https://github.com/can1357/oh-my-pi/issues/9328), [#11859](https://github.com/can1357/oh-my-pi/issues/11859), [#13389](https://github.com/can1357/oh-my-pi/pull/13389) by [@andrewleech](https://github.com/andrewleech))
@@ -12,6 +16,11 @@
 
 ### Fixed
 
+- Collab guests stay current while another guest's snapshot loads: live frames go out ahead of the snapshot's chunks (a snapshot still gets its share of the uplink while the session streams), and a joining guest holds them until its snapshot is complete, then applies them on top of it. A goodbye ends the session as soon as it arrives, and transcript replies no longer wait for a snapshot.
+- A Collab host whose send backlog outgrows its limit no longer ends the room: it drops the backlog and welcomes every joined guest again, serializing one snapshot for all of them and charging its memory once. A guest is shed only when that frees room; a backlog made of broadcasts alone resyncs everyone instead.
+- A queued `message_update` is replaced by the next update of its message, on the host and on a guest still loading its snapshot, and the replaced update's streamed text or thinking delta is joined into the newer one so no word is lost.
+- A guest's new welcome replaces only the snapshot still queued for it, so refused prompts and transcript or history replies queued for that guest survive a resync, and a welcome and its replayed host questions precede later frames, including a question's end.
+- A Collab guest that runs out of automatic rejoins before its replica finished loading returns to its local session instead of sitting on a half-loaded replica.
 - Fixed tail-first Collab snapshots and history pages losing earlier transcript entries when a non-replicated record separates visible entries; they now preserve the nearest replicated parent.
 
 ## [19.8.8] - 2026-12-21
