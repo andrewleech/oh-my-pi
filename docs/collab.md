@@ -140,7 +140,7 @@ Guests with a full link can:
 - answer host interactive `select` and `editor` requests. The host broadcasts each pending request only to writable guests; the first submitted or cancelled response settles it and dismisses the other presentations.
 - use Snapcompact from here on a user prompt in the web transcript when the host advertises support.
 
-Snapcompact from here keeps the same session and archives the selected prompt through the active leaf captured for the operation. Earlier messages and any older archive are excluded from the new archive and from the active model context, including after reload. Original journal entries can remain on disk. The host rejects requests from read-only guests, while busy, or when the selected prompt is not on the active branch.
+Snapcompact from here keeps the same session and archives the selected user prompt or assistant reply through the active leaf captured for the operation. Earlier messages, older archives and context notes written before the selection are excluded from the new archive and from the active model context, including after reload. A failed assistant reply that shows text stays in the archive. Original journal entries can remain on disk. The host rejects requests from read-only guests, while busy, or when the selected entry is not on the active branch, and reports success only after the archive is persisted.
 
 Guests with a view-only link can read everything live — back-transcript, streaming text, tool cards, subagent transcripts — but the host rejects prompting, interrupting, and agent control from them.
 

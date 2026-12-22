@@ -95,6 +95,7 @@ import type { GoalModeState } from "../goals/state";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
 import type { MemoryBackendOperationContext } from "../memory-backend/types";
 import { customMessageEntryMessage, isUserRequestEntry } from "./transcript/transcript-entry";
+import { CONTEXT_NOTES_ENTRY_TYPE } from "./context-notes";
 import { computeNonMessageTokens, type NonMessageTokenSource } from "./context-usage";
 import { createPlanReadMatcher } from "../plan-mode/plan-protection";
 import { isCompleteReadResult } from "../tools/read-supersede";
@@ -989,9 +990,12 @@ export class SessionMaintenance {
 		return this.#compactionAbortController !== undefined && this.#manualCompactionCleanup === undefined;
 	}
 
-	/** Archive the active context from a selected user message through the current leaf. */
-	async snapcompactFrom(entryId: string): Promise<CompactionResult> {
-		if (this.isCompacting || this.isBackgroundCompacting || this.#host.isStreaming()) {
+	/**
+	 * Archive the active context from a selected user request or assistant message through the current
+	 * leaf. `becameBusy` reports work that started after the caller's idle check (a turn, user bash/eval, retry).
+	 */
+	async snapcompactFrom(entryId: string, becameBusy: () => boolean): Promise<CompactionResult> {
+		if (this.isCompacting || this.isBackgroundCompacting || becameBusy() || this.#host.isDisposed()) {
 			throw new Error("Session must be idle to snapcompact from a message");
 		}
 		const model = this.#model;
@@ -1004,39 +1008,65 @@ export class SessionMaintenance {
 		const sessionId = this.#host.sessionId();
 		const index = branch.findIndex(entry => entry.id === entryId);
 		const selected = branch[index];
-		const contextMessages = manager.buildSessionContext(this.#contextBuildOptions).messages;
-		let selectedIndex = -1;
-		if (
-			selected?.type === "message" ||
-			(selected?.type === "custom_message" && customMessageEntryMessage(selected))
-		) {
-			// Mark only the selected entry so equal requests cannot be confused,
-			// including across context boundaries.
-			const marker = {};
-			const markedBranch = branch.slice();
-			const markedMessage = selected.type === "message" ? { ...selected.message } : undefined;
-			markedBranch[index] =
-				selected.type === "message" ? { ...selected, message: markedMessage! } : { ...selected, details: marker };
-			const markedMessages = buildSessionContext(
-				markedBranch,
-				leafId,
-				undefined,
-				this.#contextBuildOptions,
-			).messages;
-			selectedIndex = markedMessages.findIndex(
-				message => message === markedMessage || (message.role === "custom" && message.details === marker),
-			);
+		const eligible =
+			selected?.type === "message"
+				? isUserRequestEntry(selected) || selected.message.role === "assistant"
+				: selected?.type === "custom_message" &&
+					isUserRequestEntry(selected) &&
+					!!customMessageEntryMessage(selected);
+		if (!leafId || !eligible || !selected) {
+			throw new Error("Selected message is not on the active branch");
 		}
-		if (
-			!leafId ||
-			!selected ||
-			(selected.type !== "message" && selected.type !== "custom_message") ||
-			!isUserRequestEntry(selected) ||
-			selectedIndex < 0
-		) {
-			throw new Error("Selected message is not a user message in the active context");
+		// Rebuild only the selected journal suffix. Compaction summaries may include
+		// older history, and reset markers must not hide selected journal messages.
+		const suffix: SessionEntry[] = [];
+		for (const entry of branch.slice(index)) {
+			if (
+				entry.type === "compaction" ||
+				entry.type === "reset_boundary" ||
+				(entry.type === "custom" && entry.customType === CONTEXT_NOTES_ENTRY_TYPE)
+			)
+				continue;
+			const parentId = suffix.at(-1)?.id ?? null;
+			if (
+				entry.type === "message" &&
+				entry.message.role === "assistant" &&
+				!entry.message.retryRecovery &&
+				(entry.message.stopReason === "error" || entry.message.stopReason === "aborted") &&
+				entry.message.content.some(block => block.type === "text" && block.text.trim())
+			) {
+				// A failed turn with visible text is part of the transcript the selection archives.
+				suffix.push({ ...entry, parentId, message: { ...entry.message, stopReason: "stop" } });
+			} else {
+				suffix.push({ ...entry, parentId });
+			}
 		}
-		const messages = contextMessages.slice(selectedIndex);
+		// Mark only the selected entry so equal requests cannot be confused.
+		const marker = Symbol("selected-entry");
+		const first = suffix[0];
+		if (first?.type === "message") {
+			suffix[0] = { ...first, message: Object.assign({ ...first.message }, { [marker]: true }) };
+		} else if (selected.type === "custom_message") {
+			suffix[0] = { ...selected, parentId: null, details: marker };
+		}
+		const rebuilt = buildSessionContext(suffix, suffix.at(-1)?.id, undefined, this.#contextBuildOptions).messages;
+		const selectedIndex = rebuilt.findIndex(
+			message => marker in message || (message.role === "custom" && message.details === marker),
+		);
+		let messages: AgentMessage[];
+		if (selectedIndex >= 0) {
+			messages = rebuilt.slice(selectedIndex);
+		} else if (
+			selected.type === "message" &&
+			selected.message.role === "assistant" &&
+			!selected.message.retryRecovery
+		) {
+			// Failed or empty assistant turns are filtered from model replay, but
+			// remain selectable transcript rows.
+			messages = [selected.message, ...rebuilt];
+		} else {
+			throw new Error("Selected message cannot be represented in the archive");
+		}
 		const settings = resolveMethodSettings(this.#compactionSettings, "snapcompact");
 		const preparation: CompactionPreparation = {
 			firstKeptEntryId: entryId,
@@ -1087,21 +1117,29 @@ export class SessionMaintenance {
 			if (this.#projectSnapcompactContextTokens(preparation, result) > this.#contextTokenBudget(settings)) {
 				throw new Error("snapcompact archive exceeds the context budget");
 			}
-			if (
-				controller.signal.aborted ||
-				this.#host.isStreaming() ||
-				this.#host.sessionId() !== sessionId ||
-				manager.getLeafId() !== leafId ||
-				this.#model !== model
-			) {
-				throw new Error("Session changed while preparing the snapcompact archive");
-			}
+			const assertUnchanged = () => {
+				if (
+					controller.signal.aborted ||
+					becameBusy() ||
+					this.#host.isDisposed() ||
+					this.#host.sessionManager !== manager ||
+					this.#host.sessionId() !== sessionId ||
+					manager.getLeafId() !== leafId ||
+					this.#model !== model
+				) {
+					throw new Error("Session changed while preparing the snapcompact archive");
+				}
+			};
+			assertUnchanged();
+			await manager.ensureOnDisk();
+			assertUnchanged();
+			this.cancelSpeculation();
 			await this.#commitCompactionEntry({
 				summary: result.summary,
 				shortSummary: result.shortSummary,
 				firstKeptEntryId: "",
 				tokensBefore: result.tokensBefore,
-				details: result.details,
+				details: { ...result.details, selectedRange: true },
 				fromExtension: false,
 				preserveData: result.preserveData,
 				method: "snapcompact",
@@ -1109,6 +1147,7 @@ export class SessionMaintenance {
 				advisorResetReason: "snapcompact-from",
 				detachExtensionEmit: true,
 			});
+			await manager.flush();
 			return {
 				...result,
 				firstKeptEntryId: "",
@@ -1118,6 +1157,7 @@ export class SessionMaintenance {
 			if (this.#compactionAbortController === controller) this.#compactionAbortController = undefined;
 			if (this.#manualCompactionCleanup === cleanup.promise) this.#manualCompactionCleanup = undefined;
 			cleanup.resolve();
+			this.#host.drainStrandedQueuedMessages();
 		}
 	}
 
@@ -6220,6 +6260,11 @@ export class SessionMaintenance {
 					: {}),
 			};
 		}
+		// A selected-range archive also keeps its notebook boundary.
+		const rebuiltDetails: unknown =
+			isRecord(staleEntry.details) && staleEntry.details.selectedRange === true
+				? { ...result.details, selectedRange: true }
+				: result.details;
 
 		const rebuiltEntryId = this.#host.sessionManager.appendCompaction(
 			result.summary,
@@ -6227,7 +6272,7 @@ export class SessionMaintenance {
 			result.firstKeptEntryId,
 			result.tokensBefore,
 			{
-				details: result.details,
+				details: rebuiltDetails,
 				preserveData: result.preserveData,
 				method: "snapcompact",
 				idle: staleEntry.idle,
