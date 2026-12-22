@@ -28,6 +28,9 @@
 
 - Collab web guests now render only the host's active session branch and follow later leaf changes
 - Web guests with write access can choose "Snapcompact from here" on a prompt in the transcript when the host supports it
+### Fixed
+
+- Hid the host's collab join notice in the web guest.
 
 ## [19.5.1] - 2026-12-11
 
