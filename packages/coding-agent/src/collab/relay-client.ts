@@ -60,12 +60,14 @@ export const RELAY_SILENCE_LIMIT_MS = 40_000;
 /**
  * Ceiling on the queue's summed charge: a frame's serialized length, or the bytes a
  * lazy batch's iterator keeps reachable, plus {@link PENDING_SEND_OVERHEAD_BYTES} per
- * entry. The head's charge is waived (see {@link CollabSocket.#fits}), so the true
- * ceiling is this plus one entry. It is the queue's only global bound: a flood of tiny
- * frames is bounded by the same number as a few large ones. There is deliberately no
- * entry-count cap: a welcome snapshot holds the head for as long as the relay takes to
- * drain it, and a count cap would end the room for the live frames a busy agent emits
- * meanwhile, however little memory they hold (#17286).
+ * entry. One entry's charge is waived (see {@link CollabSocket.#chargedBytes}), so the
+ * true ceiling is this plus one entry. It is the queue's only global bound: a flood of
+ * tiny frames is bounded by the same number as a few large ones. There is deliberately
+ * no entry-count cap: a welcome snapshot drains for as long as the relay takes, and a
+ * count cap would end the room for the live frames a busy agent emits meanwhile,
+ * however little memory they hold (#17286). Those frames go out ahead of the
+ * snapshot's chunks, so they only queue as long as the uplink is slower than the
+ * agent; past this bound the host drops the backlog and resyncs its guests.
  */
 const MAX_PENDING_SEND_BYTES = 16 * 1024 * 1024;
 /** Charged per queued entry on top of its payload: the entry record, its iterator, and its seal promise. */
@@ -93,11 +95,13 @@ const REGULAR_BYTES_PER_BATCH_TURN = 512 * 1024;
 interface PendingSend {
 	frames: Iterator<CollabFrame | string>;
 	targetPeer: number;
-	/** Payload charged against {@link MAX_PENDING_SEND_BYTES} on top of the per-entry overhead; waived while this entry is the head. */
+	/** Payload charged against {@link MAX_PENDING_SEND_BYTES} on top of the per-entry overhead; waived for the queue's one waived entry (see {@link CollabSocket.#chargedBytes}). */
 	bytes: number;
-	/** Materializes frames as the transport drains; the welcome-plus-snapshot batch. */
+	/** Storage retained by several batches at once, charged once however many batches hold it. */
+	shared?: SharedRetention;
+	/** The welcome-plus-snapshot batch: it supersedes the peer's queued welcome and is materialized as the transport drains. */
 	lazy: boolean;
-	/** Whether the welcome frame has been sent. */
+	/** Whether the first frame has been sent. */
 	started?: boolean;
 	/** Frames at the start of a snapshot that must precede later regular traffic. */
 	prefixRemaining?: number;
@@ -106,8 +110,6 @@ interface PendingSend {
 	cancelled: boolean;
 	/** One regular frame; false for a lazy batch. */
 	eager: boolean;
-	/** A snapshot batch, replaced by the next snapshot queued for its peer. */
-	snapshot: boolean;
 	/** Queue order; a batch never goes ahead of a regular frame queued before it. */
 	seq: number;
 	/** The frame's JSON while a later superseding send may still replace it; cleared once it is pulled for sealing. */
@@ -118,6 +120,11 @@ interface PendingSend {
 	head?: CollabFrame | string;
 	/** Supersession key from {@link CollabSocket.sendLatest}; a newer send under it cancels this one while queued. */
 	key?: string;
+}
+
+/** Bytes retained by every batch that references this object; the queue charges them once. */
+export interface SharedRetention {
+	retainedBytes: number;
 }
 
 export interface CollabSocketOptions {
@@ -271,7 +278,11 @@ export class CollabSocket {
 	 *
 	 * @returns whether the newest frame was admitted.
 	 */
-	sendLatest(key: string, frame: CollabFrame | EncodedFrame, merge?: (waiting: string) => CollabFrame | EncodedFrame | undefined): boolean {
+	sendLatest(
+		key: string,
+		frame: CollabFrame | EncodedFrame,
+		merge?: (waiting: string) => CollabFrame | EncodedFrame | undefined,
+	): boolean {
 		const head = this.#nextPending();
 		let queued = frame;
 		if (merge) {
@@ -292,7 +303,13 @@ export class CollabSocket {
 		return this.#sendOne(queued, 0, key, false, merge !== undefined);
 	}
 
-	#sendOne(frame: CollabFrame | EncodedFrame, targetPeer: number, key?: string, advisory = false, replaceable = false): boolean {
+	#sendOne(
+		frame: CollabFrame | EncodedFrame,
+		targetPeer: number,
+		key?: string,
+		advisory = false,
+		replaceable = false,
+	): boolean {
 		if (this.#closed) return false;
 		let serialized: string;
 		try {
@@ -338,12 +355,14 @@ export class CollabSocket {
 		retainedBytes: number,
 		supersede = true,
 		prefix = 1,
+		shared?: SharedRetention,
 	): boolean {
 		if (this.#closed) return false;
 		return this.#enqueueSend({
 			frames: frames[Symbol.iterator](),
 			targetPeer,
 			bytes: retainedBytes,
+			shared,
 			lazy: supersede,
 			prefixRemaining: supersede ? prefix : 0,
 			advisory: false,
@@ -422,8 +441,11 @@ export class CollabSocket {
 	 * - Over capacity, advisories and targeted work never evict another peer: an
 	 *   advisory is refused, targeted work may only displace queued advisories.
 	 *   A replica-bearing broadcast displaces advisories, then sheds the peer
-	 *   holding most of the exhausted resource; a host-wide overload resyncs guests.
-	 * - One draining batch is not charged, so a session larger than the budget is shareable.
+	 *   holding most of the exhausted resource, as long as shedding peers can make
+	 *   room. A queue the broadcasts alone fill is the sender's own overload: a
+	 *   host drops it and has its owner resync every guest ({@link onBacklogDropped}),
+	 *   a guest ends.
+	 * - One welcome is not charged, so a session larger than the budget is shareable.
 	 *
 	 * @returns whether the entry was queued; a refused entry's `onPrepared` has run.
 	 */
@@ -447,7 +469,10 @@ export class CollabSocket {
 			if (entry.advisory) return this.#refuse(entry);
 			this.#discardWhere(pending => pending.advisory);
 			while (!this.#fits(entry, true)) {
-				if (this.#shedHeaviestPeer()) continue;
+				// Shedding guests only helps if it can make room: when the broadcasts alone
+				// fill the queue it would cost every guest its backlog for nothing, so the
+				// overload is the host's own.
+				if (this.#broadcastsFit(entry) && this.#shedHeaviestPeer(entry)) continue;
 				this.#failOverload();
 				return this.#refuse(entry);
 			}
@@ -468,26 +493,71 @@ export class CollabSocket {
 	 * waiver for one snapshot when present, including an incoming snapshot.
 	 */
 	#fits(entry: PendingSend, withAdvisories: boolean, without?: (pending: PendingSend) => boolean): boolean {
-		const eligible = this.#pendingSends.filter(pending => (withAdvisories || !pending.advisory) && !without?.(pending));
+		const eligible = this.#pendingSends.filter(
+			pending => (withAdvisories || !pending.advisory) && !without?.(pending),
+		);
 		return this.#chargedBytes(eligible, entry) <= MAX_PENDING_SEND_BYTES;
 	}
 
 	/**
-	 * What the queue holds, plus {@link entry}, less the one waived entry: a welcome
-	 * already draining, else any queued welcome, else the incoming welcome, else the
-	 * first entry. Draining entries rotate through the queue, so the waiver follows
-	 * the welcome rather than the queue's position.
+	 * What the queue holds, plus {@link entry}, less the one waived entry.
 	 */
 	#chargedBytes(eligible: PendingSend[], entry: PendingSend): number {
-		const waived =
-			eligible.find(pending => pending.lazy && pending.started) ??
-			eligible.find(pending => pending.lazy) ??
-			(entry.lazy ? entry : (eligible[0] ?? entry));
+		const all = [...eligible, entry];
+		return this.#charge(all, this.#waivedEntry(all));
+	}
+
+	/**
+	 * The entry whose charge is waived: the largest welcome (the one draining, among
+	 * equals), which lets a session larger than the budget through however small the
+	 * welcomes queued beside it; with no welcome, the first entry. Welcomes rotate
+	 * through the queue as they drain, so the waiver follows the welcome, not a queue
+	 * position.
+	 */
+	#waivedEntry(all: PendingSend[]): PendingSend {
+		const weight = (pending: PendingSend): number => pending.bytes + (pending.shared?.retainedBytes ?? 0);
+		let waived: PendingSend | undefined;
+		for (const pending of all) {
+			if (!pending.lazy) continue;
+			if (
+				!waived ||
+				weight(pending) > weight(waived) ||
+				(weight(pending) === weight(waived) && pending.started && !waived.started)
+			) {
+				waived = pending;
+			}
+		}
+		return waived ?? all[0]!;
+	}
+
+	/** The charge of {@link entries}, less {@link waived} and storage a waived entry shares with them. */
+	#charge(entries: PendingSend[], waived: PendingSend): number {
+		const shared = new Set<SharedRetention>();
+		if (waived.shared) shared.add(waived.shared);
 		let charged = 0;
-		for (const pending of [...eligible, entry]) {
-			if (pending !== waived) charged += pending.bytes + PENDING_SEND_OVERHEAD_BYTES;
+		for (const pending of entries) {
+			if (pending === waived) continue;
+			charged += pending.bytes + PENDING_SEND_OVERHEAD_BYTES;
+			if (pending.shared && !shared.has(pending.shared)) {
+				shared.add(pending.shared);
+				charged += pending.shared.retainedBytes;
+			}
 		}
 		return charged;
+	}
+
+	/**
+	 * Whether the broadcasts alone fit once every guest is shed. A welcome's waiver
+	 * passes to the first broadcast then, since the welcome's bytes really are freed;
+	 * a waiver held by a targeted entry that is no welcome is lost, not moved: shedding
+	 * that guest frees only the entry, and must not count as room for the next broadcast.
+	 */
+	#broadcastsFit(entry: PendingSend): boolean {
+		const all = [...this.#pendingSends, entry];
+		const waived = this.#waivedEntry(all);
+		const broadcasts = all.filter(pending => pending.targetPeer === 0);
+		const waiver = waived.lazy ? (broadcasts[0] ?? waived) : waived;
+		return this.#charge(broadcasts, waiver) <= MAX_PENDING_SEND_BYTES;
 	}
 
 	#pendingForPeer(peerId: number, without?: (pending: PendingSend) => boolean): number {
@@ -499,22 +569,29 @@ export class CollabSocket {
 	}
 
 	/**
-	 * Shed the peer holding the largest charge. A head's waived bytes still count: its
-	 * drain is what holds every later entry. False when no peer holds any.
+	 * Shed the peer whose backlog frees the most of the queue's charge, measured as
+	 * what the charge falls by without it: bytes shared with another peer's batch
+	 * stay charged, and a waived welcome frees only the entry that takes over its
+	 * waiver. False when no peer holds any entries.
 	 */
-	#shedHeaviestPeer(): boolean {
-		const load = new Map<number, number>();
+	#shedHeaviestPeer(entry: PendingSend): boolean {
+		const peers = new Set<number>();
 		for (const pending of this.#pendingSends) {
-			if (pending.targetPeer === 0) continue;
-			const charge = pending.bytes + PENDING_SEND_OVERHEAD_BYTES;
-			load.set(pending.targetPeer, (load.get(pending.targetPeer) ?? 0) + charge);
+			if (pending.targetPeer !== 0) peers.add(pending.targetPeer);
 		}
+		const charged = this.#chargedBytes(this.#pendingSends, entry);
 		let heaviest = 0;
-		let most = 0;
-		for (const [peerId, amount] of load) {
-			if (amount > most) {
+		let most = Number.NEGATIVE_INFINITY;
+		for (const peerId of peers) {
+			const freed =
+				charged -
+				this.#chargedBytes(
+					this.#pendingSends.filter(pending => pending.targetPeer !== peerId),
+					entry,
+				);
+			if (freed > most) {
 				heaviest = peerId;
-				most = amount;
+				most = freed;
 			}
 		}
 		if (heaviest === 0) return false;

@@ -233,6 +233,21 @@ describe("CollabSocket send budget", () => {
 		expect(closes).toEqual([]);
 	});
 
+	it("drops a host's backlog and reports it instead of ending the connection or shedding a guest", async () => {
+		const { socket, shed, closes } = await openSocket();
+		let dropped = 0;
+		socket.onBacklogDropped = () => dropped++;
+		// A guest's queued page holds the waiver; the broadcasts behind it overflow the budget by themselves,
+		// so shedding the guest would free no room.
+		expect(socket.sendBatch(welcomeBatch("page"), GREEDY, 1024, false)).toBe(true);
+		const big = "x".repeat(MiB);
+		for (let i = 0; i < 20; i++) socket.send({ t: "bye", reason: big });
+		expect(dropped).toBe(1);
+		expect(shed).toEqual([]);
+		expect(closes).toEqual([]);
+		expect(socket.isOpen).toBe(true);
+	});
+
 	it("does not shed a below-budget snapshot for the live traffic queued behind it", async () => {
 		const { socket, shed } = await openSocket({ stubEncrypt: false });
 		expect(socket.sendBatch(welcomeBatch("joiner"), 5, 15 * MiB)).toBe(true);
@@ -258,22 +273,62 @@ describe("CollabSocket send budget", () => {
 		for (let peer = 1; peer <= 8; peer++) expect(ws.targets().filter(p => p === peer)).toHaveLength(32);
 	}, 15_000);
 
-	it("refuses an oversized welcome behind a replica broadcast, keeping a peer's already queued welcome", async () => {
+	it("refuses an oversized welcome while another holds the waiver, keeping a peer's already queued welcome", async () => {
 		const { socket, ws, shed } = await openSocket();
-		// What makes room for a join is the advisory classification, not being a broadcast: a `bye`
-		// carries replica state, so the join is refused and the caller undoes its registration.
+		// One draining batch is not charged however large, so the first oversized welcome is admitted;
+		// the next has nothing to be waived by and is refused, and the caller undoes its registration.
 		socket.send({ t: "bye", reason: "the turn ended" });
 		expect(socket.sendBatch(welcomeBatch("first welcome"), 5, 1024)).toBe(true);
+		expect(socket.sendBatch(welcomeBatch("oversized"), 6, 17 * MiB)).toBe(true);
 		expect(socket.sendBatch(welcomeBatch("second welcome"), 5, 17 * MiB)).toBe(false);
-		expect(socket.sendBatch(welcomeBatch("newcomer"), 6, 17 * MiB)).toBe(false);
+		expect(socket.sendBatch(welcomeBatch("newcomer"), 7, 17 * MiB)).toBe(false);
 
-		await pump(ws, () => ws.targets().includes(5));
+		await pump(ws, () => ws.targets().includes(5) && ws.targets().includes(6));
 		expect(ws.targets()).toContain(0);
 		expect(ws.targets().filter(peer => peer === 5)).toHaveLength(1);
-		expect(ws.targets()).not.toContain(6);
+		expect(ws.targets().filter(peer => peer === 6)).toHaveLength(1);
+		expect(ws.targets()).not.toContain(7);
 		expect(shed).toEqual([]);
 		expect(socket.isOpen).toBe(true);
 	}, 15_000);
+
+	it("charges retained snapshots once per shared allocation and releases ownership on drop", async () => {
+		const { socket } = await openSocket();
+		const shared = { retainedBytes: 32 * MiB };
+		const independent = { retainedBytes: 17 * MiB };
+		expect(socket.sendBatch(welcomeBatch("a"), 1, 0, true, 1, shared)).toBe(true);
+		expect(socket.sendBatch(welcomeBatch("b"), 2, 0, true, 1, shared)).toBe(true);
+		expect(socket.sendBatch(welcomeBatch("c"), 3, 0, true, 1, independent)).toBe(false);
+		socket.dropPeer(1);
+		expect(socket.sendBatch(welcomeBatch("c"), 3, 0, true, 1, independent)).toBe(false);
+		socket.dropPeer(2);
+		expect(socket.sendBatch(welcomeBatch("c"), 3, 0, true, 1, independent)).toBe(true);
+	});
+
+	it("sheds the peer that releases charged bytes instead of a shared waived snapshot", async () => {
+		const { socket, shed } = await openSocket();
+		const shared = { retainedBytes: 32 * MiB };
+		const returned: number[] = [];
+		const tracked = (peer: number): Iterable<CollabFrame> => {
+			const iterator = welcomeBatch("x")[Symbol.iterator]();
+			return {
+				[Symbol.iterator]: () => ({
+					next: () => iterator.next(),
+					return: () => {
+						returned.push(peer);
+						return { done: true, value: undefined };
+					},
+				}),
+			};
+		};
+		expect(socket.sendBatch(tracked(1), 1, 0, true, 1, shared)).toBe(true);
+		expect(socket.sendBatch(tracked(2), 2, 0, true, 1, shared)).toBe(true);
+		expect(socket.sendBatch(tracked(3), 3, 0, true, 1, { retainedBytes: 15 * MiB })).toBe(true);
+		expect(socket.send({ t: "bye", reason: "x".repeat(2 * MiB) })).toBe(true);
+		await flushUntil(() => shed.length > 0, "peer was not shed");
+		expect(shed).toEqual([3]);
+		expect(returned).toEqual([3]);
+	});
 
 	it("delivers a snapshot larger than the whole send budget into an empty queue", async () => {
 		const { socket, ws, closes } = await openSocket({ buffered: 0, real: true });
@@ -284,60 +339,39 @@ describe("CollabSocket send budget", () => {
 	});
 
 	it("admits one oversized snapshot behind a blocked regular frame", async () => {
-		BackpressuredWebSocket.instances = [];
-		BackpressuredWebSocket.initialBufferedAmount = HIGH_WATER_MARK;
-		globalThis.WebSocket = BackpressuredWebSocket as unknown as typeof WebSocket;
-		const key = await importRoomKey(generateRoomKey());
-		const socket = new CollabSocket({ wsUrl: "ws://localhost:8788/r/oversized-behind", role: "host", key });
-		try {
-			socket.connect();
-			const ws = BackpressuredWebSocket.instances[0]!;
-			ws.open();
-			expect(socket.send({ t: "error", message: "prior" })).toBe(true);
-			expect(socket.sendBatch(welcomeBatch("snapshot"), 7, 64 * 1024 * 1024)).toBe(true);
-			expect(socket.sendBatch(welcomeBatch("another"), 8, 64 * 1024 * 1024)).toBe(false);
-			await waitUntil(() => {
-				ws.bufferedAmount = 0;
-				return ws.sent.length === 2;
-			}, "queued frames never drained");
-			const frames = await Promise.all(ws.sent.map(bytes => open(key, unpackEnvelope(bytes)!.payload)));
-			expect(frames).toEqual([{ t: "error", message: "prior" }, { t: "error", message: "snapshot" }]);
-		} finally {
-			socket.close();
-		}
+		const { socket, ws, key } = await openSocket({ real: true });
+		expect(socket.send({ t: "error", message: "prior" })).toBe(true);
+		expect(socket.sendBatch(welcomeBatch("snapshot"), 7, 64 * MiB)).toBe(true);
+		expect(socket.sendBatch(welcomeBatch("another"), 8, 64 * MiB)).toBe(false);
+		await pump(ws, () => ws.sent.length === 2);
+		const frames = await Promise.all(ws.sent.map(bytes => open(key, unpackEnvelope(bytes)!.payload)));
+		expect(frames).toEqual([
+			{ t: "error", message: "prior" },
+			{ t: "error", message: "snapshot" },
+		]);
 	});
 
 	it("orders the snapshot prefix before settlement while live traffic overtakes chunks", async () => {
-		BackpressuredWebSocket.instances = [];
-		BackpressuredWebSocket.initialBufferedAmount = HIGH_WATER_MARK;
-		globalThis.WebSocket = BackpressuredWebSocket as unknown as typeof WebSocket;
-		const key = await importRoomKey(generateRoomKey());
-		const socket = new CollabSocket({ wsUrl: "ws://localhost:8788/r/prefix", role: "host", key });
+		const { socket, ws, key } = await openSocket({ real: true });
 		const frames: CollabFrame[] = [
 			{ t: "error", message: "welcome" },
 			{ t: "ui-request", request: { reqId: 1, kind: "select", title: "ask", options: [{ label: "yes" }] } },
 			{ t: "snapshot-chunk", entries: [], final: false },
 			{ t: "snapshot-chunk", entries: [], final: true },
 		];
-		try {
-			socket.connect();
-			const ws = BackpressuredWebSocket.instances[0]!;
-			ws.open();
-			expect(socket.send({ t: "error", message: "prior" }, 7)).toBe(true);
-			expect(socket.sendBatch(frames, 7, 0, true, 2)).toBe(true);
-			expect(socket.send({ t: "ui-request-end", reqId: 1 }, 7)).toBe(true);
-			await waitUntil(() => {
-				ws.bufferedAmount = 0;
-				return ws.sent.length === 6;
-			}, "prefix and settlement never drained");
-			const received = await Promise.all(ws.sent.map(bytes => open(key, unpackEnvelope(bytes)!.payload)));
-			expect(received).toEqual([
-				{ t: "error", message: "prior" }, frames[0], frames[1],
-				{ t: "ui-request-end", reqId: 1 }, frames[2], frames[3],
-			]);
-		} finally {
-			socket.close();
-		}
+		expect(socket.send({ t: "error", message: "prior" }, 7)).toBe(true);
+		expect(socket.sendBatch(frames, 7, 0, true, 2)).toBe(true);
+		expect(socket.send({ t: "ui-request-end", reqId: 1 }, 7)).toBe(true);
+		await pump(ws, () => ws.sent.length === 6);
+		const received = await Promise.all(ws.sent.map(bytes => open(key, unpackEnvelope(bytes)!.payload)));
+		expect(received).toEqual([
+			{ t: "error", message: "prior" },
+			frames[0]!,
+			frames[1]!,
+			{ t: "ui-request-end", reqId: 1 },
+			frames[2]!,
+			frames[3]!,
+		]);
 	});
 
 	it("delivers live traffic ahead of lazy snapshot chunks through a slow transport", async () => {
@@ -369,9 +403,52 @@ describe("CollabSocket send budget", () => {
 		expect(snapshot.filter(frame => frame.final)).toEqual([snapshot[299]!]);
 	});
 
-	it("keeps no flush bookkeeping for sends it refused behind a blocked head", async () => {
+	it("replaces a peer's queued snapshot with its next one but keeps the peer's other frames", async () => {
+		const { socket, ws, key } = await openSocket({ real: true });
+		const pulled: string[] = [];
+		function* chunks(name: string): Generator<CollabFrame> {
+			for (let i = 0; i < 3; i++) {
+				pulled.push(`${name}${i}`);
+				yield { t: "snapshot-chunk", entries: [], final: i === 2 };
+			}
+		}
+		socket.sendBatch(chunks("old"), 7, 0);
+		socket.send({ t: "error", message: "prompt refused" }, 7);
+		socket.sendBatch(chunks("new"), 7, 0);
+		await pump(ws, () => ws.sent.length >= 4);
+		const received: CollabFrame[] = [];
+		for (const bytes of ws.sent) received.push(await open(key, unpackEnvelope(bytes)!.payload));
+		expect(received[0]).toEqual({ t: "error", message: "prompt refused" });
+		expect(received.slice(1).map(frame => frame.t)).toEqual(["snapshot-chunk", "snapshot-chunk", "snapshot-chunk"]);
+		expect(pulled).toEqual(["new0", "new1", "new2"]);
+	});
+
+	it("keeps a peer's queued history page when its next snapshot replaces the last one", async () => {
+		const { socket, ws, key } = await openSocket({ real: true });
+		const pulled: string[] = [];
+		function* chunks(name: string): Generator<CollabFrame> {
+			for (let i = 0; i < 2; i++) {
+				pulled.push(`${name}${i}`);
+				yield { t: "snapshot-chunk", entries: [], final: i === 1 };
+			}
+		}
+		function* page(): Generator<CollabFrame> {
+			pulled.push("page");
+			yield { t: "history", reqId: 1, entries: [], final: true, startId: null, hasEarlier: false };
+		}
+		socket.sendBatch(chunks("old"), 7, 0);
+		socket.sendBatch(page(), 7, 0, false);
+		socket.sendBatch(chunks("new"), 7, 0);
+		await pump(ws, () => ws.sent.length >= 3);
+		const received: CollabFrame[] = [];
+		for (const bytes of ws.sent) received.push(await open(key, unpackEnvelope(bytes)!.payload));
+		expect(received.map(frame => frame.t).sort()).toEqual(["history", "snapshot-chunk", "snapshot-chunk"]);
+		expect(pulled.sort()).toEqual(["new0", "new1", "page"]);
+	});
+
+	it("keeps no flush bookkeeping for sends it refused behind a stalled transport", async () => {
 		const { socket } = await openSocket();
-		// A snapshot stalled at the head keeps the broadcast behind it unprepared, so flush() stays pending.
+		// A stalled snapshot and the broadcast queued beside it: flush() has not settled when the sends below are refused.
 		socket.sendBatch(welcomeBatch("stalled snapshot"), GREEDY, 0);
 		expect(socket.send({ t: "error", message: "broadcast behind the snapshot" })).toBe(true);
 		let settled = false;
@@ -482,43 +559,6 @@ describe("CollabSocket across connections", () => {
 		await pump(second, () => second.sent.length > 0);
 		expect(second.targets()).toEqual([1]);
 	}, 15_000);
-
-	it("keeps a peer's queued history page when its next snapshot replaces the last one", async () => {
-		BackpressuredWebSocket.instances = [];
-		BackpressuredWebSocket.initialBufferedAmount = HIGH_WATER_MARK;
-		globalThis.WebSocket = BackpressuredWebSocket as unknown as typeof WebSocket;
-		const key = await importRoomKey(generateRoomKey());
-		const socket = new CollabSocket({ wsUrl: "ws://localhost:8788/r/rewelcome-page", role: "host", key });
-		const pulled: string[] = [];
-		function* chunks(name: string): Generator<CollabFrame> {
-			for (let i = 0; i < 2; i++) {
-				pulled.push(`${name}${i}`);
-				yield { t: "snapshot-chunk", entries: [], final: i === 1 };
-			}
-		}
-		function* page(): Generator<CollabFrame> {
-			pulled.push("page");
-			yield { t: "history", reqId: 1, entries: [], final: true, startId: null, hasEarlier: false };
-		}
-		try {
-			socket.connect();
-			const ws = BackpressuredWebSocket.instances[0]!;
-			ws.open();
-			socket.sendBatch(chunks("old"), 7, 0);
-			socket.sendBatch(page(), 7, 0, false);
-			socket.sendBatch(chunks("new"), 7, 0);
-			await waitUntil(() => {
-				ws.bufferedAmount = 0;
-				return ws.sent.length >= 3;
-			}, "the page and the new snapshot never went out");
-			const received: CollabFrame[] = [];
-			for (const bytes of ws.sent) received.push(await open(key, unpackEnvelope(bytes)!.payload));
-			expect(received.map(frame => frame.t).sort()).toEqual(["history", "snapshot-chunk", "snapshot-chunk"]);
-			expect(pulled.sort()).toEqual(["new0", "new1", "page"]);
-		} finally {
-			socket.close();
-		}
-	});
 
 	it("does not send a previous connection's frame after close during encryption", async () => {
 		const release = Promise.withResolvers<ArrayBuffer>();
