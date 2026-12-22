@@ -72,7 +72,6 @@ import {
 	MAX_REPLICATED_PAYLOAD_BYTES,
 	oversizedEntryNotice,
 	type ReplicatedEntry,
-	replicationByteLength,
 	serializeReplicatedEntry,
 	serializeReplicatedEvent,
 } from "./replication-shrink";
@@ -317,6 +316,8 @@ interface WelcomeSnapshot {
 	json: string[];
 	bytes: number[];
 	history: HistoryWindow | undefined;
+	/** Bytes the serialized entries keep reachable; the send queue charges them once for all trains. */
+	retainedBytes: number;
 	/** Chunk trains that send it. */
 	trains: number;
 }
@@ -1235,7 +1236,15 @@ export class CollabHost {
 		let retainedBytes = Buffer.byteLength(welcome);
 		for (const bytes of snapshotEntries.bytes) retainedBytes += bytes;
 		for (const ask of asks) retainedBytes += Buffer.byteLength(ask);
-		if (!socket.sendBatch(this.#welcomeBatch(welcome, snapshotEntries, asks), fromPeer, retainedBytes, true, 1 + asks.length)) {
+		if (
+			!socket.sendBatch(
+				this.#welcomeBatch(welcome, snapshotEntries, asks, true),
+				fromPeer,
+				retainedBytes,
+				true,
+				1 + asks.length,
+			)
+		) {
 			// The guest applies nothing before a welcome, so record nothing for it either.
 			if (registered) this.#peers.set(fromPeer, registered);
 			else this.#peers.delete(fromPeer);
@@ -1297,14 +1306,35 @@ export class CollabHost {
 		});
 		for (const { peerId, peer, snapshot } of trains) {
 			peer.tail = snapshot.history !== undefined;
-			const welcome = encodeFrame({ t: "welcome", proto: COLLAB_PROTO, header: snapshot.header, state, agents,
-				entryCount: snapshot.json.length, readOnly: peer.canWrite ? undefined : true, history: snapshot.history });
-			const replayed = peer.canWrite ? [...this.#pendingUi.values()].filter(pending => !pending.responsePending) : [];
-			const asks = replayed.map(pending => encodeFrame({ t: "ui-request", request: pending.request }));
+			const welcome = encodeFrame({
+				t: "welcome",
+				proto: COLLAB_PROTO,
+				header: snapshot.header,
+				state,
+				agents,
+				entryCount: snapshot.json.length,
+				readOnly: peer.canWrite ? undefined : true,
+				history: snapshot.history,
+			});
+			const replayed = peer.canWrite
+				? [...this.#pendingUi.values()].filter(pending => !pending.responsePending)
+				: [];
+			const asks = replayed.map(pending => pending.frame);
+			// Trains sharing a snapshot are charged for it once, through `shared`.
+			const shared = snapshot.trains > 1;
 			let retainedBytes = Buffer.byteLength(welcome);
-			for (const bytes of snapshot.bytes) retainedBytes += bytes;
+			if (!shared) retainedBytes += snapshot.retainedBytes;
 			for (const ask of asks) retainedBytes += Buffer.byteLength(ask);
-			if (socket.sendBatch(this.#welcomeBatch(welcome, snapshot, asks, snapshot.trains === 1), peerId, retainedBytes, true, 1 + asks.length)) {
+			if (
+				socket.sendBatch(
+					this.#welcomeBatch(welcome, snapshot, asks, snapshot.trains === 1),
+					peerId,
+					retainedBytes,
+					true,
+					1 + asks.length,
+					shared ? snapshot : undefined,
+				)
+			) {
 				for (const pending of replayed) pending.recipients.add(peerId);
 			} else {
 				this.#handlePeerOverload(peerId);
@@ -1343,8 +1373,14 @@ export class CollabHost {
 	#welcomeSnapshot(tailRequest: TailRequest | null): WelcomeSnapshot {
 		const tail = tailRequest ? this.#selectTail(tailRequest.maxBytes) : null;
 		const snapshot = tail ?? this.#ctx.sessionManager.snapshotForReplication();
-		const { json, bytes } = this.#serializeSnapshotEntries(snapshot.entries.filter(isWireSessionEntry));
-		return { header: snapshot.header, json, bytes, history: tail?.history, trains: 0 };
+		const { json, bytes } = this.#serializeSnapshotEntries(
+			snapshot.entries
+				.filter(isWireSessionEntry)
+				.map(entry => linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id))),
+		);
+		let retainedBytes = 0;
+		for (const size of bytes) retainedBytes += size;
+		return { header: snapshot.header, json, bytes, history: tail?.history, retainedBytes, trains: 0 };
 	}
 
 	/** `entry` as a full snapshot sends it: parent and active-leaf links name entries guests receive ({@link linkToWireAncestors}). */
