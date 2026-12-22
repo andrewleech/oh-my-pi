@@ -280,7 +280,7 @@ export const Composer = memo(function Composer({
 	const startedRef = useRef(onSideRequestStarted);
 	startedRef.current = onSideRequestStarted;
 	// Refreshed below once the attachments are known; the embed API reads it on demand.
-	const hasImagesRef = useRef(false);
+	const sendSideRequestRef = useRef<(text: string) => Promise<{ agentId: string }>>(undefined!);
 
 	const sideSource = useMemo(
 		() =>
@@ -291,7 +291,7 @@ export const Composer = memo(function Composer({
 					historyCursor.current = { index: -1, draft: "" };
 					if (roomId) void clearPromptDraft(roomId).catch(() => {});
 				},
-				hasImages: () => hasImagesRef.current,
+				send: text => sendSideRequestRef.current(text),
 				onStarted: agentId => startedRef.current?.(agentId),
 			}),
 		[client, roomId, setText],
@@ -306,7 +306,47 @@ export const Composer = memo(function Composer({
 	const trimmed = text.trim();
 	const hasText = trimmed.length > 0;
 	const hasImages = attachments.length > 0 || rewindImages.length > 0;
-	hasImagesRef.current = hasImages;
+	sendSideRequestRef.current = async (message: string) => {
+		if (sendingPrompt.current || preparing || checking > 0 || savingHistory) {
+			throw new Error("Wait for the composer to finish preparing images");
+		}
+		const sent = attachments;
+		const restored = rewindImages;
+		let images: ImageContent[] | undefined;
+		if (sent.length > 0 || restored.length > 0) {
+			sendingPrompt.current = true;
+			setPreparing(true);
+			try {
+				const decision = await decidePromptSend(
+					message,
+					sent.map(a => a.file),
+					async files => {
+						const prepared =
+							files.length > 0 ? await prepareImageFiles(files) : { ok: true as const, images: [] };
+						return prepared.ok ? { ok: true, images: [...restored, ...prepared.images] } : prepared;
+					},
+					() => client.getSnapshot(),
+				);
+				if (!decision.ok) throw new Error(decision.notice);
+				images = decision.images;
+			} finally {
+				sendingPrompt.current = false;
+				if (mounted.current) setPreparing(false);
+			}
+		}
+		const result = await client.sendSideRequest(message, images);
+		if (mounted.current) {
+			for (const attachment of sent) {
+				URL.revokeObjectURL(attachment.url);
+				liveUrls.current.delete(attachment.url);
+			}
+			const sentIds = new Set(sent.map(a => a.id));
+			setAttachments(current => current.filter(a => !sentIds.has(a.id)));
+			setRewindImages(current => (current === restored ? [] : current));
+			setAttachNotice(null);
+		}
+		return result;
+	};
 	const matched = !hasImages && commands ? matchCommand(commands, trimmed) : undefined;
 	const canSend =
 		canPrompt &&

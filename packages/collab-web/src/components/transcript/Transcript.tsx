@@ -627,17 +627,6 @@ const EntryRow = memo(function EntryRow({
 						</div>
 					</Row>
 				);
-				return onSnapcompactFrom ? (
-					<PromptActions
-						entryId={entry.id}
-						onSnapcompactFrom={onSnapcompactFrom}
-						pending={snapcompactPending === true}
-					>
-						{row}
-					</PromptActions>
-				) : (
-					row
-				);
 			}
 			if (!entry.display) return null;
 			return (

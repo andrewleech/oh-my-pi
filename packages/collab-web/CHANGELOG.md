@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- Side requests started from the composer through `window.ompCollabGuest` now include the images attached to or restored in the composer, instead of being unavailable while it holds images.
 - A live replica whose resync snapshot stops arriving says hello again instead of ending the session.
 - Writable guests can use slash command autocomplete and see command results from the host.
 - Added image attachments to the browser guest prompt: paste, drop or pick images, which are downscaled and re-encoded to fit the relay frame before sending.

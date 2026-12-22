@@ -16,7 +16,6 @@ function setup(initial: Partial<SnapshotFields> = {}) {
 	const state = {
 		snap: { ...LIVE, ...initial } as SnapshotFields,
 		text: "",
-		hasImages: false,
 		sent: [] as string[],
 		started: [] as string[],
 		pending: [] as PromiseWithResolvers<{ agentId: string }>[],
@@ -36,7 +35,6 @@ function setup(initial: Partial<SnapshotFields> = {}) {
 			clear: () => {
 				state.text = "";
 			},
-			hasImages: () => state.hasImages,
 			onStarted: id => state.started.push(id),
 		}),
 	);
@@ -72,16 +70,34 @@ describe("window.ompCollabGuest availability", () => {
 		expect(embed.sideRequests).toBe(true);
 	});
 
-	it("is unavailable while the composer holds images and recovers once they are removed", async () => {
-		const { state, embed } = setup();
-		state.text = "hello";
-		state.hasImages = true;
-		expect(embed.sideRequests).toBe(false);
-		await expect(embed.submitSideRequest()).rejects.toThrow("not available");
-		expect(state.sent).toEqual([]);
-		expect(state.text).toBe("hello");
-		state.hasImages = false;
+	it("sends through the composer's own send when it supplies one, so images can ride along", async () => {
+		const state = { text: "look", sent: [] as string[], clientSent: [] as string[] };
+		const embed = createCollabGuestEmbed(
+			createGuestSideRequestSource(
+				{
+					getSnapshot: () => LIVE as GuestSnapshot,
+					sendSideRequest: async text => {
+						state.clientSent.push(text);
+						return { agentId: "client" };
+					},
+				},
+				{
+					read: () => state.text,
+					clear: () => {
+						state.text = "";
+					},
+					send: async text => {
+						state.sent.push(text);
+						return { agentId: "composer" };
+					},
+				},
+			),
+		);
 		expect(embed.sideRequests).toBe(true);
+		expect(await embed.submitSideRequest()).toEqual({ agentId: "composer" });
+		expect(state.sent).toEqual(["look"]);
+		expect(state.clientSent).toEqual([]);
+		expect(state.text).toBe("");
 	});
 
 	it("rejects submit without sending when unavailable", async () => {

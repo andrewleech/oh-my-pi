@@ -57,6 +57,8 @@ async function startHost(options: CollabHostOptions = {}): Promise<Harness> {
 		sessionManager: {
 			getSessionId: () => state.sessionId,
 			getCwd: () => "/tmp",
+			getLeafId: () => null,
+			getEntry: () => undefined,
 			snapshotForReplication: () => ({
 				header: { type: "session", id: "sess-side", timestamp: new Date().toISOString(), cwd: "/tmp" },
 				entries: [],
@@ -69,6 +71,7 @@ async function startHost(options: CollabHostOptions = {}): Promise<Harness> {
 			model: undefined,
 			thinkingLevel: undefined,
 			subscribe: () => () => {},
+			subscribeCommandMetadataChanged: () => () => {},
 			emitNotice: () => {},
 			promptCustomMessage: (message: unknown) => {
 				prompts.push(message);

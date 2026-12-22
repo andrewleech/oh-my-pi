@@ -119,6 +119,7 @@ it.each([false, true])("shows attachment controls only for writable guests (read
 	const html = renderToStaticMarkup(
 		<Composer
 			client={guestClient()}
+			entries={[]}
 			phase="live"
 			readOnly={readOnly}
 			uiRequest={null}
@@ -170,6 +171,7 @@ it("shows command availability and a finished result", () => {
 	const html = renderToStaticMarkup(
 		<Composer
 			client={guestClient()}
+			entries={[]}
 			phase="live"
 			readOnly={false}
 			uiRequest={null}

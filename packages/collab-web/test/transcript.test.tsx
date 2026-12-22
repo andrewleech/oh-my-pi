@@ -45,7 +45,12 @@ it("keeps fork available while busy and leaves rewind disabled; hides fork on a 
 		}),
 	).toEqual({ rewind: false, fork: true });
 	expect(
-		transcriptActionAvailability({ canRewind: false, actionsEnabled: false, forkEnabled: false, onFork: async () => {} }),
+		transcriptActionAvailability({
+			canRewind: false,
+			actionsEnabled: false,
+			forkEnabled: false,
+			onFork: async () => {},
+		}),
 	).toEqual({ rewind: false, fork: false });
 });
 
@@ -75,7 +80,10 @@ it("exposes context actions on user prompt and assistant rows only when rewind i
 		onFork: async () => {},
 	});
 	const row = (from: string, to?: string) =>
-		html.slice(html.indexOf(`data-entry-id="${from}"`), to === undefined ? undefined : html.indexOf(`data-entry-id="${to}"`));
+		html.slice(
+			html.indexOf(`data-entry-id="${from}"`),
+			to === undefined ? undefined : html.indexOf(`data-entry-id="${to}"`),
+		);
 	const promptRow = row("prompt-1", "skill-user");
 	const userSkillRow = row("skill-user", "skill-agent");
 	const agentSkillRow = row("skill-agent", "answer-1");
@@ -169,6 +177,7 @@ it("offers prompt actions on user prompts only when the host supports them", () 
 			content: "Guest prompt",
 			details: { from: "guest" },
 			display: true,
+			attribution: "user",
 		},
 		message("reply", assistant([{ type: "text", text: "Done" }])),
 	];
