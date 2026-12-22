@@ -13,6 +13,9 @@
 ### Added
 
 - Added the host's active-branch leaf (`leafId` on `welcome`, and a `leaf` frame) and `rewind`/`fork` request and result frames to the collab wire protocol
+### Added
+
+- Added `snapcompact-from` and `snapcompact-from-result` frames, and a `snapcompactFrom` capability flag on `welcome`
 
 ## [19.8.7] - 2026-12-21
 

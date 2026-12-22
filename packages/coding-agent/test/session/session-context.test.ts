@@ -1,10 +1,11 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import {
 	type CompactionSummaryMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
+	PREWALK_PLAN_MESSAGE_TYPE,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	wrapSteeringForModel,
 } from "../../src/session/messages";
@@ -14,6 +15,8 @@ import {
 	type StrippedToolCallsMarker,
 } from "../../src/session/session-context";
 import type { SessionEntry } from "../../src/session/session-entries";
+import { SessionManager } from "../../src/session/session-manager";
+import { assistantMessage, sonnet, useSessionHarness } from "../helpers/agent-session-9";
 
 const timestamp = "2026-07-09T00:00:00.000Z";
 
@@ -293,6 +296,192 @@ describe("buildSessionContext snapcompact archives", () => {
 		} else {
 			expect(summary.images).toBeUndefined();
 			expect(summary.blocks).toBeUndefined();
+		}
+	});
+});
+
+describe("buildSessionContext frame-rescue replacement", () => {
+	it("renders one divider for a replacement with an empty keep boundary", () => {
+		const compaction = (summary: string) => ({
+			entry: {
+				type: "compaction",
+				summary,
+				firstKeptEntryId: "",
+				method: "snapcompact",
+				tokensBefore: 123,
+				preserveData: {
+					[snapcompact.PRESERVE_KEY]: {
+						frames: [{ data: "base64-frame", mimeType: "image/png", cols: 10, rows: 10, chars: 100 }],
+						totalChars: 100,
+						truncatedChars: 0,
+						textHead: "head",
+						textTail: "tail",
+					},
+				},
+			},
+		});
+		const entries = chain(compaction("summary"), compaction("rescued summary"));
+
+		const summaries = buildSessionContext(entries, undefined, undefined, transcript).messages.filter(
+			(m): m is CompactionSummaryMessage => m.role === "compactionSummary",
+		);
+		expect(summaries.map(summary => summary.summary)).toEqual(["rescued summary"]);
+	});
+});
+
+describe("snapcompact from a selected prompt", () => {
+	const h = useSessionHarness();
+	afterEach(() => vi.restoreAllMocks());
+
+	function newManager(): SessionManager {
+		return SessionManager.create(h.dir.path(), h.dir.path());
+	}
+
+	it("starts at the selected collab prompt when identical prompts share a timestamp", async () => {
+		const manager = newManager();
+		const collabPrompt = () =>
+			manager.appendCustomMessageEntry("collab-prompt", "same-request", true, { from: "guest" }, "user", 1);
+		const first = collabPrompt();
+		manager.appendMessage({ role: "user", content: "between-prompts-secret", timestamp: 2 });
+		const selected = collabPrompt();
+		manager.appendMessage({ role: "user", content: "after-selected", timestamp: 3 });
+		const prompts = manager.getEntries().filter(entry => entry.id === first || entry.id === selected);
+		expect(prompts).toHaveLength(2);
+		expect(prompts[0]?.timestamp).toBe(prompts[1]?.timestamp);
+		const { session } = h.create({ sessionManager: manager, messages: manager.buildSessionContext().messages });
+
+		await manager.ensureOnDisk();
+		await session.snapcompactFrom(selected);
+		await manager.flush();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Session file missing");
+		const reloaded = await SessionManager.open(file, h.dir.path());
+		try {
+			const compacted = reloaded
+				.getEntries()
+				.filter(entry => entry.type === "compaction")
+				.at(-1);
+			if (!compacted) throw new Error("Compaction entry missing");
+			expect(compacted.firstKeptEntryId).toBe("");
+			const preserved = snapcompact.getPreservedArchive(compacted.preserveData);
+			if (!preserved) throw new Error("Snapcompact archive missing");
+			const archive = snapcompact.archiveSourceText(preserved);
+			if (archive === undefined) throw new Error("Snapcompact archive source missing");
+			expect(archive.match(/same-request/g)).toHaveLength(1);
+			expect(archive).toContain("after-selected");
+			expect(archive).not.toContain("between-prompts-secret");
+		} finally {
+			await reloaded.close();
+		}
+	});
+
+	it("keeps only the selected range in the archive and model context after reload", async () => {
+		const model = sonnet();
+		const manager = newManager();
+		const old = manager.appendMessage({ role: "user", content: "older-secret", timestamp: 1 });
+		const kept = manager.appendMessage({ role: "user", content: "older-kept", timestamp: 1 });
+		manager.appendCompaction("old-archive-secret", undefined, kept, 1, {
+			preserveData: {
+				[snapcompact.PRESERVE_KEY]: {
+					frames: [],
+					textHead: "old-archive-secret",
+					textTail: "",
+					totalChars: 18,
+					truncatedChars: 0,
+				},
+			},
+		});
+		const nonUser = manager.appendMessage(assistantMessage(model, [{ type: "text", text: "not a user prompt" }]));
+		const selected = manager.appendMessage({ role: "user", content: "selected-prompt", timestamp: 2 });
+		const abandoned = manager.appendMessage({ role: "user", content: "off-branch-secret", timestamp: 3 });
+		manager.branchWithSummary(selected, "active-branch-summary");
+		manager.appendMessage(
+			assistantMessage(model, [{ type: "text", text: "recovered-retry-secret" }], {
+				stopReason: "error",
+				retryRecovery: {
+					kind: "auto-retry",
+					status: "recovered",
+					attempt: 1,
+					recoveredAt: timestamp,
+					recovery: "plain",
+					note: "recovered",
+				},
+			}),
+		);
+		manager.appendMessage(assistantMessage(model, [], { stopReason: "error", errorMessage: "empty-error-secret" }));
+		manager.appendCustomMessageEntry(PREWALK_PLAN_MESSAGE_TYPE, "internal-plan-secret", true);
+		const activeLeaf = manager.appendMessage({ role: "user", content: "active-leaf", timestamp: 4 });
+		const { session } = h.create({ sessionManager: manager, messages: manager.buildSessionContext().messages });
+
+		await expect(session.snapcompactFrom("missing-entry")).rejects.toThrow();
+		await expect(session.snapcompactFrom(abandoned)).rejects.toThrow();
+		await expect(session.snapcompactFrom(old)).rejects.toThrow();
+		await expect(session.snapcompactFrom(nonUser)).rejects.toThrow();
+
+		// The branch moving while the archive renders must abort the commit.
+		const reached = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const compact = snapcompact.compact;
+		vi.spyOn(snapcompact, "compact").mockImplementation(async (...args) => {
+			reached.resolve();
+			await release.promise;
+			return compact(...args);
+		});
+		const pending = session.snapcompactFrom(selected);
+		const outcome = pending.then(
+			() => undefined,
+			error => error as Error,
+		);
+		await reached.promise;
+		const changedLeaf = manager.appendMessage({ role: "user", content: "racing-message", timestamp: 5 });
+		const entriesAfterChange = manager.getEntries().length;
+		release.resolve();
+		expect(await outcome).toBeInstanceOf(Error);
+		expect(manager.getLeafId()).toBe(changedLeaf);
+		expect(manager.getEntries()).toHaveLength(entriesAfterChange);
+		manager.branch(activeLeaf);
+		vi.restoreAllMocks();
+
+		const sessionId = manager.getSessionId();
+		await session.snapcompactFrom(selected);
+		expect(manager.getSessionId()).toBe(sessionId);
+		await manager.flush();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Session file missing");
+		const reloaded = await SessionManager.open(file, h.dir.path());
+		try {
+			expect(reloaded.getSessionId()).toBe(sessionId);
+			const compacted = reloaded
+				.getEntries()
+				.filter(entry => entry.type === "compaction")
+				.at(-1);
+			if (!compacted) throw new Error("Compaction entry missing");
+			expect(compacted.firstKeptEntryId).toBe("");
+			const preserved = snapcompact.getPreservedArchive(compacted.preserveData);
+			if (!preserved) throw new Error("Snapcompact archive missing");
+			const archive = snapcompact.archiveSourceText(preserved);
+			expect(archive).toContain("selected-prompt");
+			expect(archive).toContain("active-leaf");
+			expect(archive).toContain("active-branch-summary");
+			for (const secret of [
+				"recovered-retry-secret",
+				"empty-error-secret",
+				"internal-plan-secret",
+				"older-secret",
+				"old-archive-secret",
+				"off-branch-secret",
+			]) {
+				expect(archive).not.toContain(secret);
+			}
+			const messages = reloaded.buildSessionContext().messages;
+			expect(messages.some(message => message.role === "compactionSummary")).toBe(true);
+			expect(messages.some(message => message.role === "user")).toBe(false);
+			const context = JSON.stringify(messages);
+			for (const secret of ["older-secret", "old-archive-secret", "off-branch-secret"]) {
+				expect(context).not.toContain(secret);
+			}
+		} finally {
+			await reloaded.close();
 		}
 	});
 });

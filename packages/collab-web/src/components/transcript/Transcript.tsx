@@ -24,7 +24,13 @@ import { ElidedImage, LoadFull, type ToolRenderHost } from "../../tool-render";
 import { Markdown, StreamingMarkdown } from "./Markdown";
 import { ThinkingBlock } from "./ThinkingBlock";
 import { ToolCard, type ToolResultEntry } from "./ToolCard";
-import { isPromptMenuTarget, type PromptMenuTarget, promptMenuActions, promptMenuTarget } from "./rewind-target";
+import {
+	isPromptMenuTarget,
+	isUserPromptTarget,
+	type PromptMenuTarget,
+	promptMenuActions,
+	promptMenuTarget,
+} from "./rewind-target";
 import "./transcript.css";
 
 export interface TranscriptProps {
@@ -49,6 +55,10 @@ export interface TranscriptProps {
 	onFork?: (entryId: string, name: string) => Promise<void>;
 	/** Copies a reference to the entry; read-only, so it is offered regardless of `canRewind` and host activity. */
 	onCopyReference?: (entryId: string) => void;
+	/** Adds "Snapcompact from here" to the menu of user prompts; absent when the host or guest cannot run it now. */
+	onSnapcompactFrom?: (entryId: string) => void;
+	/** A snapcompact request is in flight; the menu item is disabled meanwhile. */
+	snapcompactPending?: boolean;
 }
 
 export function transcriptActionAvailability(
@@ -451,6 +461,8 @@ interface EntryRowProps {
 	active: ReadonlyMap<string, ActiveTool>;
 	host?: ToolRenderHost;
 	actionsEnabled: boolean;
+	/** The user-prompt menu offers an action beyond rewind, fork and copy (snapcompact). */
+	snapcompactEnabled?: boolean;
 	onPromptContextMenu?: (entryId: string, event: ReactMouseEvent<HTMLDivElement>) => void;
 	onPromptPointerDown?: (entryId: string, event: ReactPointerEvent<HTMLDivElement>) => void;
 	onPromptPointerMove?: (entryId: string, event: ReactPointerEvent<HTMLDivElement>) => void;
@@ -474,6 +486,7 @@ function entryRowEqual(prev: EntryRowProps, next: EntryRowProps): boolean {
 		prev.entry !== next.entry ||
 		prev.host !== next.host ||
 		prev.actionsEnabled !== next.actionsEnabled ||
+		prev.snapcompactEnabled !== next.snapcompactEnabled ||
 		prev.onPromptContextMenu !== next.onPromptContextMenu ||
 		prev.onPromptPointerDown !== next.onPromptPointerDown ||
 		prev.onPromptPointerMove !== next.onPromptPointerMove ||
@@ -497,28 +510,30 @@ const EntryRow = memo(function EntryRow({
 	active,
 	host,
 	actionsEnabled,
+	snapcompactEnabled,
 	onPromptContextMenu,
 	onPromptPointerDown,
 	onPromptPointerMove,
 	onPromptPointerEnd,
 	onPromptKeyboard,
 }: EntryRowProps): ReactNode {
-	const promptProps =
-		actionsEnabled && isPromptMenuTarget(entry)
-			? {
-					onContextMenu: (event: ReactMouseEvent<HTMLDivElement>) => onPromptContextMenu?.(entry.id, event),
-					onPointerDown: (event: ReactPointerEvent<HTMLDivElement>) => onPromptPointerDown?.(entry.id, event),
-					onPointerMove: (event: ReactPointerEvent<HTMLDivElement>) => onPromptPointerMove?.(entry.id, event),
-					onPointerUp: (event: ReactPointerEvent<HTMLDivElement>) => onPromptPointerEnd?.(entry.id, event),
-					onPointerCancel: (event: ReactPointerEvent<HTMLDivElement>) => onPromptPointerEnd?.(entry.id, event),
-					onKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>) => {
-						if ((event.key === "F10" && event.shiftKey) || event.key === "ContextMenu") {
-							event.preventDefault();
-							onPromptKeyboard?.(entry.id, event);
-						}
-					},
-				}
-			: {};
+	const menuAvailable =
+		isPromptMenuTarget(entry) && (actionsEnabled || (snapcompactEnabled === true && isUserPromptTarget(entry)));
+	const promptProps = menuAvailable
+		? {
+				onContextMenu: (event: ReactMouseEvent<HTMLDivElement>) => onPromptContextMenu?.(entry.id, event),
+				onPointerDown: (event: ReactPointerEvent<HTMLDivElement>) => onPromptPointerDown?.(entry.id, event),
+				onPointerMove: (event: ReactPointerEvent<HTMLDivElement>) => onPromptPointerMove?.(entry.id, event),
+				onPointerUp: (event: ReactPointerEvent<HTMLDivElement>) => onPromptPointerEnd?.(entry.id, event),
+				onPointerCancel: (event: ReactPointerEvent<HTMLDivElement>) => onPromptPointerEnd?.(entry.id, event),
+				onKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>) => {
+					if ((event.key === "F10" && event.shiftKey) || event.key === "ContextMenu") {
+						event.preventDefault();
+						onPromptKeyboard?.(entry.id, event);
+					}
+				},
+			}
+		: {};
 	const compaction = compactionEntryLabel(entry, portableCompactionSymbols);
 	if (compaction && !(entry.type === "custom_message" && entry.customType === "handoff")) {
 		if (entry.type === "custom_message" && !entry.display) return null;
@@ -601,6 +616,17 @@ const EntryRow = memo(function EntryRow({
 						</div>
 					</Row>
 				);
+				return onSnapcompactFrom ? (
+					<PromptActions
+						entryId={entry.id}
+						onSnapcompactFrom={onSnapcompactFrom}
+						pending={snapcompactPending === true}
+					>
+						{row}
+					</PromptActions>
+				) : (
+					row
+				);
 			}
 			if (!entry.display) return null;
 			return (
@@ -654,19 +680,26 @@ export function Transcript(props: TranscriptProps): ReactNode {
 	const lastPointerType = useRef("");
 	const { rewind: rewindEnabled, fork: forkEnabled } = transcriptActionAvailability(props);
 	const copyEnabled = props.onCopyReference !== undefined;
+	const snapcompactEnabled = props.onSnapcompactFrom !== undefined;
 	const actionsEnabled = rewindEnabled || forkEnabled || copyEnabled;
 	const menuActions =
 		promptMenu === null ? null : promptMenuActions(promptMenu, { rewindEnabled, forkEnabled, copyEnabled });
-	const openPromptMenu = (entryId: string, x: number, y: number): void => {
+	/** Opens the menu for a row; false, leaving the native behaviour alone, when it would have no items. */
+	const openPromptMenu = (entryId: string, x: number, y: number): boolean => {
 		const target = promptMenuTarget(props.entries, entryId);
-		if (target !== null) setPromptMenu({ ...target, x, y });
+		if (target === null) return false;
+		const actions = promptMenuActions(target, { rewindEnabled, forkEnabled, copyEnabled });
+		const hasItems =
+			actions.rewind || actions.fork || actions.copyReference || (snapcompactEnabled && target.kind === "prompt");
+		if (!hasItems) return false;
+		setPromptMenu({ ...target, x, y });
+		return true;
 	};
 	const onPromptContextMenu = (entryId: string, event: ReactMouseEvent<HTMLDivElement>): void => {
 		// A touch long press is handled by its own timer, which yields to a text selection.
 		if (lastPointerType.current === "touch") return;
 		if (isNativeMenuTarget(event.target) || hasTextSelection()) return;
-		event.preventDefault();
-		openPromptMenu(entryId, event.clientX, event.clientY);
+		if (openPromptMenu(entryId, event.clientX, event.clientY)) event.preventDefault();
 	};
 	const onPromptKeyboard = (entryId: string, event: ReactKeyboardEvent<HTMLDivElement>): void => {
 		const rect = event.currentTarget.getBoundingClientRect();
@@ -745,8 +778,8 @@ export function Transcript(props: TranscriptProps): ReactNode {
 	}, [promptMenu]);
 
 	useEffect(() => {
-		if (!actionsEnabled) setPromptMenu(null);
-	}, [actionsEnabled]);
+		if (!actionsEnabled && !snapcompactEnabled) setPromptMenu(null);
+	}, [actionsEnabled, snapcompactEnabled]);
 
 	useEffect(
 		() => () => {
@@ -897,6 +930,7 @@ export function Transcript(props: TranscriptProps): ReactNode {
 					active={activeTools}
 					host={host}
 					actionsEnabled={actionsEnabled}
+					snapcompactEnabled={snapcompactEnabled}
 					onPromptContextMenu={onPromptContextMenu}
 					onPromptPointerDown={onPromptPointerDown}
 					onPromptPointerMove={onPromptPointerMove}
@@ -981,6 +1015,19 @@ export function Transcript(props: TranscriptProps): ReactNode {
 							}}
 						>
 							Copy reference
+						</button>
+					)}
+					{snapcompactEnabled && promptMenu.kind === "prompt" && (
+						<button
+							type="button"
+							role="menuitem"
+							disabled={props.snapcompactPending === true}
+							onClick={() => {
+								setPromptMenu(null);
+								props.onSnapcompactFrom?.(promptMenu.entryId);
+							}}
+						>
+							Snapcompact from here
 						</button>
 					)}
 				</div>

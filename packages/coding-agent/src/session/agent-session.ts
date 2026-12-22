@@ -10072,6 +10072,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#inLogContext(() => this.#maintenance.compact(customInstructions, options));
 	}
 
+	/** Replace the active context with an archive starting at a user message. */
+	snapcompactFrom(entryId: string): Promise<CompactionResult> {
+		this.#assertIdleForSnapshot("snapcompact from a message");
+		return this.#inLogContext(() => this.#maintenance.snapcompactFrom(entryId));
+	}
+
 	/** Cancel active context maintenance, preserving an optional source reason. */
 	abortCompaction(reason?: unknown): void {
 		void this.#maintenance.abortCompaction(reason);

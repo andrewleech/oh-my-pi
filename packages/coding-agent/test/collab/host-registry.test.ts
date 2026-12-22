@@ -59,6 +59,7 @@ interface HostState {
 	branchEntries: SessionEntry[];
 	leafId: string | null;
 	focusedAgentId?: string;
+	snapcompactCalls: string[];
 	subscribed: SessionListener | null;
 	/** Invoked on every `getSessionId()` read, i.e. each time the host checks the session it mirrors. */
 	onSessionIdRead: (() => void) | undefined;
@@ -77,6 +78,7 @@ function makeHostContext(): { ctx: InteractiveModeContext; state: HostState } {
 		entries: [],
 		branchEntries: [],
 		leafId: null,
+		snapcompactCalls: [],
 		subscribed: null,
 		onSessionIdRead: undefined,
 		tornDown: Promise.withResolvers(),
@@ -89,6 +91,7 @@ function makeHostContext(): { ctx: InteractiveModeContext; state: HostState } {
 			},
 			getEntry: (id: string) => state.entries.find(entry => entry.id === id),
 			getBranch: () => state.branchEntries,
+			getBranchView: () => [{ id: "selected" }, { id: "invalid" }],
 			getLeafId: () => state.leafId,
 			snapshotForReplication: () => ({ header: sessionHeader(state.sessionId), entries: state.entries }),
 		},
@@ -117,6 +120,10 @@ function makeHostContext(): { ctx: InteractiveModeContext; state: HostState } {
 				ctx.sessionManager.onLeafChanged?.();
 				return { cancelled: false, editorText: "restore this prompt", editorImages: [] };
 			},
+			snapcompactFrom: async (entryId: string) => {
+				state.snapcompactCalls.push(entryId);
+				if (entryId === "invalid") throw new Error("Invalid selection");
+			},
 		},
 		get focusedAgentId() {
 			return state.focusedAgentId;
@@ -124,11 +131,14 @@ function makeHostContext(): { ctx: InteractiveModeContext; state: HostState } {
 		composer: { text: () => "", pendingImages: [], setDraft: (text: string) => state.drafts.push(text) },
 		renderInitialMessages: async () => {},
 		reloadTodos: async () => {},
+		rebuildChatFromMessages: () => {},
+		shell: {},
 		statusLine: {
 			refresh: () => {},
 			setCollabStatus: (status: unknown) => {
 				if (status === null) state.tornDown.resolve();
 			},
+			refresh: () => {},
 		},
 		showStatus: (message: string) => state.showStatus.push(message),
 	});
@@ -859,6 +869,48 @@ describe("collab host registry lifecycle (#6099)", () => {
 		expect(state.showStatus.some(m => /discovery unavailable/i.test(m))).toBe(true);
 		await host!.stop("done");
 		expect(await listed()).toEqual([]);
+	});
+
+	it("authorizes snapcompact requests and returns errors to the requesting guest", async () => {
+		const { ctx, state } = makeHostContext();
+		await start(ctx);
+		const writer = await joinRawGuest(host!.link, { name: "writer" });
+		const reader = await joinRawGuest(host!.viewLink, { name: "reader", writeToken: null });
+		expect((await writer.expect("welcome")).snapcompactFrom).toBe(true);
+		expect((await reader.expect("welcome")).snapcompactFrom).toBeUndefined();
+		const request = async (guest: typeof writer, reqId: number, entryId: string) => {
+			guest.send({ t: "snapcompact-from", reqId, entryId });
+			return await guest.until("snapcompact-from-result");
+		};
+
+		expect((await request(reader, 1, "selected")).error).toBeTruthy();
+		expect(state.snapcompactCalls).toEqual([]);
+		state.isStreaming = true;
+		expect((await request(writer, 2, "selected")).error).toBeTruthy();
+		expect(state.snapcompactCalls).toEqual([]);
+		state.isStreaming = false;
+		expect((await request(writer, 3, "off-branch")).error).toBeTruthy();
+		expect((await request(writer, 4, "invalid")).error).toBeTruthy();
+		expect(await request(writer, 5, "selected")).toEqual({ t: "snapcompact-from-result", reqId: 5 });
+		expect(state.snapcompactCalls).toEqual(["invalid", "selected"]);
+
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const held = spyOn(ctx.session, "snapcompactFrom").mockImplementation(async () => {
+			entered.resolve();
+			await release.promise;
+			return {} as never;
+		});
+		try {
+			writer.send({ t: "snapcompact-from", reqId: 6, entryId: "selected" });
+			await entered.promise;
+			expect((await request(writer, 7, "selected")).error).toBeTruthy();
+			expect(held).toHaveBeenCalledTimes(1);
+			release.resolve();
+			expect(await writer.until("snapcompact-from-result")).toEqual({ t: "snapcompact-from-result", reqId: 6 });
+		} finally {
+			release.resolve();
+		}
 	});
 });
 

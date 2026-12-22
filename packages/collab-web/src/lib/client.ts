@@ -103,6 +103,8 @@ export interface GuestSnapshot {
 	/** True when this guest joined through a read-only (view) link. */
 	readOnly: boolean;
 	canRewind: boolean;
+	/** Host supports snapcompact from a selected prompt. */
+	snapcompactFrom: boolean;
 	/** Pending host-side UI request (`ask` select/editor) this guest can answer. */
 	uiRequest: CollabUiRequest | null;
 	/** Capped at 50, newest last. */
@@ -216,6 +218,7 @@ export class GuestClient {
 	readonly #pendingValues = new Map<number, PendingValue>();
 	readonly #pendingRewinds = new Map<number, PendingAction<RewindResult>>();
 	readonly #pendingForks = new Map<number, PendingAction<void>>();
+	#pendingSnapcompact: { reqId: number; reject: (error: Error) => void; resolve: () => void } | null = null;
 	#reqSeq = 0;
 	#noticeSeq = 0;
 	#everConnected = false;
@@ -256,6 +259,7 @@ export class GuestClient {
 	#canRewind = false;
 	#hasHostLeaf = false;
 	#hostLeafId: string | null = null;
+	#snapcompactFrom = false;
 	#uiRequest: CollabUiRequest | null = null;
 	#uiRequestQueue: CollabUiRequest[] = [];
 	#notices: readonly Notice[] = [];
@@ -300,6 +304,7 @@ export class GuestClient {
 	}
 
 	close(): void {
+		this.#failSnapcompact("Connection closed");
 		this.#clearWelcomeTimer();
 		this.#clearSnapshotProgressTimer();
 		this.#socket.close();
@@ -397,6 +402,25 @@ export class GuestClient {
 
 	sendAgentCmd(cmd: "chat" | "kill" | "revive", agentId: string, text?: string): void {
 		this.#socket.send({ t: "agent-cmd", cmd, agentId, text });
+	}
+
+	snapcompactFrom(entryId: string): Promise<void> {
+		if (this.#phase !== "live" || this.#readOnly || !this.#snapcompactFrom) {
+			return Promise.reject(new Error("Snapcompact is not available"));
+		}
+		if (this.#pendingSnapcompact !== null) return Promise.reject(new Error("Snapcompact is already pending"));
+		const reqId = ++this.#reqSeq;
+		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		this.#pendingSnapcompact = { reqId, resolve, reject };
+		this.#socket.send({ t: "snapcompact-from", reqId, entryId });
+		return promise;
+	}
+
+	#failSnapcompact(message: string): void {
+		const pending = this.#pendingSnapcompact;
+		if (pending === null) return;
+		this.#pendingSnapcompact = null;
+		pending.reject(new Error(`${message}; snapcompact result is unknown`));
 	}
 
 	/**
@@ -517,6 +541,7 @@ export class GuestClient {
 			this.#end(message);
 			return;
 		}
+		this.#failSnapcompact("Host dropped this guest before snapcompact completed");
 		this.#clearSnapshotProgressTimer();
 		this.#pendingSnapshot = null;
 		this.#clearUiRequests();
@@ -548,6 +573,7 @@ export class GuestClient {
 	}
 
 	#handleClose(reason: string, willReconnect: boolean): void {
+		this.#failSnapcompact("Connection lost before snapcompact completed");
 		this.#clearSnapshotProgressTimer();
 		// The host discards this peer's queued replies with the connection.
 		this.#dropPendingHistory(null);
@@ -575,6 +601,7 @@ export class GuestClient {
 		if (this.#phase === "ended") return;
 		this.#clearWelcomeTimer();
 		this.#clearSnapshotProgressTimer();
+		this.#failSnapcompact(reason);
 		this.#phase = "ended";
 		this.#endedReason = reason;
 		this.#pendingSnapshot = null;
@@ -783,6 +810,7 @@ export class GuestClient {
 				this.#working = working;
 				this.#compactionRecord = undefined;
 				this.#readOnly = frame.readOnly === true;
+				this.#snapcompactFrom = frame.snapcompactFrom === true;
 				this.#clearUiRequests();
 				// The host re-advertises commands after every welcome.
 				this.#commands = null;
@@ -1020,6 +1048,15 @@ export class GuestClient {
 				else pending.resolve();
 				break;
 			}
+			case "snapcompact-from-result": {
+				const pending = this.#pendingSnapcompact;
+				if (pending?.reqId === frame.reqId) {
+					this.#pendingSnapcompact = null;
+					if (frame.error !== undefined) pending.reject(new Error(frame.error));
+					else pending.resolve();
+				}
+				break;
+			}
 			case "bye":
 				this.#end(frame.reason);
 				return; // #end already committed
@@ -1245,6 +1282,7 @@ export class GuestClient {
 			working: this.#working,
 			readOnly: this.#readOnly,
 			canRewind: this.#canRewind,
+			snapcompactFrom: this.#snapcompactFrom,
 			uiRequest: this.#uiRequest,
 			notices: this.#notices,
 			commands: this.#commands,

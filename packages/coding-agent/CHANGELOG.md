@@ -37,6 +37,9 @@
 - Fixed touch prompt action menus closing when releasing a long press
 - Fixed idle native Collab guests ignoring the double-Escape rewind shortcut
 - Collab guests can fork a prior transcript entry while the host turn continues, without interrupting the source session
+### Added
+
+- Collab hosts accept a Snapcompact-from-here request from a writable guest, archiving the selected prompt through the active leaf while earlier messages leave the model context
 
 ## [19.8.8] - 2026-12-21
 
