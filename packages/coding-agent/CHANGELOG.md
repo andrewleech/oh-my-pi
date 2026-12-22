@@ -6,29 +6,13 @@
 
 - Added Collab guest rewind requests that use the host's transcript rewind path and restore the selected prompt in the guest editor
 - Added forked-session copies that preserve the original session and write to a separate session file
-- Added Collab guest rewind requests that use the host's transcript rewind path and restore the selected prompt in the guest editor.
-- Added forked-session copies that preserve the original session and write to a separate session file.
-
-### Fixed
-
-- Fixed touch prompt action menus closing when releasing a long press.
-- Fixed idle native Collab guests ignoring the double-Escape rewind shortcut.
-- Collab guests can fork a prior transcript entry while the host turn continues, without interrupting the source session.
-
-## [18.18.6] - 2026-11-09
-
-### Added
-
-- In Tern, a turn's long-press menu on a phone can edit and resend a prompt, retry the turn, open the rewind page on it, or fork the session from it into a new session
-- A rewind from the transcript says how many turns it dropped and offers Undo on its toast in Tern, which puts the turns and your draft back
-
-### Changed
-
-- Browser `role/` selectors in Chrome tabs now match the role and name Chrome's accessibility tree reports, so they reach open shadow roots and skip hidden elements; in Tern every name `observe()` reports selects its element again ([#18632](https://github.com/can1357/oh-my-pi/pull/18632) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Fixed
 
 - Collab guests stay on the host's active branch: the host sends its leaf with the snapshot and on every branch change, and guests rebuild their transcript and model context to match
+- Fixed touch prompt action menus closing when releasing a long press
+- Fixed idle native Collab guests ignoring the double-Escape rewind shortcut
+- Collab guests can fork a prior transcript entry while the host turn continues, without interrupting the source session
 
 ## [19.8.8] - 2026-12-21
 
