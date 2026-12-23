@@ -463,16 +463,14 @@ export class CollabGuestLink {
 						this.#clearWelcomeTimer();
 						this.#beginWelcome(frame, joined);
 						if (frame.entryCount === 0) {
-							await this.#finalizeSnapshot();
-							if (this.#welcomed) finishJoin();
+							if (await this.#finalizeSnapshot()) finishJoin();
 						}
 						return;
 					}
 					if (frame.t === "snapshot-chunk") {
 						const ready = this.#accumulateSnapshotChunk(frame);
 						if (ready) {
-							await this.#finalizeSnapshot();
-							if (this.#welcomed) finishJoin();
+							if (await this.#finalizeSnapshot()) finishJoin();
 						}
 						return;
 					}
@@ -687,18 +685,21 @@ export class CollabGuestLink {
 	 * Write the accumulated welcome snapshot to the replica file, (re)load it
 	 * through the resume machinery, then apply the live frames that arrived
 	 * behind the welcome.
+	 *
+	 * @returns whether the replica loaded and the guest is welcomed. A snapshot that cannot be
+	 * used (its leaf is missing, a newer hello overtook it) returns false: the guest has not joined.
 	 */
-	async #finalizeSnapshot(): Promise<void> {
+	async #finalizeSnapshot(): Promise<boolean> {
 		const pending = this.#pendingSnapshot;
 		this.#pendingSnapshot = null;
 		this.#clearSnapshotProgressTimer();
-		if (!pending || this.#left) return;
+		if (!pending || this.#left) return false;
 		if (pending.leafId && !pending.entries.some(entry => entry.id === pending.leafId)) {
 			logger.warn("collab guest snapshot leaf was not held; requesting a fresh snapshot", {
 				leafId: pending.leafId,
 			});
 			this.#requestRejoin?.("its active branch is not in the snapshot");
-			return;
+			return false;
 		}
 		const connection = this.#connectionGeneration;
 		const sync = this.#syncGeneration;
@@ -724,12 +725,12 @@ export class CollabGuestLink {
 			await fs.unlink(tempPath).catch(() => {});
 			throw err;
 		}
-		if (this.#isStale(connection, sync)) return;
+		if (this.#isStale(connection, sync)) return false;
 		if (!this.#replicaActivated && this.#returnSessionFile) {
 			// The local session becomes the return point only once it is on disk; an unwritten one would be lost.
 			await this.#ctx.sessionManager.ensureOnDisk();
 			this.#returnSessionFile = this.#ctx.sessionManager.getSessionFile() ?? null;
-			if (this.#isStale(connection, sync)) return;
+			if (this.#isStale(connection, sync)) return false;
 		}
 
 		// Resume through AgentSession without adopting the host's cwd. The replica
@@ -742,7 +743,7 @@ export class CollabGuestLink {
 		if (pending.leafId === null) this.#ctx.sessionManager.resetLeaf();
 		else if (pending.leafId && this.#ctx.sessionManager.getEntry(pending.leafId))
 			this.#ctx.sessionManager.branch(pending.leafId);
-		if (this.#isStale(connection, sync)) return;
+		if (this.#isStale(connection, sync)) return false;
 		this.#ctx.eventController.resetTranscriptAnchors();
 		this.#clearAgentMirror();
 		this.state = pending.state;
@@ -761,9 +762,9 @@ export class CollabGuestLink {
 			isCompacting: pending.state.isCompacting ?? false,
 			isRetrying: pending.state.isRetrying ?? false,
 		});
-		if (this.#isStale(connection, sync)) return;
+		if (this.#isStale(connection, sync)) return false;
 		await this.#ctx.reloadTodos();
-		if (this.#isStale(connection, sync)) return;
+		if (this.#isStale(connection, sync)) return false;
 		this.#updateStatusSegment();
 		this.#readOnly = pending.readOnly;
 		this.#canRewind = pending.canRewind;
@@ -774,16 +775,17 @@ export class CollabGuestLink {
 		);
 		for (const frame of pending.live) {
 			// A replayed frame can start a fresh hello; remaining frames belong to the old snapshot.
-			if (this.#isStale(connection, sync) || !this.#welcomed) return;
+			if (this.#isStale(connection, sync) || !this.#welcomed) return false;
 			try {
 				this.#applyFrame(frame);
 			} catch (err) {
 				logger.warn("collab guest frame apply failed", { type: frame.t, error: String(err) });
 				this.#ctx.showError(`Collab replication failed: ${String(err)}`);
 				this.#requestRejoin?.("replication failed");
-				return;
+				return false;
 			}
 		}
+		return this.#welcomed;
 	}
 
 	/** Render the replica's current branch without abandoning visible rows on render failure. */

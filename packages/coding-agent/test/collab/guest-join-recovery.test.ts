@@ -30,17 +30,17 @@ afterEach(async () => {
 	AgentRegistry.resetGlobalForTests();
 });
 
-function messageEntry(id: string): SessionEntry {
+function messageEntry(id: string, parentId: string | null = null): SessionEntry {
 	return {
 		type: "message",
 		id,
-		parentId: null,
+		parentId,
 		timestamp: "2026-10-26T00:00:00Z",
 		message: { role: "user", content: id, timestamp: 0 },
 	};
 }
 
-function welcome(entryCount: number): CollabFrame {
+function welcome(entryCount: number, leafId?: string | null): CollabFrame {
 	return {
 		t: "welcome",
 		proto: COLLAB_PROTO,
@@ -54,6 +54,7 @@ function welcome(entryCount: number): CollabFrame {
 		},
 		agents: [],
 		entryCount,
+		...(leafId !== undefined && { leafId }),
 	} as CollabFrame;
 }
 
@@ -183,11 +184,24 @@ it.each([
 	const h = await startGuest(`count-${promised}-${entries.length}`, {
 		answer: (socket, peer) => {
 			socket.send(welcome(promised), peer);
-			socket.send({ t: "snapshot-chunk", entries: entries.map(messageEntry), final: true }, peer);
+			socket.send({ t: "snapshot-chunk", entries: entries.map(id => messageEntry(id)), final: true }, peer);
 		},
 	});
 	await expect(h.joined).rejects.toThrow("Snapshot entry count does not match the welcome");
 	expect(h.applied).toEqual([]);
+});
+
+it("does not complete the join on a snapshot that lacks the host's leaf", async () => {
+	const h = await startGuest("leaf-missing", {
+		answer: (socket, peer) => {
+			socket.send(welcome(1, "absent"), peer);
+			socket.send({ t: "snapshot-chunk", entries: [messageEntry("snap-1")], final: true }, peer);
+		},
+	});
+	// Each refusal asks the host for a fresh snapshot, until the rejoin budget runs out.
+	await expect(h.joined).rejects.toThrow("its active branch is not in the snapshot");
+	expect(h.hellos.length).toBeGreaterThan(1);
+	expect(h.statuses).not.toContain("Joined collab session");
 });
 
 it("holds a replayed host dialog open through the snapshot's transcript redraw", async () => {
