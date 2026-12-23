@@ -1054,4 +1054,81 @@ describe("host leaf protocol", () => {
 		release.resolve();
 		expect((await firstRewind).error).toBeUndefined();
 	});
+
+	it("does not send a stale rewind failure to a replacement peer", async () => {
+		const { ctx, state } = makeHostContext();
+		const entry = transcriptEntry("prompt", "user");
+		state.entries = [entry];
+		state.branchEntries = [entry];
+		state.leafId = entry.id;
+		const started = Promise.withResolvers<void>();
+		const navigation = Promise.withResolvers<never>();
+		Object.assign(ctx.session, {
+			navigateTree: () => {
+				started.resolve();
+				return navigation.promise;
+			},
+		});
+		await start(ctx);
+		const frames: CollabFrame[] = [];
+		const writer = await joinWelcomed(host!.link, { name: "writer", onFrame: frame => frames.push(frame) });
+		writer.send({ t: "rewind", reqId: 1, entryId: entry.id });
+		await started.promise;
+		writer.send({ t: "hello", proto: COLLAB_PROTO, name: "writer", writeToken: linkWriteToken(host!.link) });
+		await writer.until("welcome");
+		navigation.reject(new Error("old failure"));
+		await setImmediate();
+		const next = await requestRewind(writer, 2, "missing");
+		expect(next.error).toContain("unknown or no longer on the active branch");
+		expect(frames.some(frame => frame.t === "rewind-result" && frame.reqId === 1)).toBe(false);
+	});
+
+	it("fences a fork result and lock to the peer instance that started it", async () => {
+		const { ctx, state } = makeHostContext();
+		const entry = transcriptEntry("prompt", "user");
+		state.entries = [entry];
+		state.branchEntries = [entry];
+		state.leafId = entry.id;
+		const first = Promise.withResolvers<string>();
+		const second = Promise.withResolvers<string>();
+		const started = Promise.withResolvers<void>();
+		const startedAgain = Promise.withResolvers<void>();
+		let calls = 0;
+		Object.assign(ctx.sessionManager, {
+			createForkedBranchSessionFile: () => {
+				calls++;
+				if (calls === 1) {
+					started.resolve();
+					return first.promise;
+				}
+				startedAgain.resolve();
+				return second.promise;
+			},
+		});
+		await start(ctx);
+		const frames: CollabFrame[] = [];
+		const writer = await joinWelcomed(host!.link, { name: "writer", onFrame: frame => frames.push(frame) });
+		const forkResult = async (reqId: number) => {
+			for (;;) {
+				const result = await writer.until("fork-result");
+				if (result.reqId === reqId) return result;
+			}
+		};
+		writer.send({ t: "fork", reqId: 1, entryId: entry.id, name: "first" });
+		await started.promise;
+		writer.send({ t: "hello", proto: COLLAB_PROTO, name: "writer", writeToken: linkWriteToken(host!.link) });
+		await writer.until("welcome");
+		// The replacement peer has its own lock: the old peer's fork does not block it.
+		writer.send({ t: "fork", reqId: 2, entryId: entry.id, name: "second" });
+		await startedAgain.promise;
+		first.reject(new Error("old failure"));
+		await setImmediate();
+		// The old fork's failure neither reaches the replacement nor releases its lock.
+		writer.send({ t: "fork", reqId: 3, entryId: entry.id, name: "third" });
+		expect(await forkResult(3)).toMatchObject({ error: "another fork is still running" });
+		expect(frames.some(frame => frame.t === "fork-result" && frame.reqId === 1)).toBe(false);
+		second.reject(new Error("new failure"));
+		expect(await forkResult(2)).toMatchObject({ error: "new failure" });
+		expect(calls).toBe(2);
+	});
 });

@@ -328,7 +328,7 @@ export class CollabHost {
 	#guestLeafId: string | null = null;
 	#leafSyncScheduled = false;
 	#rewindRunning = false;
-	#forkingPeers = new Set<number>();
+	#forkingPeers = new Set<{ name: string; canWrite: boolean }>();
 	/** Set the moment `stop()` begins; `#stopped` follows once teardown has run. */
 	#stopping = false;
 	/** The in-flight or finished `stop()`; concurrent callers share it. */
@@ -1401,8 +1401,12 @@ export class CollabHost {
 	}
 
 	#handleRewind(reqId: number, entryId: string, fromPeer: number): void {
-		const reject = (error: string): void => this.#send({ t: "rewind-result", reqId, error }, fromPeer);
 		const peer = this.#peers.get(fromPeer);
+		// A guest that re-joins under the same peer id is a new peer: a late result or failure
+		// of the old request must not reach it.
+		const reject = (error: string): void => {
+			if (this.#peers.get(fromPeer) === peer) this.#send({ t: "rewind-result", reqId, error }, fromPeer);
+		};
 		if (!peer?.canWrite) return reject("rewind is disabled on a read-only link");
 		const unavailable = this.#unavailableWhileStarting("rewinding");
 		if (unavailable !== undefined) return reject(unavailable);
@@ -1425,6 +1429,7 @@ export class CollabHost {
 			.then(result => {
 				if (!this.#guestTrafficAllowed()) return;
 				this.#ctx.session.emitNotice("info", `${peer.name} rewound the conversation`, "collab");
+				if (this.#peers.get(fromPeer) !== peer) return;
 				this.#send(
 					{
 						t: "rewind-result",
@@ -1454,7 +1459,7 @@ export class CollabHost {
 		if (this.#ctx.focusedAgentId) return reject("forking is unavailable while viewing a subagent");
 		if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(name))
 			return reject("session name must be 1-64 letters, numbers, dots, underscores or hyphens");
-		if (this.#forkingPeers.has(fromPeer)) return reject("another fork is still running");
+		if (this.#forkingPeers.has(peer)) return reject("another fork is still running");
 		const entry = this.#ctx.sessionManager.getEntry(entryId);
 		if (
 			!entry ||
@@ -1464,7 +1469,7 @@ export class CollabHost {
 		)
 			return reject("the selected prompt is unknown or no longer on the active branch");
 
-		this.#forkingPeers.add(fromPeer);
+		this.#forkingPeers.add(peer);
 		void this.#ctx.sessionManager
 			.createForkedBranchSessionFile(entryId, { copyArtifacts: true })
 			.then(async sessionFile => {
@@ -1478,15 +1483,16 @@ export class CollabHost {
 				child.unref();
 				const [exitCode, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
 				if (exitCode !== 0) throw new Error(stderr.trim() || `ompc exited with code ${exitCode}`);
-				if (!this.#guestTrafficAllowed()) return;
+				if (!this.#guestTrafficAllowed() || this.#peers.get(fromPeer) !== peer) return;
 				this.#ctx.session.emitNotice("info", `${peer.name} forked a new session named ${name}`, "collab");
 				this.#send({ t: "fork-result", reqId }, fromPeer);
 			})
 			.catch((error: unknown) => {
-				reject(error instanceof Error ? error.message : String(error));
+				if (this.#guestTrafficAllowed() && this.#peers.get(fromPeer) === peer)
+					reject(error instanceof Error ? error.message : String(error));
 			})
 			.finally(() => {
-				this.#forkingPeers.delete(fromPeer);
+				this.#forkingPeers.delete(peer);
 			});
 	}
 
