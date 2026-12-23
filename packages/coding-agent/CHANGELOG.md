@@ -8,6 +8,7 @@
 
 ### Added
 
+- Added compaction fragments to collab: a Snapcompact archive too large for one frame now crosses to guests whole, as ordered fragments in snapshots, history pages and live entries, and hosts refuse a guest that cannot read them with a clear message instead of sending a truncated archive; the terminal guest advertises and reassembles them, so it can join sessions that hold a large archive
 - Added tail-first collab joins: guests that ask receive only the latest turns, then fetch earlier history and trimmed content on demand ([#9469](https://github.com/can1357/oh-my-pi/issues/9469), [#9328](https://github.com/can1357/oh-my-pi/issues/9328), [#11859](https://github.com/can1357/oh-my-pi/issues/11859), [#13389](https://github.com/can1357/oh-my-pi/pull/13389) by [@andrewleech](https://github.com/andrewleech))
 
 ### Changed
