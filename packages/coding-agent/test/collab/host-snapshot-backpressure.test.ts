@@ -15,7 +15,8 @@ import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
 import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
 import { COLLAB_PROTO, type CollabFrame, parseCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
-import type { HistoryWindow, TailSnapshotRequest } from "@oh-my-pi/pi-wire";
+import { CompactionFragmentAssembler, type HistoryWindow, type TailSnapshotRequest } from "@oh-my-pi/pi-wire";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { FakeWebSocket, installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 import {
 	HIGH_WATER_MARK,
@@ -60,11 +61,18 @@ async function startHost(snapshotEntries: number, throttle: boolean) {
 	if ("error" in parsed) throw new Error(parsed.error);
 	const key = await importRoomKey(parsed.key);
 	const received: Received[] = [];
-	const join = (who: string, snapshotRequest?: TailSnapshotRequest): CollabSocket => {
+	const join = (who: string, snapshotRequest?: TailSnapshotRequest, fragments = false): CollabSocket => {
 		const guest = new CollabSocket({ wsUrl: parsed.wsUrl, role: "guest", key });
 		cleanups.push(() => guest.close());
 		guest.onFrame = frame => received.push({ who, frame });
-		guest.onOpen = () => guest.send({ t: "hello", proto: COLLAB_PROTO, name: who, snapshot: snapshotRequest });
+		guest.onOpen = () =>
+			guest.send({
+				t: "hello",
+				proto: COLLAB_PROTO,
+				name: who,
+				snapshot: snapshotRequest,
+				...(fragments ? { compactionFragments: true as const } : {}),
+			});
 		guest.connect();
 		return guest;
 	};
@@ -179,6 +187,100 @@ it("keeps the room and live traffic flowing while a guest's snapshot drains", as
 	expect(afterWelcome.filter(isFinalChunk)).toHaveLength(1);
 	expect(tickNotices(afterWelcome)).toEqual(expected);
 }, 20_000);
+
+/** The snapshot entries a guest rebuilds from `frames`: chunk entries and fragmented ones, in arrival order. */
+function snapshotEntries(frames: CollabFrame[]): SessionEntry[] {
+	const assembler = new CompactionFragmentAssembler();
+	const slots = new Map<string, number>();
+	const entries: (SessionEntry | undefined)[] = [];
+	for (const frame of frames) {
+		if (frame.t === "snapshot-chunk") entries.push(...frame.entries);
+		if (frame.t !== "compaction-fragment" || frame.scope !== "snapshot") continue;
+		if (!slots.has(frame.transferId)) {
+			slots.set(frame.transferId, entries.length);
+			entries.push(undefined);
+		}
+		// The wire entry type lacks the stored entry's closed unions; the host sent a stored entry.
+		const entry = assembler.accept(frame) as SessionEntry | undefined;
+		if (entry) entries[slots.get(frame.transferId)!] = entry;
+	}
+	expect(assembler.pending).toBe(false);
+	return entries as SessionEntry[];
+}
+
+it("drains a fragmented archive behind live traffic and sends it whole again on a resync", async () => {
+	const { ctx, probe, snapshot, join, framesOf, ended, emit } = await startHost(4, true);
+	const hostWs = probe.hostSocket();
+	const archive = {
+		type: "compaction",
+		id: "archive",
+		parentId: null,
+		timestamp: "2026-09-08T00:00:01Z",
+		summary: "archive",
+		firstKeptEntryId: "e0",
+		tokensBefore: 100,
+		method: "snapcompact",
+		preserveData: {
+			snapcompact: {
+				text: `begin 😀 ${"archive".repeat(170_000)} end`,
+				frames: [],
+				totalChars: 1,
+				truncatedChars: 0,
+			},
+		},
+	} as SessionEntry;
+	snapshot.entries.push(archive);
+
+	join("early", undefined, true);
+	await drainUntil(hostWs, () => framesOf("early").some(isFinalChunk), "the first guest never finished joining");
+	hostWs.bufferedAmount = 0;
+	join("late", undefined, true);
+	await waitFor(
+		() => framesOf("late").some(frame => frame.t === "welcome"),
+		"the second guest's snapshot never started",
+	);
+	expect(framesOf("late").some(isFinalChunk)).toBe(false);
+
+	// Live frames overtake the archive's fragments while the uplink holds them.
+	const expected: string[] = [];
+	for (let tick = 0; tick < 40; tick++) {
+		hostWs.bufferedAmount = Math.max(0, hostWs.bufferedAmount - 16 * 1024);
+		const message = `tick ${tick}`;
+		expected.push(message);
+		ctx.session.emitNotice("info", message);
+		await Bun.sleep(1);
+	}
+	await drainUntil(
+		hostWs,
+		() => framesOf("late").some(isFinalChunk) && tickNotices(framesOf("late")).length === expected.length,
+		"live traffic or the fragmented snapshot never arrived",
+	);
+	expect(ended()).toEqual([]);
+	expect(snapshotEntries(framesOf("late"))).toEqual(snapshot.entries);
+	expect(tickNotices(framesOf("late"))).toEqual(expected);
+
+	// A backlog the uplink cannot clear resyncs the guest, and the archive crosses whole again.
+	const welcomesBefore = framesOf("early").filter(frame => frame.t === "welcome").length;
+	hostWs.bufferedAmount = HIGH_WATER_MARK;
+	flood(emit, OVERFLOW);
+	await drainUntil(
+		hostWs,
+		() => {
+			const frames = framesOf("early");
+			const lastWelcome = frames.findLastIndex(frame => frame.t === "welcome");
+			return (
+				frames.filter(frame => frame.t === "welcome").length > welcomesBefore &&
+				frames.slice(lastWelcome).some(isFinalChunk)
+			);
+		},
+		"the guest was never resynced",
+	);
+	const early = framesOf("early");
+	expect(snapshotEntries(early.slice(early.findLastIndex(frame => frame.t === "welcome") + 1))).toEqual(
+		snapshot.entries,
+	);
+	expect(ended()).toEqual([]);
+}, 30_000);
 
 it("resyncs a joined guest instead of ending the room when live traffic outruns the uplink", async () => {
 	const { host, probe, snapshot, join, framesOf, ended, emit } = await startHost(96, true);

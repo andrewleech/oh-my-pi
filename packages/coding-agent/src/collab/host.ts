@@ -13,17 +13,21 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import * as fs from "node:fs/promises";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { PRESERVE_KEY as SNAPCOMPACT_PRESERVE_KEY } from "@oh-my-pi/snapcompact";
 import {
 	type BusChannel,
 	COLLAB_ENTRY_OMITTED_CUSTOM_TYPE,
+	COMPACTION_FRAGMENT_CHARS,
 	type CollabUiRequest,
 	type CollabUiRequestDraft,
 	type CollabUiResponseValue,
+	MAX_COMPACTION_FRAGMENT_BYTES,
 	type TranscriptFileIdentity,
 	type AgentEvent as WireAgentEvent,
 	type SessionEntry as WireSessionEntry,
 } from "@oh-my-pi/pi-wire";
 import { cfgContinueShortcuts } from "../modes/settings";
+import { isBlobRef } from "../session/blob-store";
 import type { InteractiveModeContext } from "../modes/types";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { sendOperatorMessage } from "../registry/agent-chat";
@@ -182,6 +186,11 @@ function linkToWireAncestors<E extends StoredSessionEntry>(
 	return { ...entry, parentId, activeLeafId };
 }
 
+/** A compaction entry that carries a Snapcompact archive. */
+function isArchiveEntry(entry: ReplicatedEntry): boolean {
+	return entry.type === "compaction" && entry.preserveData?.[SNAPCOMPACT_PRESERVE_KEY] != null;
+}
+
 /**
  * The queue key one subagent's progress frames share: its agent id, which is unique where index and parent tool
  * call are not (eval `agent()` and workpool spawns all report index 0 with no parent call). Undefined for an
@@ -203,6 +212,38 @@ const TRANSCRIPT_ENTRY_TOO_LARGE_ERROR = `transcript entry exceeds transcript fe
  * and the seal step care about — not UTF-16 code units (#11433).
  */
 const SNAPSHOT_CHUNK_BYTES = 512 * 1024;
+/** Refusals a deployed fleet host already sends; guests match on these texts. */
+const COMPACTION_FRAGMENT_ERROR =
+	"This session contains a large Snapcompact archive. Reconnect with a guest that supports compaction fragments.";
+const COMPACTION_LIMIT_ERROR = "The Snapcompact archive exceeds the collab transfer size limit.";
+
+/**
+ * One compaction entry's JSON as ordered `compaction-fragment` frames. `byteLength` is the JSON's
+ * UTF-8 size; fragments cut the string by UTF-16 units, so a guest joins them before decoding.
+ */
+function* compactionFragments(
+	json: string,
+	entryId: string,
+	scope: "snapshot" | "live" | "history",
+	byteLength: number,
+	reqId?: number,
+): Generator<CollabFrame> {
+	const transferId = randomBytes(16).toString("hex");
+	const parts = Math.ceil(json.length / COMPACTION_FRAGMENT_CHARS);
+	for (let part = 0; part < parts; part++) {
+		yield {
+			t: "compaction-fragment",
+			transferId,
+			scope,
+			reqId,
+			entryId,
+			part,
+			parts,
+			byteLength,
+			data: json.slice(part * COMPACTION_FRAGMENT_CHARS, (part + 1) * COMPACTION_FRAGMENT_CHARS),
+		};
+	}
+}
 const MAX_PENDING_UI_REQUESTS = 64;
 const RESYNC_MESSAGE = "the host discarded your backlog; rejoin to resync";
 /** What a guest whose welcome the send queue refused is told; it can reconnect for another. */
@@ -294,6 +335,10 @@ interface ValueTransfer {
 interface CollabPeer {
 	name: string;
 	canWrite: boolean;
+	/** The guest reassembles `compaction-fragment` frames in snapshots and live entries. */
+	compactionFragments: boolean;
+	/** The guest also reassembles them in history pages. */
+	historyCompactionFragments: boolean;
 	fetches: number;
 	/**
 	 * A history page is queued. A page is a deep copy of up to the whole
@@ -314,11 +359,20 @@ interface CollabPeer {
 	values: Map<string, ValueTransfer>;
 }
 
+/** The entries a welcome carries, with the window it covers when it is a tail. */
+interface SnapshotSelection {
+	header: SessionHeader;
+	entries: ReplicatedEntry[];
+	history: HistoryWindow | undefined;
+}
+
 /** One snapshot serialized for guest welcomes, shared by every guest it suits. */
 interface WelcomeSnapshot {
 	header: SessionHeader;
 	json: string[];
 	bytes: number[];
+	/** Entry id of each entry sent as `compaction-fragment` frames instead of inside a chunk. */
+	fragments: (string | undefined)[];
 	history: HistoryWindow | undefined;
 	/** Bytes the serialized entries keep reachable; the send queue charges them once for all trains. */
 	retainedBytes: number;
@@ -786,19 +840,28 @@ export class CollabHost {
 		this.#registryUnsubscribe = AgentRegistry.global().onChange(() => this.#scheduleAgentsBroadcast());
 		this.#ctx.sessionManager.onEntryAppended = entry => {
 			if (isWireSessionEntry(entry) && this.#broadcastAllowed()) {
-				const bounded = serializeReplicatedEntry(
-					linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id)),
-				);
-				const shrunk = bounded.value;
-				if (shrunk.type === "custom_message" && shrunk.customType === COLLAB_ENTRY_OMITTED_CUSTOM_TYPE) {
-					// The live path also emits a guest-visible notice: guests only
-					// apply `message` entries to their agent context, so without
-					// this the substitution would be silently invisible there
-					// (PR #11999 review). Notices never enter agent state.
-					this.#send({ t: "event", event: oversizedEntryNotice(entry.type) });
+				let replicated: ReplicatedEntry;
+				try {
+					replicated = this.#materializeArchive(
+						linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id)),
+					);
+				} catch {
+					this.#refuseAllPeers("Could not resolve Snapcompact archive; rejoin to resync");
+					return;
 				}
-				this.#socket?.send(encodeEntryFrame(bounded.json));
-				this.#guestLeafId = entry.id;
+				if (!this.#broadcastFragmentedCompaction(replicated)) {
+					const bounded = serializeReplicatedEntry(replicated);
+					const shrunk = bounded.value;
+					if (shrunk.type === "custom_message" && shrunk.customType === COLLAB_ENTRY_OMITTED_CUSTOM_TYPE) {
+						// The live path also emits a guest-visible notice: guests only
+						// apply `message` entries to their agent context, so without
+						// this the substitution would be silently invisible there
+						// (PR #11999 review). Notices never enter agent state.
+						this.#send({ t: "event", event: oversizedEntryNotice(entry.type) });
+					}
+					this.#socket?.send(encodeEntryFrame(bounded.json));
+					this.#guestLeafId = entry.id;
+				}
 			}
 			// Model/thinking/title changes land as entries while idle; refresh
 			// guest state promptly (debounce + JSON diff dedupe).
@@ -1112,7 +1175,17 @@ export class CollabHost {
 		if (!this.#guestTrafficAllowed()) return;
 		switch (frame.t) {
 			case "hello":
-				this.#handleHello(frame.name, frame.proto, frame.writeToken, frame.snapshot, fromPeer);
+				this.#handleHello(
+					frame.name,
+					frame.proto,
+					frame.writeToken,
+					frame.snapshot,
+					{
+						compactionFragments: frame.compactionFragments === true,
+						historyCompactionFragments: frame.historyCompactionFragments === true,
+					},
+					fromPeer,
+				);
 				break;
 			case "prompt":
 				if (this.#rejectWhileStarting("prompting", fromPeer)) break;
@@ -1187,6 +1260,7 @@ export class CollabHost {
 		proto: number,
 		writeToken: string | undefined,
 		snapshotRequest: unknown,
+		fragmentSupport: { compactionFragments: boolean; historyCompactionFragments: boolean },
 		fromPeer: number,
 	): void {
 		// A guest told to leave is not welcomed again; the goodbye is repeated if it was lost.
@@ -1218,6 +1292,7 @@ export class CollabHost {
 		const peer: CollabPeer = {
 			name: cleanName,
 			canWrite,
+			...fragmentSupport,
 			fetches: 0,
 			paging: false,
 			tailRequest: parseTailRequest(snapshotRequest),
@@ -1228,19 +1303,25 @@ export class CollabHost {
 		const socket = this.#socket;
 		if (!socket) return;
 		// A joining guest is welcomed by the path a resync uses, so both carry the same fields, asks and bookkeeping.
-		const { state, admitted } = this.#welcome(socket, [[fromPeer, peer]], peerId => {
-			// The guest applies nothing before a welcome, so record nothing for it either, and tell it: a first
-			// hello is refused with an error, a repeated one, which ends a joined guest's replica, with a goodbye.
-			logger.debug("collab: welcome batch was not admitted; refusing the peer", { fromPeer: peerId });
-			this.#peers.delete(peerId);
-			this.#dropAskRecipient(peerId);
-			this.#sendOrRetryNotice(
-				peerId,
-				rejoin ? { t: "bye", reason: BATCH_LIMIT_ERROR } : { t: "error", message: BATCH_LIMIT_ERROR },
-			);
-			this.#updateStatusSegment();
-			this.#scheduleStateBroadcast();
-		});
+		const { state, admitted } = this.#welcome(
+			socket,
+			[[fromPeer, peer]],
+			peerId => {
+				// The guest applies nothing before a welcome, so record nothing for it either, and tell it: a first
+				// hello is refused with an error, a repeated one, which ends a joined guest's replica, with a goodbye.
+				logger.debug("collab: welcome batch was not admitted; refusing the peer", { fromPeer: peerId });
+				this.#peers.delete(peerId);
+				this.#dropAskRecipient(peerId);
+				this.#sendOrRetryNotice(
+					peerId,
+					rejoin ? { t: "bye", reason: BATCH_LIMIT_ERROR } : { t: "error", message: BATCH_LIMIT_ERROR },
+				);
+				this.#updateStatusSegment();
+				this.#scheduleStateBroadcast();
+			},
+			// A first hello is refused with an error, a repeated one with a goodbye, as for an unserved batch.
+			(peerId, message) => this.#refusePeer(peerId, message, !rejoin),
+		);
 		if (!admitted.has(fromPeer)) return;
 		// State broadcasts pause while no guest is joined, so the dedupe baseline
 		// may predate this welcome; with no other peer to keep current, the welcome
@@ -1277,29 +1358,56 @@ export class CollabHost {
 	 * Chunk frames are assembled from these strings only as the transport drains.
 	 *
 	 * @param refused called for a guest whose batch the queue refused; by default it is shed and told to rejoin.
+	 * @param unserved called for a guest whose snapshot cannot be built or that cannot read it, with the reason;
+	 * by default it is told to leave.
 	 * @returns the state the welcomes carried and the guests whose batch the queue admitted.
 	 */
 	#welcome(
 		socket: CollabSocket,
 		guests: readonly (readonly [number, CollabPeer])[],
 		refused: (peerId: number) => void = peerId => this.#handlePeerOverload(peerId),
+		unserved: (peerId: number, message: string) => void = (peerId, message) => this.#refusePeer(peerId, message),
 	): { state: CollabSessionState; admitted: ReadonlySet<number> } {
 		const state = this.#buildState();
 		const agents = this.#snapshotAgents();
 		const leafId = wireAncestorId(this.#ctx.sessionManager.getLeafId(), id =>
 			this.#ctx.sessionManager.getEntry(id),
 		);
-		const snapshots = new Map<number | undefined | null, WelcomeSnapshot>();
-		const trains = guests.map(([peerId, peer]) => {
+		const snapshots = new Map<number | undefined | null, WelcomeSnapshot | null>();
+		const prepared = { remaining: 2 * MAX_COMPACTION_FRAGMENT_BYTES };
+		const trains: { peerId: number; peer: CollabPeer; snapshot: WelcomeSnapshot }[] = [];
+		let refusedAny = false;
+		const refuse = (peerId: number, message: string): void => {
+			unserved(peerId, message);
+			refusedAny = true;
+		};
+		for (const [peerId, peer] of guests) {
 			const key = peer.tailRequest ? peer.tailRequest.maxBytes : null;
 			let snapshot = snapshots.get(key);
-			if (!snapshot) {
-				snapshot = this.#welcomeSnapshot(peer.tailRequest);
+			if (snapshot === undefined) {
+				try {
+					snapshot = this.#welcomeSnapshot(peer.tailRequest, prepared);
+				} catch {
+					snapshot = null;
+				}
 				snapshots.set(key, snapshot);
 			}
+			if (!snapshot) {
+				refuse(peerId, "Could not resolve or serialize Snapcompact archive; join failed");
+				continue;
+			}
+			const refusal = this.#fragmentRefusal(peer, snapshot);
+			if (refusal) {
+				refuse(peerId, refusal);
+				continue;
+			}
 			snapshot.trains++;
-			return { peerId, peer, snapshot };
-		});
+			trains.push({ peerId, peer, snapshot });
+		}
+		if (refusedAny) {
+			this.#updateStatusSegment();
+			this.#scheduleStateBroadcast();
+		}
 		const admitted = new Set<number>();
 		for (const { peerId, peer, snapshot } of trains) {
 			peer.tail = snapshot.history !== undefined;
@@ -1370,17 +1478,202 @@ export class CollabHost {
 	}
 
 	/** The tail a guest asked for, or the full snapshot when it asked for none or the tail is unavailable. */
-	#welcomeSnapshot(tailRequest: TailRequest | null): WelcomeSnapshot {
-		const tail = tailRequest ? this.#selectTail(tailRequest.maxBytes) : null;
-		const snapshot = tail ?? this.#ctx.sessionManager.snapshotForReplication();
-		const { json, bytes } = this.#serializeSnapshotEntries(
-			snapshot.entries
-				.filter(isWireSessionEntry)
-				.map(entry => linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id))),
-		);
+	#welcomeSnapshot(tailRequest: TailRequest | null, prepared: { remaining: number }): WelcomeSnapshot {
+		const snapshot = this.#selectSnapshot(tailRequest, prepared);
+		const { json, bytes, fragments } = this.#serializeSnapshotEntries(snapshot.entries);
 		let retainedBytes = 0;
 		for (const size of bytes) retainedBytes += size;
-		return { header: snapshot.header, json, bytes, history: tail?.history, retainedBytes, trains: 0 };
+		return { header: snapshot.header, json, bytes, fragments, history: snapshot.history, retainedBytes, trains: 0 };
+	}
+
+	/**
+	 * The entries a welcome carries, Snapcompact archives inlined: the tail a guest asked for,
+	 * or the full snapshot when it asked for none or the tail is unavailable. `prepared` bounds
+	 * the archive bytes one batch of welcomes may materialize; it is charged what this takes.
+	 *
+	 * @throws when an archive cannot be resolved or exceeds the transfer limit.
+	 */
+	#selectSnapshot(
+		tailRequest: TailRequest | null,
+		prepared: { remaining: number } = { remaining: 2 * MAX_COMPACTION_FRAGMENT_BYTES },
+	): SnapshotSelection {
+		const budget = { remaining: Math.min(MAX_COMPACTION_FRAGMENT_BYTES, prepared.remaining) };
+		const granted = budget.remaining;
+		try {
+			const tail = tailRequest ? this.#selectTail(tailRequest.maxBytes, budget) : null;
+			if (tail) return tail;
+			const snapshot = this.#ctx.sessionManager.snapshotForReplication();
+			return {
+				header: snapshot.header,
+				entries: snapshot.entries.filter(isWireSessionEntry).map(entry =>
+					this.#materializeArchive(
+						linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id)),
+						budget,
+					),
+				),
+				history: undefined,
+			};
+		} finally {
+			prepared.remaining -= granted - budget.remaining;
+		}
+	}
+
+	/** A refusal of the guest's join for an archive it cannot take, if any. */
+	#fragmentRefusal(
+		peer: CollabPeer,
+		snapshot: { json: string[]; bytes: number[]; fragments: (string | undefined)[] },
+	) {
+		if (
+			snapshot.fragments.some(
+				(id, i) => id !== undefined && (snapshot.bytes[i] ?? 0) > MAX_COMPACTION_FRAGMENT_BYTES,
+			)
+		)
+			return COMPACTION_LIMIT_ERROR;
+		if (!peer.compactionFragments && snapshot.fragments.some(id => id !== undefined))
+			return COMPACTION_FRAGMENT_ERROR;
+		return undefined;
+	}
+
+	/** Say goodbye to every joined guest and forget them; each rejoins for a fresh snapshot. */
+	#refuseAllPeers(reason: string): void {
+		for (const peerId of this.#peers.keys()) this.#refusePeer(peerId, reason);
+		this.#updateStatusSegment();
+	}
+
+	#refusePeer(peerId: number, reason: string, error = false): void {
+		this.#peers.delete(peerId);
+		this.#dropAskRecipient(peerId);
+		this.#sendOrRetryNotice(peerId, error ? { t: "error", message: reason } : { t: "bye", reason });
+	}
+
+	/**
+	 * Send a live compaction entry whose Snapcompact archive does not fit one frame as
+	 * `compaction-fragment` frames. Guests that cannot reassemble them are refused with the
+	 * same message the fleet host gives; one that cannot take the backlog is shed and
+	 * rejoins, as for any other frame the queue refuses.
+	 *
+	 * @returns whether the entry was handled here; false leaves it to the ordinary frame path.
+	 */
+	#broadcastFragmentedCompaction(replicated: ReplicatedEntry): boolean {
+		if (replicated.type !== "compaction" || replicated.preserveData?.[SNAPCOMPACT_PRESERVE_KEY] == null) return false;
+		let json: string;
+		try {
+			json = JSON.stringify(replicated);
+		} catch {
+			this.#refuseAllPeers("Could not serialize Snapcompact archive; rejoin to resync");
+			return true;
+		}
+		const bytes = Buffer.byteLength(json, "utf8");
+		if (bytes <= MAX_REPLICATED_PAYLOAD_BYTES) return false;
+		const socket = this.#socket;
+		// Every peer's train reads the one string; the queue charges it once.
+		const shared = { retainedBytes: bytes };
+		for (const [peerId, peer] of this.#peers) {
+			if (!peer.compactionFragments || bytes > MAX_COMPACTION_FRAGMENT_BYTES) {
+				this.#refusePeer(
+					peerId,
+					bytes > MAX_COMPACTION_FRAGMENT_BYTES ? COMPACTION_LIMIT_ERROR : COMPACTION_FRAGMENT_ERROR,
+				);
+			} else if (
+				!socket?.sendBatch(compactionFragments(json, replicated.id, "live", bytes), peerId, 0, false, 1, shared)
+			) {
+				this.#handlePeerOverload(peerId);
+			}
+		}
+		this.#updateStatusSegment();
+		return true;
+	}
+
+	/**
+	 * `entry` with the frame blobs of its Snapcompact archive read back in: the session stores
+	 * large frames by reference, which mean nothing to a guest. The archive's JSON size is
+	 * counted against `budget` first, from the blobs' sizes, so an archive past the collab
+	 * transfer limit is refused before any blob is read. Returns `entry` itself when it
+	 * carries no archive; never changes it.
+	 *
+	 * @throws when the archive exceeds `budget`, is cyclic, or a frame blob is unavailable.
+	 */
+	#materializeArchive<E extends ReplicatedEntry>(
+		entry: E,
+		budget: { remaining: number } = { remaining: MAX_COMPACTION_FRAGMENT_BYTES },
+	): E {
+		if (entry.type !== "compaction" || !entry.preserveData) return entry;
+		const archive = entry.preserveData[SNAPCOMPACT_PRESERVE_KEY];
+		if (!isRecord(archive)) return entry;
+		let archiveBytes = 0;
+		const limit = Math.min(MAX_COMPACTION_FRAGMENT_BYTES, budget.remaining);
+		const blobs = new WeakMap<object, { bytes: number; read(): string }>();
+		const active = new Set<object>();
+		const charge = (bytes: number): void => {
+			archiveBytes += bytes;
+			if (archiveBytes > limit) throw new Error("Snapcompact archive exceeds collab transfer limit");
+		};
+		const countString = (text: string): void => {
+			for (let i = 0; i < text.length; i++) {
+				const code = text.charCodeAt(i);
+				if (code < 0x20) charge(code === 8 || code === 9 || code === 10 || code === 12 || code === 13 ? 2 : 6);
+				else if (code === 34 || code === 92) charge(2);
+				else if (code < 0x80) charge(1);
+				else if (code < 0x800) charge(2);
+				else if (
+					code >= 0xd800 &&
+					code <= 0xdbff &&
+					i + 1 < text.length &&
+					text.charCodeAt(i + 1) >= 0xdc00 &&
+					text.charCodeAt(i + 1) <= 0xdfff
+				) {
+					charge(4);
+					i++;
+				} else if (code >= 0xd800 && code <= 0xdfff) charge(6);
+				else charge(3);
+			}
+		};
+		const countArchive = (value: unknown, frame = false): void => {
+			if (typeof value === "string") {
+				countString(value);
+				return;
+			}
+			if (!value || typeof value !== "object") return;
+			if (active.has(value)) throw new Error("Cyclic Snapcompact archive");
+			active.add(value);
+			if (Array.isArray(value)) {
+				for (const item of value) countArchive(item, frame);
+			} else {
+				for (const key of Object.keys(value)) {
+					countString(key);
+					const child = (value as Record<string, unknown>)[key];
+					if (frame && key === "data" && typeof child === "string" && isBlobRef(child)) {
+						const lazy = this.#ctx.sessionManager.resolveFrameData(child);
+						if (!lazy) throw new Error("Snapcompact frame blob unavailable");
+						blobs.set(value, lazy);
+						charge(lazy.bytes);
+					} else {
+						countArchive(child, key === "frames");
+					}
+				}
+			}
+			active.delete(value);
+		};
+		countArchive(archive);
+		budget.remaining -= archiveBytes;
+		const materialize = (value: Record<string, unknown>): Record<string, unknown> => {
+			const frames = Array.isArray(value.frames)
+				? value.frames.map(frame => {
+						if (!isRecord(frame) || typeof frame.data !== "string") return frame;
+						if (!isBlobRef(frame.data)) return frame;
+						const lazy = blobs.get(frame);
+						const data = lazy?.read();
+						if (data === undefined || isBlobRef(data) || data.length > lazy!.bytes)
+							throw new Error("Snapcompact frame blob unavailable");
+						return { ...frame, data };
+					})
+				: value.frames;
+			const view = value.withoutThinking;
+			const withoutThinking =
+				isRecord(view) && isRecord(view.archive) ? { ...view, archive: materialize(view.archive) } : view;
+			return { ...value, frames, withoutThinking };
+		};
+		return { ...entry, preserveData: { ...entry.preserveData, [SNAPCOMPACT_PRESERVE_KEY]: materialize(archive) } };
 	}
 
 	/** `entry` as a full snapshot sends it: parent and active-leaf links name entries guests receive ({@link linkToWireAncestors}). */
@@ -1402,8 +1695,19 @@ export class CollabHost {
 	 * a throwing `toJSON`, nesting past the engine limit) — images are replaced
 	 * with loadable placeholders in private copies first, so the chunker falls
 	 * back to clipping or placeholders only for what is still too large.
+	 *
+	 * A Snapcompact archive that does not fit one frame is not shrunk: its entry
+	 * stays whole, is marked in `fragments`, and ships as `compaction-fragment`
+	 * frames. Its size does not count toward the image-strip threshold, as it
+	 * never shares a chunk with the images that threshold protects.
+	 *
+	 * @throws when a Snapcompact entry cannot be serialized.
 	 */
-	#serializeSnapshotEntries(entries: ReplicatedEntry[]): { json: string[]; bytes: number[] } {
+	#serializeSnapshotEntries(entries: ReplicatedEntry[]): {
+		json: string[];
+		bytes: number[];
+		fragments: (string | undefined)[];
+	} {
 		const raw: (string | null)[] = [];
 		const bytes: number[] = [];
 		let total = 0;
@@ -1421,11 +1725,12 @@ export class CollabHost {
 			}
 			raw.push(json);
 			bytes.push(entryBytes);
-			total += entryBytes;
+			if (!isArchiveEntry(entry) || entryBytes <= MAX_REPLICATED_PAYLOAD_BYTES) total += entryBytes;
 		}
 		const stripImages = unserializable || total > WELCOME_IMAGE_STRIP_THRESHOLD;
 		let stripped = 0;
 		const json: string[] = [];
+		const fragments: (string | undefined)[] = [];
 		for (const [i, entry] of entries.entries()) {
 			let text = raw[i] ?? null;
 			let source = entry;
@@ -1442,30 +1747,35 @@ export class CollabHost {
 					text = null;
 				}
 			}
-			if (text === null || (bytes[i] ?? 0) > MAX_REPLICATED_PAYLOAD_BYTES) {
+			const archive = isArchiveEntry(entry);
+			if (archive && text === null) throw new Error("Could not serialize Snapcompact archive");
+			const fragment = archive && text !== null && (bytes[i] ?? 0) > MAX_REPLICATED_PAYLOAD_BYTES;
+			if (!fragment && (text === null || (bytes[i] ?? 0) > MAX_REPLICATED_PAYLOAD_BYTES)) {
 				// Never throws, and always returns a bounded payload: a throw here
 				// would end the train without its `final: true` terminator, and the
 				// guest would time out its join while the host lists it as joined.
 				text = serializeReplicatedEntry(source).json;
 				bytes[i] = Buffer.byteLength(text, "utf8");
 			}
+			if (text === null) throw new Error("Could not serialize snapshot entry");
 			json.push(text);
+			fragments.push(fragment ? entry.id : undefined);
 		}
 		if (stripImages)
 			logger.info("collab welcome exceeded size threshold; replaced images with placeholders", { stripped });
-		return { json, bytes };
+		return { json, bytes, fragments };
 	}
 
 	/** The welcome and replayed asks precede the lazily drained snapshot chunks. */
 	*#welcomeBatch(
 		welcome: EncodedFrame,
-		entries: { json: string[]; bytes: number[] },
+		entries: { json: string[]; bytes: number[]; fragments: (string | undefined)[] },
 		asks: readonly EncodedFrame[],
 		release = false,
-	): Generator<EncodedFrame> {
+	): Generator<EncodedFrame | CollabFrame> {
 		yield welcome;
 		yield* asks;
-		yield* this.#snapshotChunks(entries.json, entries.bytes, release);
+		yield* this.#snapshotChunks(entries.json, entries.bytes, entries.fragments, release);
 	}
 
 	/**
@@ -1474,18 +1784,34 @@ export class CollabHost {
 	 * `final: true` so the guest can finalize the replica. An empty snapshot
 	 * still emits one `final` chunk so the guest never blocks on a missing
 	 * terminator. With `release`, each batch's strings are released once its
-	 * frame is built.
+	 * frame is built. An entry in `fragments` goes out as ordered
+	 * `compaction-fragment` frames in its place between chunks; a snapshot that
+	 * ends on one closes with an empty `final` chunk.
 	 */
-	*#snapshotChunks(entries: string[], bytes: number[], release: boolean): Generator<EncodedFrame> {
+	*#snapshotChunks(
+		entries: string[],
+		bytes: number[],
+		fragments: (string | undefined)[],
+		release: boolean,
+	): Generator<EncodedFrame | CollabFrame> {
 		if (entries.length === 0) {
 			yield encodeSnapshotChunk([], true);
 			return;
 		}
 		let i = 0;
 		while (i < entries.length) {
+			const fragmentId = fragments[i];
+			if (fragmentId !== undefined) {
+				yield* compactionFragments(entries[i]!, fragmentId, "snapshot", bytes[i]!);
+				if (release) entries[i] = "";
+				i++;
+				if (i === entries.length) yield encodeSnapshotChunk([], true);
+				continue;
+			}
 			const start = i;
 			let batchBytes = 0;
 			while (i < entries.length) {
+				if (fragments[i] !== undefined) break;
 				const entryBytes = bytes[i] ?? 0;
 				if (i > start && batchBytes + entryBytes > SNAPSHOT_CHUNK_BYTES) break;
 				batchBytes += entryBytes;
@@ -1497,36 +1823,117 @@ export class CollabHost {
 		}
 	}
 	/**
+	 * The size a window entry will have on the wire. A Snapcompact archive is measured as the
+	 * JSON `materialize` will produce, frame blobs at their stored size, without reading them;
+	 * the shrinker would answer with its placeholder, and a window would take every archive for free.
+	 */
+	#measureWindowEntry(entry: ReplicatedEntry): number {
+		if (!isArchiveEntry(entry)) return Buffer.byteLength(serializeReplicatedEntry(entry).json, "utf8");
+		const stringBytes = (text: string): number => {
+			let bytes = 2;
+			for (let i = 0; i < text.length; i++) {
+				const code = text.charCodeAt(i);
+				if (code < 0x20) bytes += code === 8 || code === 9 || code === 10 || code === 12 || code === 13 ? 2 : 6;
+				else if (code === 34 || code === 92) bytes += 2;
+				else if (code < 0x80) bytes++;
+				else if (code < 0x800) bytes += 2;
+				else if (
+					code >= 0xd800 &&
+					code <= 0xdbff &&
+					i + 1 < text.length &&
+					text.charCodeAt(i + 1) >= 0xdc00 &&
+					text.charCodeAt(i + 1) <= 0xdfff
+				) {
+					bytes += 4;
+					i++;
+				} else if (code >= 0xd800 && code <= 0xdfff) bytes += 6;
+				else bytes += 3;
+			}
+			return bytes;
+		};
+		const active = new Set<object>();
+		const measure = (value: unknown, frames = false): number => {
+			if (value === null) return 4;
+			if (typeof value === "string") return stringBytes(value);
+			if (typeof value === "boolean") return value ? 4 : 5;
+			if (typeof value === "number") return Number.isFinite(value) ? String(value).length : 4;
+			if (typeof value !== "object") return Infinity;
+			if (active.has(value)) return Infinity;
+			active.add(value);
+			let bytes = 2;
+			if (Array.isArray(value)) {
+				for (let i = 0; i < value.length; i++) {
+					if (i) bytes++;
+					const item = value[i];
+					bytes +=
+						item === undefined || typeof item === "function" || typeof item === "symbol"
+							? 4
+							: measure(item, frames);
+				}
+			} else {
+				let first = true;
+				for (const [key, child] of Object.entries(value)) {
+					if (child === undefined || typeof child === "function" || typeof child === "symbol") continue;
+					if (!first) bytes++;
+					first = false;
+					bytes += stringBytes(key) + 1;
+					if (frames && key === "data" && typeof child === "string" && isBlobRef(child)) {
+						const lazy = this.#ctx.sessionManager.resolveFrameData(child);
+						bytes += lazy ? lazy.bytes + 2 : Infinity;
+					} else bytes += measure(child, key === "frames");
+				}
+			}
+			active.delete(value);
+			return bytes;
+		};
+		return measure(entry);
+	}
+	/**
 	 * The recent end of the active branch within the guest's budget. A `null`
 	 * result falls back to the full snapshot.
+	 *
+	 * @throws when a Snapcompact archive in the window cannot be resolved or exceeds `budget`.
 	 */
 	#selectTail(
 		maxBytes: number | undefined,
+		budget: { remaining: number },
 	): { header: SessionHeader; entries: ReplicatedEntry[]; history: HistoryWindow } | null {
 		const header = this.#ctx.sessionManager.getHeader();
 		if (!header) return null;
 		const path = this.#ctx.sessionManager.getBranch().filter(isWireSessionEntry);
-		const start = selectTurnWindow(path, path.length, maxBytes);
+		const start = selectTurnWindow(path, path.length, maxBytes, entry => this.#measureWindowEntry(entry));
 		return {
 			header: copyForReplication(header),
-			entries: path.slice(start).map(entry => this.#replicateEntry(copyForReplication(entry))),
+			entries: path
+				.slice(start)
+				.map(entry => this.#materializeArchive(this.#replicateEntry(copyForReplication(entry)), budget)),
 			history: { v: 1, startId: path[start]?.id ?? null, hasEarlier: start > 0 },
 		};
 	}
 
 	*#entryChunks(
-		entries: { json: string[]; bytes: number[] },
+		entries: { json: string[]; bytes: number[]; fragments: (string | undefined)[] },
 		frame: (batch: string[], final: boolean) => EncodedFrame,
-	): Generator<EncodedFrame> {
+		fragment: (json: string, entryId: string, bytes: number) => Generator<CollabFrame>,
+	): Generator<EncodedFrame | CollabFrame> {
 		if (entries.json.length === 0) {
 			yield frame([], true);
 			return;
 		}
 		let i = 0;
 		while (i < entries.json.length) {
+			const fragmentId = entries.fragments[i];
+			if (fragmentId !== undefined) {
+				yield* fragment(entries.json[i]!, fragmentId, entries.bytes[i]!);
+				entries.json[i] = "";
+				i++;
+				if (i === entries.json.length) yield frame([], true);
+				continue;
+			}
 			const start = i;
 			let batchBytes = 0;
 			while (i < entries.json.length) {
+				if (entries.fragments[i] !== undefined) break;
 				const entryBytes = entries.bytes[i] ?? 0;
 				if (i > start && batchBytes + entryBytes > SNAPSHOT_CHUNK_BYTES) break;
 				batchBytes += entryBytes;
@@ -1554,9 +1961,24 @@ export class CollabHost {
 		const path = this.#ctx.sessionManager.getBranch().filter(isWireSessionEntry);
 		const end = path.findIndex(entry => entry.id === before);
 		if (end < 0) return fail("stale");
-		const start = selectTurnWindow(path, end, budget);
-		const entries = path.slice(start, end).map(entry => this.#replicateEntry(copyForReplication(entry)));
-		const serialized = this.#serializeSnapshotEntries(entries);
+		let start: number;
+		let serialized: { json: string[]; bytes: number[]; fragments: (string | undefined)[] };
+		try {
+			start = selectTurnWindow(path, end, budget, entry => this.#measureWindowEntry(entry));
+			const archives = { remaining: MAX_COMPACTION_FRAGMENT_BYTES };
+			serialized = this.#serializeSnapshotEntries(
+				path
+					.slice(start, end)
+					.map(entry => this.#materializeArchive(this.#replicateEntry(copyForReplication(entry)), archives)),
+			);
+		} catch {
+			return fail("Could not resolve or serialize Snapcompact archive");
+		}
+		const refusal = this.#fragmentRefusal(
+			{ ...peer, compactionFragments: peer.historyCompactionFragments },
+			serialized,
+		);
+		if (refusal) return fail(refusal);
 		const retainedBytes = serialized.bytes.reduce((sum, size) => sum + size, 0);
 		const startId = start < end ? (path[start]?.id ?? null) : null;
 		const hasEarlier = start > 0;
@@ -1576,14 +1998,16 @@ export class CollabHost {
 
 	*#historyFrames(
 		reqId: number,
-		entries: { json: string[]; bytes: number[] },
+		entries: { json: string[]; bytes: number[]; fragments: (string | undefined)[] },
 		startId: string | null,
 		hasEarlier: boolean,
 		peer: { paging: boolean },
-	): Generator<EncodedFrame> {
+	): Generator<EncodedFrame | CollabFrame> {
 		try {
-			yield* this.#entryChunks(entries, (batch, final) =>
-				encodeHistoryChunk(reqId, batch, final, startId, hasEarlier),
+			yield* this.#entryChunks(
+				entries,
+				(batch, final) => encodeHistoryChunk(reqId, batch, final, startId, hasEarlier),
+				(json, id, bytes) => compactionFragments(json, id, "history", bytes, reqId),
 			);
 		} finally {
 			// Also runs when the socket discards the batch mid-train. A batch

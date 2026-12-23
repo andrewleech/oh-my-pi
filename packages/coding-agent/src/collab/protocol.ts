@@ -11,6 +11,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type {
 	BusChannel,
 	CollabUiRequest,
+	CompactionFragment,
 	GuestFrame,
 	HistoryWindow,
 	Participant,
@@ -77,10 +78,10 @@ export type CollabFrame =
 			state: CollabSessionState;
 			agents: AgentSnapshot[];
 			/**
-			 * Total number of `SessionEntry` items the host will deliver in the
-			 * `snapshot-chunk` frames that follow. The guest stays in the
-			 * snapshot-loading phase until it has accumulated that many entries
-			 * (or a chunk arrives with `final: true`).
+			 * Total logical entries in the snapshot, including compaction entries
+			 * delivered across multiple `compaction-fragment` frames. The guest
+			 * stays in the snapshot-loading phase until it has accumulated that
+			 * many entries (or a chunk arrives with `final: true`).
 			 */
 			entryCount: number;
 			/** True when this peer joined through a read-only (view) link. */
@@ -99,6 +100,7 @@ export type CollabFrame =
 	 * guest can finalize the replica session. Live frames may arrive between
 	 * the chunks; they follow the snapshot and apply on top of it.
 	 */
+	| CompactionFragment
 	| { t: "snapshot-chunk"; entries: SessionEntry[]; final: boolean }
 	| { t: "entry"; entry: SessionEntry }
 	| { t: "event"; event: AgentSessionEvent }
