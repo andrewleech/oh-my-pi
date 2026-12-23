@@ -4,7 +4,7 @@
  * that follow wait behind it; a welcome or a rejoin discards whatever was in flight, and a malformed
  * transfer ends in a fresh hello rather than a corrupt replica.
  */
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { generateRoomKey, importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
 import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
 import { COLLAB_PROTO, type CollabFrame, formatCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
@@ -18,9 +18,11 @@ const FRAGMENT_CHARS = 64 * 1024;
 type Fragment = Extract<CollabFrame, { t: "compaction-fragment" }>;
 type Welcome = Extract<CollabFrame, { t: "welcome" }>;
 
-beforeAll(installInMemoryRelay);
+// Each test gets its own relay: it is one shared room, so a host left over from an earlier test
+// would answer into this test's guest with a key it cannot open.
+beforeEach(installInMemoryRelay);
 
-afterAll(async () => {
+afterEach(async () => {
 	try {
 		await runDeferred();
 	} finally {
