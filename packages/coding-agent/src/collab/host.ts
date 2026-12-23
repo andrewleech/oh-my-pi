@@ -12,7 +12,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import * as fs from "node:fs/promises";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { base64ImageDataFailureReason, isRecord, logger, SUPPORTED_IMAGE_MIME_TYPES } from "@oh-my-pi/pi-utils";
 import { PRESERVE_KEY as SNAPCOMPACT_PRESERVE_KEY } from "@oh-my-pi/snapcompact";
 import {
 	type BusChannel,
@@ -40,7 +40,9 @@ import { toWireEvent } from "../session/loop-end-wire";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
 import { describeFallbackApplied } from "../session/retry-fallback-reason";
 import type { SessionHeader, SessionEntry as StoredSessionEntry } from "../session/session-entries";
+import { SideRequestError, startSideRequest } from "../task/side-request";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "../task/types";
+import { MAX_IMAGE_INPUT_BYTES } from "../utils/image-input";
 import { generateRoomKey, generateWriteToken, importRoomKey } from "./crypto";
 import { collabDisplayName } from "./display-name";
 import type { CollabCommandOutcome } from "./host-commands";
@@ -85,6 +87,43 @@ import {
 	serializeReplicatedEvent,
 } from "./replication-shrink";
 import { parseBudget, parseTailRequest, selectTurnWindow, type TailRequest } from "./tail";
+
+/** Longest side request text, in characters. Prompt frames have no limit of their own. */
+const MAX_SIDE_REQUEST_TEXT_CHARS = 32_768;
+const MAX_SIDE_REQUEST_IMAGES = 4;
+
+/**
+ * Attachments rebuilt as `{ type, data, mimeType }`, or why they are unusable. Applies the session's image input
+ * rules (supported mime type, canonical base64) with a cap on the total decoded size.
+ */
+export function validateSideRequestImages(
+	images: unknown,
+	maxTotalBytes = MAX_IMAGE_INPUT_BYTES,
+): { images: ImageContent[] } | { problem: string } {
+	if (images === undefined) return { images: [] };
+	if (!Array.isArray(images)) return { problem: "side request images must be a list" };
+	if (images.length > MAX_SIDE_REQUEST_IMAGES) {
+		return { problem: `side requests take at most ${MAX_SIDE_REQUEST_IMAGES} images` };
+	}
+	const accepted: ImageContent[] = [];
+	let totalBytes = 0;
+	for (const [index, image] of images.entries()) {
+		const label = `side request image ${index + 1}`;
+		if (!isRecord(image) || image.type !== "image" || typeof image.data !== "string") {
+			return { problem: `${label} is not an image` };
+		}
+		if (typeof image.mimeType !== "string" || !SUPPORTED_IMAGE_MIME_TYPES.has(image.mimeType)) {
+			return { problem: `${label} has an unsupported type` };
+		}
+		const failure = base64ImageDataFailureReason(image.data);
+		if (failure) return { problem: `${label}: ${failure}` };
+		const padding = image.data.endsWith("==") ? 2 : image.data.endsWith("=") ? 1 : 0;
+		totalBytes += Math.floor(((image.data.length - padding) * 3) / 4);
+		if (totalBytes > maxTotalBytes) return { problem: "side request images are too large" };
+		accepted.push({ type: "image", data: image.data, mimeType: image.mimeType });
+	}
+	return { images: accepted };
+}
 
 /** Events that change the footer state guests render. */
 const STATE_TRIGGER_EVENTS: Record<string, true> = {
@@ -213,8 +252,20 @@ function progressKey(data: unknown): string | undefined {
 	return `bus-progress:${data.progress.id}`;
 }
 const CONNECT_TIMEOUT_MS = 15_000;
-/** Max bytes served per fetch-transcript reply (guest re-requests from `newSize`). */
-export const TRANSCRIPT_READ_CAP = 4 * 1024 * 1024;
+/**
+ * Max serialized size of one `transcript` reply frame. The hub relay rejects frames over 1 MiB (closing the host
+ * socket), so this leaves room for the AES-GCM seal and the envelope header. JSON escaping can inflate the text,
+ * so the reply is measured after serialization, not by raw bytes.
+ */
+const TRANSCRIPT_REPLY_MAX_BYTES = 900_000;
+/** Room the reply envelope (frame type, request id, cursor) takes next to the text; far above its real size. */
+const TRANSCRIPT_REPLY_ENVELOPE_BYTES = 4096;
+/**
+ * Max raw transcript bytes read per fetch-transcript reply (guest re-requests from `newSize`), and so the largest
+ * record served. Escaping never shrinks text, so no larger slice can fit {@link TRANSCRIPT_REPLY_MAX_BYTES}; the
+ * envelope room lets a record of exactly this size still fit the frame.
+ */
+export const TRANSCRIPT_READ_CAP = TRANSCRIPT_REPLY_MAX_BYTES - TRANSCRIPT_REPLY_ENVELOPE_BYTES;
 const TRANSCRIPT_ENTRY_TOO_LARGE_ERROR = `transcript entry exceeds transcript fetch cap (${TRANSCRIPT_READ_CAP} bytes)`;
 /**
  * Soft byte cap per `snapshot-chunk` frame. The first MB of a snapshot takes
@@ -356,9 +407,12 @@ interface ValueTransfer {
 	json: string;
 }
 
+/** A joined guest: `canWrite` is decided once at hello by the write token. */
 interface CollabPeer {
 	name: string;
 	canWrite: boolean;
+	/** `reqId` of this peer's side request that has no result yet; one at a time. */
+	sideRequestInFlight: number | null;
 	/** Optional features the guest announced at hello, such as `form-v2` for complete Ask forms. */
 	capabilities: string[];
 	/** The guest reassembles `compaction-fragment` frames in snapshots and live entries. */
@@ -1181,7 +1235,8 @@ export class CollabHost {
 	#send(frame: CollabFrame, toPeer = 0): void {
 		// Ending an existing dialog contains only its old-room request ID, never
 		// current-session data. Do not strand guests if it settles during a
-		// provisional /resume that later rolls back. All other traffic stays gated.
+		// provisional /resume that later rolls back. A side-request-result likewise
+		// answers one guest's own reqId. All other traffic stays gated.
 		if (this.#sendSuppressed(frame)) return;
 		this.#socket?.send(frame, toPeer);
 	}
@@ -1205,7 +1260,10 @@ export class CollabHost {
 		return (
 			this.ending ||
 			(!this.#sessionStillCurrent() &&
-				(typeof frame === "string" || (frame.t !== "ui-request-end" && frame.t !== "snapcompact-from-result")))
+				(typeof frame === "string" ||
+					(frame.t !== "ui-request-end" &&
+						frame.t !== "snapcompact-from-result" &&
+						frame.t !== "side-request-result")))
 		);
 	}
 
@@ -1294,6 +1352,12 @@ export class CollabHost {
 			void this.#handleSnapcompactFrom(frame.reqId, frame.entryId, fromPeer);
 			return;
 		}
+		// A provisional /resume may roll back, so answer rather than drop: the guest
+		// has no request timeout and would wait on this reqId forever.
+		if (frame.t === "side-request" && !this.ending && !this.#sessionStillCurrent()) {
+			this.#rejectSideRequestWhileSuspended(frame.reqId, fromPeer);
+			return;
+		}
 		// Inbound frames act on the mirrored session (join snapshots, prompts,
 		// aborts, agent control); none may reach a session this room never
 		// shared, or one whose room is already ending.
@@ -1332,6 +1396,9 @@ export class CollabHost {
 			case "agent-cmd":
 				if (this.#rejectWhileStarting("agent control", fromPeer)) break;
 				this.#handleAgentCmd(frame.cmd, frame.agentId, frame.text, fromPeer);
+				break;
+			case "side-request":
+				this.#handleSideRequest(frame.reqId, frame.text, frame.images, fromPeer);
 				break;
 			case "fetch-transcript":
 				void this.#handleFetchTranscript(
@@ -1438,6 +1505,7 @@ export class CollabHost {
 			name: cleanName,
 			canWrite,
 			capabilities: peerCapabilities,
+			sideRequestInFlight: null,
 			...fragmentSupport,
 			fetches: 0,
 			paging: false,
@@ -1629,6 +1697,7 @@ export class CollabHost {
 				leafId,
 				rewind: peer.canWrite ? true : undefined,
 				snapcompactFrom: peer.canWrite ? true : undefined,
+				sideRequests: peer.canWrite ? true : undefined,
 			});
 			const replayed = peer.canWrite ? this.#replayableAsks(peer) : [];
 			const asks = replayed.map(pending => pending.frame);
@@ -2551,6 +2620,93 @@ export class CollabHost {
 		);
 	}
 
+	/** Answers a side request that arrives while another session is provisionally active. */
+	#rejectSideRequestWhileSuspended(reqId: unknown, fromPeer: number): void {
+		if (typeof reqId !== "number" || !Number.isSafeInteger(reqId) || reqId <= 0) return;
+		const peer = this.#peers.get(fromPeer);
+		// A request still starting settles itself; a second answer would break one result per reqId.
+		if (!peer || peer.sideRequestInFlight === reqId) return;
+		this.#send(
+			{
+				t: "side-request-result",
+				reqId,
+				ok: false,
+				message: "side requests are unavailable until the session transition completes",
+			},
+			fromPeer,
+		);
+	}
+
+	/**
+	 * Starts an independent subagent for a full-control peer. Every valid `reqId` is answered with exactly one
+	 * targeted `side-request-result`; the parent prompt queue and transcript are never touched.
+	 */
+	#handleSideRequest(reqId: number, text: unknown, images: unknown, fromPeer: number): void {
+		if (!Number.isSafeInteger(reqId) || reqId <= 0) {
+			this.#send({ t: "error", message: "side request needs a positive integer reqId" }, fromPeer);
+			return;
+		}
+		const peer = this.#peers.get(fromPeer);
+		if (!peer) return;
+		if (peer.sideRequestInFlight === reqId) {
+			this.#send({ t: "error", message: `side request ${reqId} is already in progress` }, fromPeer);
+			return;
+		}
+		const reject = (message: string): void => {
+			this.#send({ t: "side-request-result", reqId, ok: false, message }, fromPeer);
+		};
+		if (!peer.canWrite) {
+			reject("side requests are disabled on a read-only link");
+			return;
+		}
+		if (!this.#guestActionsReady()) {
+			const ready = this.#ctx.session.isSessionTransitioning
+				? "the session transition completes"
+				: "the host finishes starting up";
+			reject(`side requests are unavailable until ${ready}`);
+			return;
+		}
+		if (peer.sideRequestInFlight !== null) {
+			reject("a side request is already starting");
+			return;
+		}
+		if (typeof text !== "string" || text.trim().length === 0) {
+			reject("side request text is empty");
+			return;
+		}
+		if (text.length > MAX_SIDE_REQUEST_TEXT_CHARS) {
+			reject(`side request text is longer than ${MAX_SIDE_REQUEST_TEXT_CHARS} characters`);
+			return;
+		}
+		const validated = validateSideRequestImages(images);
+		if ("problem" in validated) {
+			reject(validated.problem);
+			return;
+		}
+		peer.sideRequestInFlight = reqId;
+		const settle = (result: CollabFrame): void => {
+			peer.sideRequestInFlight = null;
+			// A peer that left, re-joined or was replaced while the child started must not get a stale answer.
+			if (this.#peers.get(fromPeer) !== peer || this.ending) return;
+			this.#send(result, fromPeer);
+		};
+		startSideRequest(this.#ctx, {
+			text: text.trim(),
+			...(validated.images.length > 0 ? { images: validated.images } : {}),
+		}).then(
+			({ agentId }) => settle({ t: "side-request-result", reqId, ok: true, agentId }),
+			err => {
+				logger.warn("collab side request failed", { error: err instanceof Error ? err.message : String(err) });
+				// Only the engine's own errors are written for guests; anything else may name host paths or internals.
+				const message =
+					err instanceof SideRequestError && err.message
+						? err.message
+						: "side request failed to start; see the host log";
+				settle({ t: "side-request-result", reqId, ok: false, message });
+			},
+		);
+	}
+
 	#handleAbort(fromPeer: number): void {
 		const peer = this.#peers.get(fromPeer);
 		if (!peer?.canWrite) {
@@ -3123,17 +3279,34 @@ export class CollabHost {
 					}
 					slice = slice.subarray(1);
 				}
-				const reachedEof = fromByte + slice.byteLength >= size;
-				if (!reachedEof) {
-					// Trim to the last complete JSONL line so no line or UTF-8 char is split.
-					const lastNewline = slice.lastIndexOf(0x0a);
-					if (lastNewline < 0) {
+				let reachedEof = fromByte + slice.byteLength >= size;
+				// Trim to the last complete JSONL line (at or before `limit`) so no line or UTF-8 char is split.
+				const trimToLine = (limit: number): boolean => {
+					const lastNewline = limit > 0 ? slice.lastIndexOf(0x0a, limit - 1) : -1;
+					if (lastNewline < 0) return false;
+					slice = slice.subarray(0, lastNewline + 1);
+					reachedEof = false;
+					return true;
+				};
+				if (!reachedEof && !trimToLine(slice.byteLength)) {
+					reply("", fromByte, TRANSCRIPT_ENTRY_TOO_LARGE_ERROR);
+					return;
+				}
+				for (;;) {
+					const text = slice.toString("utf-8");
+					const newSize = reachedEof ? size : fromByte + slice.byteLength;
+					const frameBytes = Buffer.byteLength(JSON.stringify({ t: "transcript", reqId, text, newSize }));
+					if (frameBytes <= TRANSCRIPT_REPLY_MAX_BYTES) {
+						reply(text, newSize, undefined, identity);
+						return;
+					}
+					// Escaping inflated the text past the frame budget: retry with a proportionally smaller slice.
+					const limit = Math.floor((slice.byteLength * TRANSCRIPT_REPLY_MAX_BYTES) / frameBytes);
+					if (!trimToLine(limit)) {
 						reply("", fromByte, TRANSCRIPT_ENTRY_TOO_LARGE_ERROR);
 						return;
 					}
-					slice = slice.subarray(0, lastNewline + 1);
 				}
-				reply(slice.toString("utf-8"), reachedEof ? size : fromByte + slice.byteLength, undefined, identity);
 			} finally {
 				await handle.close();
 			}

@@ -5762,6 +5762,11 @@ export class SessionManager {
 	 * auto-named `<timestamp>_<id>.jsonl` in `sessionDir`). Artifacts are copied
 	 * recursively by default; nested agents that deliberately share their parent's
 	 * artifact root may disable this with `copyArtifacts: false`.
+	 *
+	 * `options.leafId` forks only the root-to-leaf path of that entry (`null`: no
+	 * history), so entries the source appends or branches after the caller chose
+	 * the fork point stay out of the fork. It throws when the entry is not in the
+	 * source file.
 	 */
 	static async forkFrom(
 		sourcePath: string,
@@ -5778,6 +5783,7 @@ export class SessionManager {
 			repairInterruptedTail?: boolean;
 			/** Id of the fork in place of a minted one (see {@link NewSessionOptions.sessionId}). */
 			sessionId?: string;
+			leafId?: string | null;
 		},
 	): Promise<SessionManager> {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
@@ -5798,7 +5804,9 @@ export class SessionManager {
 		await resolveBlobRefsInEntries(sourceEntries, manager.#blobs);
 
 		const sourceHeader = sourceEntries.find(entry => entry.type === "session") as SessionHeader | undefined;
-		const history = sourceEntries.filter(entry => entry.type !== "session") as SessionEntry[];
+		const sourceHistory = sourceEntries.filter(entry => entry.type !== "session") as SessionEntry[];
+		const history =
+			options?.leafId === undefined ? sourceHistory : SessionManager.#pathToLeaf(sourceHistory, options.leafId);
 		const repairedUsage = normalizeLoadedUsage(history);
 		if (options?.resetInheritedCost) SessionManager.#resetInheritedUsageCost(history);
 		// The copy loads as the source does when nothing here changed what the source's lines hold:
@@ -5814,6 +5822,7 @@ export class SessionManager {
 			loaded.malformedRecords === 0 &&
 			repairedUsage === 0 &&
 			!options?.resetInheritedCost &&
+			options?.leafId === undefined &&
 			options?.trigger !== "transfer"
 		) {
 			try {
@@ -5874,6 +5883,23 @@ export class SessionManager {
 			await copySessionArtifacts(sourcePath, manager.#sessionFile!);
 		}
 		return manager;
+	}
+
+	/**
+	 * Root-to-leaf entries of `leafId` within `entries`, with off-branch leaf markers
+	 * dropped so a reload selects the last kept entry as the leaf.
+	 */
+	static #pathToLeaf(entries: readonly SessionEntry[], leafId: string | null): SessionEntry[] {
+		if (leafId === null) return [];
+		const byId = new Map(entries.map(entry => [entry.id, entry]));
+		const path: SessionEntry[] = [];
+		const seen = new Set<string>();
+		for (let entry = byId.get(leafId); entry && !seen.has(entry.id); entry = byId.get(entry.parentId ?? "")) {
+			seen.add(entry.id);
+			path.push(entry.activeLeafId === undefined ? entry : { ...entry, activeLeafId: undefined });
+		}
+		if (path.length === 0) throw new Error(`Fork entry ${leafId} not found`);
+		return path.reverse();
 	}
 
 	/**
@@ -6335,6 +6361,9 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			memory: entry.memory,
 			skills: entry.skills,
 			hiddenSkills: entry.hiddenSkills,
+			approvalMode: entry.approvalMode,
+			reportToOwner: entry.reportToOwner,
+			sideRequestMcp: entry.sideRequestMcp,
 			spawns: entry.spawns,
 			advisor: entry.advisor,
 			isolated: entry.isolated,

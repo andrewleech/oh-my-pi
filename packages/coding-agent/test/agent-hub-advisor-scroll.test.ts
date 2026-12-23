@@ -22,7 +22,7 @@ import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
 
 const TS = new Date().toISOString();
 const HEADER = `${JSON.stringify({ type: "session", version: CURRENT_SESSION_VERSION, id: "adv", timestamp: TS, cwd: "/tmp" })}\n`;
-const OVERSIZED = "transcript entry exceeds transcript fetch cap (4194304 bytes)";
+const OVERSIZED = "transcript entry exceeds transcript fetch cap (900000 bytes)";
 
 function entry(id: string, message: Record<string, unknown>): string {
 	return `${JSON.stringify({ type: "message", id, parentId: null, timestamp: TS, message })}\n`;

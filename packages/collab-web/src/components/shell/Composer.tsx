@@ -4,6 +4,7 @@ import type { ClipboardEvent, DragEvent, KeyboardEvent, ReactNode, RefObject } f
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ConnectionPhase, GuestClient, GuestSnapshot } from "../../lib/client";
 import { type CommandSuggestion, commandSuggestions, matchCommand } from "../../lib/commands";
+import { createGuestSideRequestSource, useCollabGuestEmbed } from "../../lib/guest-embed";
 import { canDecodeImage, decidePromptSend, type PrepareResult, prepareImageFiles } from "../../lib/prompt-images";
 import { AskForm } from "./AskForm";
 import { AskOptions } from "./AskOptions";
@@ -25,6 +26,8 @@ export interface ComposerProps {
 	commands?: GuestSnapshot["commands"];
 	/** Latest slash command run, until dismissed. */
 	command?: GuestSnapshot["command"];
+	/** Called after a side request started through `window.ompCollabGuest`. */
+	onSideRequestStarted?(agentId: string): void;
 }
 
 /** Textarea metrics: line-height 20px + 8px vertical padding × 2 (kept in sync with shell.css). */
@@ -213,8 +216,15 @@ export const Composer = memo(function Composer({
 	rewindDraft,
 	commands = null,
 	command = null,
+	onSideRequestStarted,
 }: ComposerProps): ReactNode {
-	const [text, setText] = useState("");
+	const [text, setTextState] = useState("");
+	// Read by the embed API, which must see keystrokes before React re-renders.
+	const textRef = useRef("");
+	const setText = useCallback((value: string): void => {
+		textRef.current = value;
+		setTextState(value);
+	}, []);
 	const [highlight, setHighlight] = useState<number | null>(null);
 	const [dismissedAt, setDismissedAt] = useState<string | null>(null);
 	const [attachments, setAttachments] = useState<readonly Attachment[]>([]);
@@ -232,13 +242,29 @@ export const Composer = memo(function Composer({
 		setText(rewindDraft.text ?? "");
 		setRewindImages(rewindDraft.images ?? []);
 		taRef.current?.focus();
-	}, [rewindDraft]);
+	}, [rewindDraft, setText]);
 	const listId = useId();
 	const fileRef = useRef<HTMLInputElement | null>(null);
 	const attachmentSeq = useRef(0);
 	const liveUrls = useRef(new Set<string>());
 	const mounted = useRef(false);
 	const { composingRef, onCompositionStart, onCompositionEnd } = useCompositionGuard();
+	const startedRef = useRef(onSideRequestStarted);
+	startedRef.current = onSideRequestStarted;
+	// Refreshed on every render once the images are known; the embed API reads it on demand.
+	const sendSideRequestRef = useRef<(text: string) => Promise<{ agentId: string }>>(undefined!);
+
+	const sideSource = useMemo(
+		() =>
+			createGuestSideRequestSource(client, {
+				read: () => textRef.current,
+				clear: () => setText(""),
+				send: text => sendSideRequestRef.current(text),
+				onStarted: agentId => startedRef.current?.(agentId),
+			}),
+		[client, setText],
+	);
+	useCollabGuestEmbed(sideSource);
 
 	const live = phase === "live";
 	const commandRunning = command?.status === "running";
@@ -248,6 +274,39 @@ export const Composer = memo(function Composer({
 	const queued = queuedMessageCount;
 	const trimmed = text.trim();
 	const hasImages = attachments.length > 0 || rewindImages.length > 0;
+	sendSideRequestRef.current = async (message: string) => {
+		if (preparing || checking > 0) throw new Error("Wait for the composer to finish preparing images");
+		const sent = attachments;
+		const restored = rewindImages;
+		let images: ImageContent[] | undefined;
+		if (sent.length > 0 || restored.length > 0) {
+			setPreparing(true);
+			try {
+				const decision = await decidePromptSend(
+					message,
+					sent.map(a => a.file),
+					prepareWithRestored(restored),
+					() => client.getSnapshot(),
+				);
+				if (!decision.ok) throw new Error(decision.notice);
+				images = decision.images;
+			} finally {
+				if (mounted.current) setPreparing(false);
+			}
+		}
+		const result = await client.sendSideRequest(message, images);
+		if (mounted.current) {
+			for (const attachment of sent) {
+				URL.revokeObjectURL(attachment.url);
+				liveUrls.current.delete(attachment.url);
+			}
+			const sentIds = new Set(sent.map(a => a.id));
+			setAttachments(current => current.filter(a => !sentIds.has(a.id)));
+			setRewindImages(current => (current === restored ? [] : current));
+			setAttachNotice(null);
+		}
+		return result;
+	};
 	const matched = !hasImages && commands ? matchCommand(commands, trimmed) : undefined;
 	const canSend =
 		canPrompt &&
@@ -359,7 +418,7 @@ export const Composer = memo(function Composer({
 		}
 		setAttachments([]);
 		setAttachNotice(null);
-	}, [attachments, canSend, client, matched, rewindImages, trimmed]);
+	}, [attachments, canSend, client, matched, rewindImages, setText, trimmed]);
 
 	const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>): void => {
 		const composing = e.nativeEvent.isComposing || composingRef.current;

@@ -105,6 +105,11 @@ export interface GuestSnapshot {
 	canRewind: boolean;
 	/** Host supports snapcompact from a selected prompt. */
 	snapcompactFrom: boolean;
+	/**
+	 * True while the guest is live, holds the write token and the host advertised side requests.
+	 * Reset on every disconnect and welcome.
+	 */
+	sideRequests: boolean;
 	/** Pending host-side UI request (`ask` select/editor) this guest can answer. */
 	uiRequest: CollabUiRequest | null;
 	uiFormStatus: "idle" | "pending" | "rejected";
@@ -229,6 +234,11 @@ interface PendingAction<T> {
 	timer: Timer;
 }
 
+interface PendingSideRequest {
+	resolve: (result: { agentId: string }) => void;
+	reject: (error: Error) => void;
+}
+
 export class GuestClient {
 	readonly #socket: CollabSocket;
 	readonly #name: string;
@@ -242,7 +252,10 @@ export class GuestClient {
 	readonly #pendingRewinds = new Map<number, PendingAction<RewindResult>>();
 	readonly #pendingForks = new Map<number, PendingAction<void>>();
 	#pendingSnapcompact: { reqId: number; reject: (error: Error) => void; resolve: () => void } | null = null;
+	readonly #pendingSideRequests = new Map<number, PendingSideRequest>();
 	#reqSeq = 0;
+	/** Never reset: a reply from an earlier connection cannot match a newer request. */
+	#sideRequestSeq = 0;
 	#noticeSeq = 0;
 	#everConnected = false;
 	/** This connection has been welcomed; cleared by every open, close and rejoin. */
@@ -300,6 +313,8 @@ export class GuestClient {
 	#hasHostLeaf = false;
 	#hostLeafId: string | null = null;
 	#snapcompactFrom = false;
+	/** The host's welcome advertised side requests to this writable peer. */
+	#sideRequestsAdvertised = false;
 	#uiRequest: CollabUiRequest | null = null;
 	#uiRequestQueue: CollabUiRequest[] = [];
 	#uiFormStatus: "idle" | "pending" | "rejected" = "idle";
@@ -473,6 +488,28 @@ export class GuestClient {
 	}
 
 	/**
+	 * Starts an independent subagent on the host from a snapshot of its session. Resolves with the registered
+	 * child's id once the host has started it; rejects with the host's reason when it could not, and when the
+	 * connection drops or the host sends a new welcome before answering (the child may still have started; check
+	 * the subagent list). Rejects at once when {@link GuestSnapshot.sideRequests} is false.
+	 */
+	sendSideRequest(text: string, images?: readonly ImageContent[]): Promise<{ agentId: string }> {
+		if (this.#phase !== "live") return Promise.reject(new Error("not connected to the session"));
+		if (this.#readOnly) return Promise.reject(new Error("side requests need a full-control link"));
+		if (!this.#sideRequestsAdvertised) return Promise.reject(new Error("this host does not support side requests"));
+		const reqId = ++this.#sideRequestSeq;
+		const { promise, resolve, reject } = Promise.withResolvers<{ agentId: string }>();
+		this.#pendingSideRequests.set(reqId, { resolve, reject });
+		this.#socket.send({
+			t: "side-request",
+			reqId,
+			text,
+			...(images && images.length > 0 ? { images: [...images] } : {}),
+		});
+		return promise;
+	}
+
+	/**
 	 * Incremental subagent-transcript read. Resolves a {@link TranscriptResult}
 	 * (`rows` or terminal `error`), or `null` on transient failure (10s timeout,
 	 * session end) where re-polling from the same cursor is correct.
@@ -610,6 +647,7 @@ export class GuestClient {
 		this.#failPendingActions("the host session reloaded; the action result is unknown, check before retrying");
 		this.#clearUiRequests();
 		this.#welcomed = false;
+		this.#resetSideRequests("the host dropped this guest before answering the side request");
 		this.#phase = "reconnecting";
 		this.#sendHello();
 		this.#armRejoinTimer();
@@ -654,6 +692,7 @@ export class GuestClient {
 		// The host's result for a running command is lost with the connection.
 		this.#failRunningCommand();
 		if (this.#phase === "ended") return;
+		this.#resetSideRequests("the connection to the host was lost before it answered the side request");
 		if (willReconnect) {
 			if (interrupted) this.#pushNotice("error", "compaction transfer interrupted; reconnecting");
 			this.#phase = "reconnecting";
@@ -672,6 +711,15 @@ export class GuestClient {
 		this.#end(interrupted ? `compaction transfer interrupted: ${reason}` : reason);
 	}
 
+	/** Rejects every pending side request and drops the negotiated capability; the host may still have started the child. */
+	#resetSideRequests(reason: string): void {
+		const message = `${reason}; the side request may have started, check the subagent list before retrying`;
+		this.#sideRequestsAdvertised = false;
+		const pending = [...this.#pendingSideRequests.values()];
+		this.#pendingSideRequests.clear();
+		for (const request of pending) request.reject(new Error(message));
+	}
+
 	#end(reason: string): void {
 		if (this.#phase === "ended") return;
 		this.#clearWelcomeTimer();
@@ -688,6 +736,7 @@ export class GuestClient {
 		this.#failPendingActions("the session ended");
 		this.#failRunningCommand();
 		this.#clearUiRequests();
+		this.#resetSideRequests("the session ended before the host answered the side request");
 		this.#commit();
 		this.#socket.close();
 	}
@@ -993,6 +1042,8 @@ export class GuestClient {
 				this.#compactionRecord = undefined;
 				this.#readOnly = frame.readOnly === true;
 				this.#snapcompactFrom = frame.snapcompactFrom === true;
+				this.#resetSideRequests("the host sent a new welcome before it answered the side request");
+				this.#sideRequestsAdvertised = frame.readOnly !== true && frame.sideRequests === true;
 				this.#clearUiRequests();
 				// The host re-advertises commands after every welcome.
 				this.#commands = null;
@@ -1298,6 +1349,14 @@ export class GuestClient {
 							: { ...this.#command, status: "done", output: frame.output ?? "" };
 				}
 				break;
+			case "side-request-result": {
+				const pending = this.#pendingSideRequests.get(frame.reqId);
+				if (!pending) return;
+				this.#pendingSideRequests.delete(frame.reqId);
+				if (frame.ok) pending.resolve({ agentId: frame.agentId });
+				else pending.reject(new Error(frame.message));
+				return;
+			}
 			case "bye":
 				this.#end(frame.reason);
 				return; // #end already committed
@@ -1539,6 +1598,7 @@ export class GuestClient {
 			streamDone: this.#streamDone,
 			activeTools: this.#activeTools,
 			working: this.#working,
+			sideRequests: this.#phase === "live" && this.#sideRequestsAdvertised,
 			readOnly: this.#readOnly,
 			canRewind: this.#canRewind,
 			snapcompactFrom: this.#snapcompactFrom,

@@ -4,6 +4,7 @@ import { Window } from "happy-dom";
 import { act } from "react";
 import type { Root } from "react-dom/client";
 import type { GuestClient } from "../src/lib/client";
+import type { CollabGuestEmbed } from "../src/lib/guest-embed";
 import { encodeBase64Url } from "../src/lib/link";
 import { PROMPT_FRAME_LIMIT_BYTES } from "../src/lib/prompt-images";
 import { guestClient } from "./helpers/Ucollabweb1";
@@ -79,7 +80,7 @@ function image(chars: number): ImageContent {
 	return { type: "image", mimeType: "image/png", data: "A".repeat(chars) };
 }
 
-async function mount(client: GuestClient, images: ImageContent[]): Promise<HTMLElement> {
+async function mount(client: GuestClient, images: ImageContent[], text?: string): Promise<HTMLElement> {
 	const container = window.document.createElement("div");
 	window.document.body.appendChild(container);
 	root = createRoot(container as unknown as Element);
@@ -92,7 +93,7 @@ async function mount(client: GuestClient, images: ImageContent[]): Promise<HTMLE
 				uiRequest={null}
 				working={false}
 				queuedMessageCount={0}
-				rewindDraft={{ id: 1, images }}
+				rewindDraft={{ id: 1, text, images }}
 			/>,
 		);
 	});
@@ -169,5 +170,64 @@ describe("Composer rewound images", () => {
 			new window.File([new Uint8Array(100)], "new.png", { type: "image/png" }) as unknown as File,
 		);
 		expect(placeholder(container)).toBe("Add a message, or send the images alone…");
+	});
+});
+
+type SideSent = { text: string; images: readonly ImageContent[] | undefined };
+
+/** A live guest client that advertises side requests and records them instead of relaying them. */
+function sideRequestClient(sent: SideSent[]): GuestClient {
+	const client = liveClient([]);
+	client.getSnapshot = () =>
+		({ phase: "live", readOnly: false, sideRequests: true, uiRequest: null }) as ReturnType<GuestClient["getSnapshot"]>;
+	client.sendSideRequest = async (text, images) => {
+		sent.push({ text, images });
+		return { agentId: "child" };
+	};
+	return client;
+}
+
+const embed = () => (window as unknown as { ompCollabGuest?: CollabGuestEmbed }).ompCollabGuest;
+
+describe("Composer side request with images", () => {
+	it("stays available while the composer holds restored images", async () => {
+		await mount(sideRequestClient([]), [image(10)], "look");
+		expect(embed()?.sideRequests).toBe(true);
+	});
+
+	it("sends restored and attached images with the text, then clears them", async () => {
+		const sent: SideSent[] = [];
+		const container = await mount(sideRequestClient(sent), [image(1000)], "look into this");
+		await attach(
+			container,
+			new window.File([new Uint8Array(100)], "new.png", { type: "image/png" }) as unknown as File,
+		);
+		await act(async () => {
+			await embed()?.submitSideRequest();
+		});
+		expect(sent.length).toBe(1);
+		expect(sent[0]?.text).toBe("look into this");
+		expect(sent[0]?.images?.length).toBe(2);
+		expect(sent[0]?.images?.[0]).toEqual(image(1000));
+		expect(container.querySelectorAll(".sh-rewind-image").length).toBe(0);
+		expect(container.querySelectorAll(".sh-attachment").length).toBe(0);
+		expect(container.querySelector("textarea")?.value).toBe("");
+	});
+
+	it("refuses images over the prompt limit and keeps the draft and the images", async () => {
+		const sent: SideSent[] = [];
+		const container = await mount(sideRequestClient(sent), [image(PROMPT_FRAME_LIMIT_BYTES)], "look");
+		let error: unknown;
+		await act(async () => {
+			await embed()
+				?.submitSideRequest()
+				.catch(e => {
+					error = e;
+				});
+		});
+		expect(String(error)).toContain("over the");
+		expect(sent).toEqual([]);
+		expect(container.querySelectorAll(".sh-rewind-image").length).toBe(1);
+		expect(container.querySelector("textarea")?.value).toBe("look");
 	});
 });
