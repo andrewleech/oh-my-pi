@@ -3,7 +3,7 @@ import { ImagePlus, SendHorizontal, Square, X } from "lucide-react";
 import type { ClipboardEvent, DragEvent, KeyboardEvent, ReactNode, RefObject } from "react";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ConnectionPhase, GuestClient } from "../../lib/client";
-import { canDecodeImage, decidePromptSend, prepareImageFiles } from "../../lib/prompt-images";
+import { canDecodeImage, decidePromptSend, type PrepareResult, prepareImageFiles } from "../../lib/prompt-images";
 import { AskOptions } from "./AskOptions";
 
 export interface ComposerProps {
@@ -119,6 +119,17 @@ function attachNoticeText(ignored: number, unreadable: readonly string[]): strin
 /** A prompt can go out with text, with images alone, or with both; whitespace by itself is nothing to send. */
 export function hasPromptContent(text: string, imageCount: number): boolean {
 	return imageCount > 0 || text.trim().length > 0;
+}
+
+/**
+ * Image preparer for `decidePromptSend` that prepends the images restored by a rewind to the newly
+ * attached ones, so the prompt size check covers the combined prompt.
+ */
+function prepareWithRestored(restored: readonly ImageContent[]): (files: readonly File[]) => Promise<PrepareResult> {
+	return async files => {
+		const prepared: PrepareResult = files.length > 0 ? await prepareImageFiles(files) : { ok: true, images: [] };
+		return prepared.ok ? { ok: true, images: [...restored, ...prepared.images] } : prepared;
+	};
 }
 
 interface Attachment {
@@ -280,14 +291,15 @@ export const Composer = memo(function Composer({
 		const trimmed = text.trim();
 		const sent = attachments;
 		const restored = rewindImages;
-		if (!hasPromptContent(text, sent.length + restored.length) || !live || readOnly || preparing || checking > 0) return;
-		let images: ImageContent[] | undefined = restored.length > 0 ? [...restored] : undefined;
-		if (sent.length > 0) {
+		if (!live || readOnly || preparing || checking > 0) return;
+		if (!hasPromptContent(text, sent.length + restored.length)) return;
+		let images: ImageContent[] | undefined;
+		if (sent.length > 0 || restored.length > 0) {
 			setPreparing(true);
 			const decision = await decidePromptSend(
 				trimmed,
 				sent.map(a => a.file),
-				prepareImageFiles,
+				prepareWithRestored(restored),
 				() => client.getSnapshot(),
 			);
 			if (!mounted.current) return;
@@ -296,7 +308,7 @@ export const Composer = memo(function Composer({
 				setAttachNotice(decision.notice);
 				return;
 			}
-			images = [...(images ?? []), ...decision.images];
+			images = decision.images;
 		}
 		client.sendPrompt(trimmed, images);
 		setText("");
@@ -426,6 +438,7 @@ export const Composer = memo(function Composer({
 								<button
 									type="button"
 									onClick={() => setRewindImages(current => current.filter((_, i) => i !== index))}
+									disabled={preparing}
 									aria-label={`Remove restored image ${index + 1}`}
 								>
 									×

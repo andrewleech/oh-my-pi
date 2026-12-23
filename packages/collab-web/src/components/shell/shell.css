@@ -458,8 +458,11 @@
 
 .sh-rewind-images {
 	display: flex;
+	flex-wrap: wrap;
+	align-self: center;
 	gap: 6px;
 	flex: none;
+	max-width: 45%;
 }
 
 .sh-rewind-image {
