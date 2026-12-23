@@ -125,7 +125,6 @@ function makeHostContext(): { ctx: InteractiveModeContext; state: HostState } {
 		renderInitialMessages: async () => {},
 		reloadTodos: async () => {},
 		statusLine: {
-			refresh: () => {},
 			setCollabStatus: (status: unknown) => {
 				if (status === null) state.tornDown.resolve();
 			},
