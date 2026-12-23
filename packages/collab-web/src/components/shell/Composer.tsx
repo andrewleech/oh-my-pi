@@ -239,15 +239,15 @@ export const Composer = memo(function Composer({
 	const { composingRef, onCompositionStart, onCompositionEnd } = useCompositionGuard();
 	const startedRef = useRef(onSideRequestStarted);
 	startedRef.current = onSideRequestStarted;
-	// Read by the embed API on demand: images the composer holds or is still preparing.
-	const holdsImagesRef = useRef(false);
+	// Refreshed on every render once the images are known; the embed API reads it on demand.
+	const sendSideRequestRef = useRef<(text: string) => Promise<{ agentId: string }>>(undefined!);
 
 	const sideSource = useMemo(
 		() =>
 			createGuestSideRequestSource(client, {
 				read: () => textRef.current,
 				clear: () => updateText(""),
-				hasImages: () => holdsImagesRef.current,
+				send: text => sendSideRequestRef.current(text),
 				onStarted: agentId => startedRef.current?.(agentId),
 			}),
 		[client, updateText],
@@ -261,7 +261,39 @@ export const Composer = memo(function Composer({
 	const queued = queuedMessageCount;
 	const hasContent = hasPromptContent(text, attachments.length + rewindImages.length);
 	const canSend = canPrompt && !preparing && checking === 0 && hasContent;
-	holdsImagesRef.current = attachments.length > 0 || rewindImages.length > 0 || preparing || checking > 0;
+	sendSideRequestRef.current = async (message: string) => {
+		if (preparing || checking > 0) throw new Error("Wait for the composer to finish preparing images");
+		const sent = attachments;
+		const restored = rewindImages;
+		let images: ImageContent[] | undefined;
+		if (sent.length > 0 || restored.length > 0) {
+			setPreparing(true);
+			try {
+				const decision = await decidePromptSend(
+					message,
+					sent.map(a => a.file),
+					prepareWithRestored(restored),
+					() => client.getSnapshot(),
+				);
+				if (!decision.ok) throw new Error(decision.notice);
+				images = decision.images;
+			} finally {
+				if (mounted.current) setPreparing(false);
+			}
+		}
+		const result = await client.sendSideRequest(message, images);
+		if (mounted.current) {
+			for (const attachment of sent) {
+				URL.revokeObjectURL(attachment.url);
+				liveUrls.current.delete(attachment.url);
+			}
+			const sentIds = new Set(sent.map(a => a.id));
+			setAttachments(current => current.filter(a => !sentIds.has(a.id)));
+			setRewindImages(current => (current === restored ? [] : current));
+			setAttachNotice(null);
+		}
+		return result;
+	};
 
 	useLayoutEffect(() => {
 		autosize(taRef.current);

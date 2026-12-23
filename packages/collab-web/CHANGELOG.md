@@ -15,6 +15,7 @@
 - A rewind or fork that the host's rejoin interrupts now reports that its result is unknown and asks the user to check the session before retrying
 - The guest prompt size check now counts images restored by a rewind together with newly attached images, and a prompt that only restores images is checked before it is sent
 - Added `window.ompCollabGuest` with `sideRequests` and `submitSideRequest()` so a page that embeds the guest can start a side request from the composer draft; the new subagent opens in the subagent drawer
+- Side requests started through `window.ompCollabGuest` include the images attached to or restored in the composer.
 - `GuestClient.sendSideRequest` starts an independent subagent on the host from a full-control link, and `GuestSnapshot.sideRequests` tells whether the host offers it.
 
 ## [19.5.1] - 2026-12-11

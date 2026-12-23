@@ -6,9 +6,9 @@ import { useEffect, useMemo } from "react";
 import type { GuestClient } from "./client";
 
 export interface CollabGuestEmbed {
-	/** True when connected, writable, the host supports side requests, no host question is pending and the composer holds no images. */
+	/** True when connected, writable, the host supports side requests and no host question is pending. */
 	readonly sideRequests: boolean;
-	/** Starts a side request from the composer draft. The draft is cleared only after the host reports success. */
+	/** Starts a side request from the composer draft and its images. The draft is cleared only after the host reports success. */
 	submitSideRequest(): Promise<{ agentId: string }>;
 }
 
@@ -33,8 +33,8 @@ export interface SideRequestSource {
 export interface DraftAccess {
 	read(): string;
 	clear(): void;
-	/** True while the composer holds attachments or rewind images. A side request sends text only, so it is unavailable then. */
-	hasImages?(): boolean;
+	/** Sends `text` with the composer's images; without it the request carries text only. */
+	send?(text: string): Promise<{ agentId: string }>;
 	/** Called after a side request started. */
 	onStarted?(agentId: string): void;
 }
@@ -47,16 +47,10 @@ export function createGuestSideRequestSource(
 	return {
 		available: () => {
 			const snap = client.getSnapshot();
-			return (
-				snap.phase === "live" &&
-				!snap.readOnly &&
-				snap.sideRequests &&
-				snap.uiRequest === null &&
-				!draft.hasImages?.()
-			);
+			return snap.phase === "live" && !snap.readOnly && snap.sideRequests && snap.uiRequest === null;
 		},
 		draft: draft.read,
-		send: text => client.sendSideRequest(text),
+		send: text => (draft.send ? draft.send(text) : client.sendSideRequest(text)),
 		clearIfUnchanged: submitted => {
 			if (draft.read() === submitted) draft.clear();
 		},
