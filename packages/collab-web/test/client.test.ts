@@ -410,6 +410,16 @@ it("includes prompt images in the wire frame and omits an empty list", () => {
 	]);
 });
 
+it("reports a running command as possibly run when the connection drops", () => {
+	const { socket } = captureSent();
+	const { client, snap } = guest();
+	client.sendCommand("/compact");
+	expect(snap().command?.status).toBe("running");
+	socket().onClose?.("link lost", true);
+	expect(snap().command).toMatchObject({ status: "error" });
+	expect(snap().command?.output).toContain("may still have run");
+});
+
 it("advertises commands, runs one, and ignores stale results", () => {
 	const { sent } = captureSent();
 	const { client, apply, snap, welcome } = guest();

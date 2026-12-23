@@ -417,6 +417,8 @@ export class GuestClient {
 	#handleClose(reason: string, willReconnect: boolean): void {
 		this.#clearSnapshotProgressTimer();
 		this.#failPendingActions("connection lost; try again");
+		// The host's result for a running command is lost with the connection.
+		this.#failRunningCommand();
 		if (this.#phase === "ended") return;
 		if (willReconnect) {
 			// The reopened socket's hello arms its own timer.
