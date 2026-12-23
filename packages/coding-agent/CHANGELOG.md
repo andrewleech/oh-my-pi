@@ -59,6 +59,9 @@
 ### Fixed
 
 - Fixed the Collab web guest showing no conversation and reconnecting in a loop when a subagent's transcript was large: transcript replies are now kept under the relay's 1 MiB frame limit.
+### Added
+
+- Added `ctx.models.roles()` and `ctx.models.setRole()` for extension access to role metadata, eligible models, validated assignments, and resets. Role edits follow `modelRoleStorage`, including session-only storage and sessions on a model preset.
 
 ## [19.8.8] - 2026-12-21
 
