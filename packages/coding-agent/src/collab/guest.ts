@@ -254,6 +254,8 @@ export class CollabGuestLink {
 	#onSnapshotTimeout: (() => void) | null = null;
 	/** Set in {@link join}: re-introduces this guest within the auto-rejoin budget, for a host leaf the replica cannot hold. */
 	#rejoin: ((message: string) => void) | null = null;
+	/** Frames at the start of a welcome (replayed host questions) that still count as snapshot progress. */
+	#snapshotPrefixRemaining = 0;
 	/** base64url write token from a full link; absent when joined via a view link. */
 	#writeToken: string | undefined;
 	/** True when the host marked this peer read-only (view link). */
@@ -459,6 +461,11 @@ export class CollabGuestLink {
 						if (this.#welcomeTimer === null) rejoin(frame.message, true);
 						return;
 					}
+					if (frame.t === "error" && joined && this.#pendingSnapshot) {
+						// An error is about now, not about the snapshot behind it.
+						this.#applyFrame(frame);
+						return;
+					}
 					if (frame.t === "error" && !this.#welcomed && !this.#left) {
 						// Pre-welcome errors are the host's targeted reply to our
 						// hello (e.g. protocol mismatch): no welcome will follow.
@@ -485,6 +492,11 @@ export class CollabGuestLink {
 					// The host sends live traffic alongside the chunks, and all of it
 					// follows the snapshot.
 					if (this.#pendingSnapshot) {
+						// Replayed host questions precede the chunks; each one is progress, within a bound.
+						if (frame.t === "ui-request" && this.#snapshotPrefixRemaining > 0) {
+							this.#snapshotPrefixRemaining--;
+							this.#armSnapshotProgressTimer();
+						}
 						const live = this.#pendingSnapshot.live;
 						let held: CollabFrame = frame;
 						// Consecutive updates of one message merge into the latest, keeping
@@ -610,6 +622,7 @@ export class CollabGuestLink {
 			isResync,
 			leafId: frame.leafId,
 		};
+		this.#snapshotPrefixRemaining = 64;
 		this.#armSnapshotProgressTimer();
 	}
 
@@ -632,6 +645,7 @@ export class CollabGuestLink {
 		) {
 			throw new Error("Snapshot entry count does not match the welcome");
 		}
+		this.#snapshotPrefixRemaining = 0;
 		const complete = pending.entries.length === pending.entryCount;
 		if (complete) {
 			this.#clearSnapshotProgressTimer();

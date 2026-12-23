@@ -200,3 +200,30 @@ it("saves an unsaved local session before the replica replaces it, and only then
 	await secondLoad.promise;
 	expect(log).toEqual(["ensureOnDisk", "switchSession", "switchSession"]);
 });
+
+it("counts each replayed host question behind a welcome as snapshot progress, within a bound", async () => {
+	const timeouts = spyOn(globalThis, "setTimeout");
+	cleanups.push(() => timeouts.mockRestore());
+	const progressTimers = (): number => timeouts.mock.calls.filter(([, delay]) => delay === 30_000).length;
+	const barrier = Promise.withResolvers<number>();
+	let before = 0;
+	const h = await startGuest("ask-prefix", {
+		ctx: {
+			showError: (message: string) => {
+				if (message === "Collab host: barrier") barrier.resolve(progressTimers() - before);
+			},
+		},
+	});
+	await h.joined;
+	// A resync: the welcome and a run of replayed questions, then an error that is applied as soon as it arrives,
+	// so it marks the point where every question before it was handled.
+	h.room.answer = () => {};
+	before = progressTimers();
+	h.host.send(welcome(1));
+	for (let reqId = 0; reqId < 70; reqId++) {
+		h.host.send({ t: "ui-request", request: { reqId, kind: "editor", title: "pending" } });
+	}
+	h.host.send({ t: "error", message: "barrier" });
+	// The welcome armed the snapshot timer once, and each of the first 64 questions armed it again; no more.
+	expect(await barrier.promise).toBe(1 + 64);
+});
