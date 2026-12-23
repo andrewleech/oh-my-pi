@@ -764,6 +764,10 @@ export class CollabGuestLink {
 		else if (pending.leafId && this.#ctx.sessionManager.getEntry(pending.leafId))
 			this.#ctx.sessionManager.branch(pending.leafId);
 		if (this.#isStale(connection, sync)) return false;
+		// The replica loads with the context of its last entry; the host's leaf can name an earlier branch.
+		if (pending.leafId !== undefined) {
+			this.#ctx.session.agent.replaceMessages(this.#ctx.session.buildDisplaySessionContext().messages);
+		}
 		this.#ctx.eventController.resetTranscriptAnchors();
 		this.#clearAgentMirror();
 		this.state = pending.state;

@@ -219,6 +219,33 @@ it.each([
 	expect(h.statuses).not.toContain("Joined collab session");
 });
 
+it("rebuilds the model context from the host's branch once the snapshot's leaf is selected", async () => {
+	// The host's leaf is "b"; "c" is an abandoned branch that happens to come last in the file.
+	const entries = [messageEntry("a"), messageEntry("b", "a"), messageEntry("c", "a")];
+	const log: string[] = [];
+	const h = await startGuest("branch-context", {
+		ctx: {
+			sessionManager: {
+				getEntry: (id: string) => entries.find(entry => entry.id === id),
+				branch: (id: string) => void log.push(`branch ${id}`),
+			},
+			session: {
+				buildDisplaySessionContext: () => {
+					log.push("build context");
+					return { messages: [] };
+				},
+				agent: { replaceMessages: () => void log.push("replace messages") },
+			},
+		},
+		answer: (socket, peer) => {
+			socket.send(welcome(entries.length, "b"), peer);
+			socket.send({ t: "snapshot-chunk", entries, final: true }, peer);
+		},
+	});
+	await h.joined;
+	expect(log).toEqual(["branch b", "build context", "replace messages"]);
+});
+
 it("holds a replayed host dialog open through the snapshot's transcript redraw", async () => {
 	const presented = Promise.withResolvers<AbortSignal>();
 	const h = await startGuest("dialog", {
