@@ -4,6 +4,7 @@ import { Window } from "happy-dom";
 import { act } from "react";
 import type { Root } from "react-dom/client";
 import type { GuestClient } from "../src/lib/client";
+import { encodeBase64Url } from "../src/lib/link";
 import { PROMPT_FRAME_LIMIT_BYTES } from "../src/lib/prompt-images";
 import { guestClient } from "./helpers/Ucollabweb1";
 
@@ -30,6 +31,8 @@ for (const [name, value] of Object.entries(globals)) {
 	originalGlobals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
 	Object.defineProperty(globalThis, name, { configurable: true, value, writable: true });
 }
+// A composer that keeps a prompt history derives its room id from the page hash.
+window.location.hash = `#roomroomroom1234#${encodeBase64Url(new Uint8Array(32))}`;
 const originalCreateObjectURL = URL.createObjectURL;
 const originalRevokeObjectURL = URL.revokeObjectURL;
 URL.createObjectURL = () => "blob:attachment";
