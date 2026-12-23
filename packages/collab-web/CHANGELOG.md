@@ -13,6 +13,7 @@
 - Collab web guests now render only the host's active session branch and follow later leaf changes
 - A rewind or fork that the host's rejoin interrupts now reports that its result is unknown and asks the user to check the session before retrying
 - Added image attachments to the browser guest prompt: paste, drop or pick images, which are downscaled and re-encoded to fit the relay frame before sending.
+- Added image attachments to the browser guest prompt: paste, drop or pick images, which are downscaled and re-encoded to fit the relay frame before sending; a prompt can be sent with images alone.
 
 ## [19.5.1] - 2026-12-11
 

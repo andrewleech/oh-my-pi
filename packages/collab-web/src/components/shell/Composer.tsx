@@ -116,6 +116,11 @@ function attachNoticeText(ignored: number, unreadable: readonly string[]): strin
 	return parts.length > 0 ? parts.join("; ") : null;
 }
 
+/** A prompt can go out with text, with images alone, or with both; whitespace by itself is nothing to send. */
+export function hasPromptContent(text: string, imageCount: number): boolean {
+	return imageCount > 0 || text.trim().length > 0;
+}
+
 interface Attachment {
 	id: number;
 	file: File;
@@ -216,8 +221,8 @@ export const Composer = memo(function Composer({
 	const canAttach = canPrompt && !preparing;
 	const busy = working;
 	const queued = queuedMessageCount;
-	const hasText = text.trim().length > 0;
-	const canSend = canPrompt && !preparing && checking === 0 && (hasText || rewindImages.length > 0);
+	const hasContent = hasPromptContent(text, attachments.length + rewindImages.length);
+	const canSend = canPrompt && !preparing && checking === 0 && hasContent;
 
 	useLayoutEffect(() => {
 		autosize(taRef.current);
@@ -273,9 +278,9 @@ export const Composer = memo(function Composer({
 
 	const send = useCallback(async (): Promise<void> => {
 		const trimmed = text.trim();
-		if ((!trimmed && rewindImages.length === 0) || !live || readOnly || preparing || checking > 0) return;
 		const sent = attachments;
 		const restored = rewindImages;
+		if (!hasPromptContent(text, sent.length + restored.length) || !live || readOnly || preparing || checking > 0) return;
 		let images: ImageContent[] | undefined = restored.length > 0 ? [...restored] : undefined;
 		if (sent.length > 0) {
 			setPreparing(true);
@@ -444,7 +449,7 @@ export const Composer = memo(function Composer({
 							: !live
 								? "Waiting for the session…"
 								: attachments.length > 0
-									? "Add a message to send with the images…"
+									? "Add a message, or send the images alone…"
 									: "Prompt the host agent…"
 					}
 					disabled={!canPrompt}
@@ -499,7 +504,7 @@ export const Composer = memo(function Composer({
 						className="sh-btn sh-btn-primary"
 						onClick={() => void send()}
 						disabled={!canSend}
-						title={attachments.length > 0 && !hasText ? "add a message to send the images" : "send (Enter)"}
+						title="send (Enter)"
 					>
 						<SendHorizontal size={12} /> <span className="sh-btn-label">Send</span>
 					</button>

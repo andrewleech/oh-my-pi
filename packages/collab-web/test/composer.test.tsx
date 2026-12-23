@@ -5,6 +5,7 @@ import {
 	Composer,
 	type ComposerProps,
 	type PastedData,
+	hasPromptContent,
 	partitionImageFiles,
 	pastedFiles,
 	shouldSubmitOnEnter,
@@ -127,6 +128,27 @@ it.each([false, true])("shows attachment controls only for writable guests (read
 		})
 		.transform(html);
 	expect(found).toEqual(readOnly ? { button: false, input: null } : { button: true, input: "image/*|true" });
+});
+
+it("leaves the prompt textarea enabled for a live writable guest so it keeps focus while a send prepares", () => {
+	const html = render(null);
+	const states: boolean[] = [];
+	new HTMLRewriter()
+		.on("textarea.sh-composer-input", {
+			element(el) {
+				states.push(el.hasAttribute("disabled"));
+			},
+		})
+		.transform(html);
+	expect(states).toEqual([false]);
+});
+
+it("lets a prompt go out with images alone but not with whitespace alone", () => {
+	expect(hasPromptContent("", 0)).toBe(false);
+	expect(hasPromptContent(" \n\t", 0)).toBe(false);
+	expect(hasPromptContent("review this", 0)).toBe(true);
+	expect(hasPromptContent("", 1)).toBe(true);
+	expect(hasPromptContent("  ", 2)).toBe(true);
 });
 
 it("keeps image files and counts other files as ignored", () => {
