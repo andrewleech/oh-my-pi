@@ -1061,7 +1061,12 @@ export class CollabHost {
 			const previous = this.#lastUpdate;
 			if (previous?.frame !== waiting) return undefined;
 			const merged = mergeMessageUpdates(previous.event, event);
-			if (!merged) return undefined;
+			if (!merged) {
+				// The message is cumulative, so a newer update supersedes a waiting one whose delta carried no text
+				// (a tool call's arguments, say); only text and thinking deltas must reach guests one by one.
+				const waitingDelta = previous.event.assistantMessageEvent.type;
+				return waitingDelta === "text_delta" || waitingDelta === "thinking_delta" ? undefined : frame;
+			}
 			queued = { event: merged, frame: encodeEventFrame(serializeReplicatedEvent(merged).json) };
 			return queued.frame;
 		});
