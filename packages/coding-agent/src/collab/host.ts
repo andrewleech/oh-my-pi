@@ -205,6 +205,10 @@ const TRANSCRIPT_ENTRY_TOO_LARGE_ERROR = `transcript entry exceeds transcript fe
 const SNAPSHOT_CHUNK_BYTES = 512 * 1024;
 const MAX_PENDING_UI_REQUESTS = 64;
 const RESYNC_MESSAGE = "the host discarded your backlog; rejoin to resync";
+/** What a guest whose welcome the send queue refused is told; it can reconnect for another. */
+const BATCH_LIMIT_ERROR = "Collab transfer backlog is full; reconnect to resync.";
+/** A frame that ends a guest's join: an `error` (the host will not welcome it, or asks it to rejoin) or the terminal `bye`. */
+type HostNotice = Extract<CollabFrame, { t: "error" | "bye" }>;
 /**
  * Value slices one peer may have queued at once. Every reply is a lazy batch
  * holding one slot of the socket's shared 256-entry send queue, whose overflow
@@ -417,8 +421,13 @@ export class CollabHost {
 	/** An end edge was seen whose settled snapshot has not gone out yet; see `#scheduleStateBroadcast`. */
 	#compactionEndSeen = false;
 	#retryEndSeen = false;
-	/** Shed peers whose resync notice the queue refused, retried until one is admitted. */
-	#unnotified = new Set<number>();
+	/**
+	 * Notices owed to peers the host no longer lists: a shed guest's resync error, a refused welcome's
+	 * error or bye. Retried until the queue admits them; such a guest has no timer of its own.
+	 */
+	#unnotified = new Map<number, HostNotice>();
+	/** Peers whose terminal `bye` the queue admitted. It is repeated only when the peer sends another frame. */
+	#queuedTerminalNotices = new Set<number>();
 	#resyncRetry: Timer | null = null;
 	#streamingInterval: Timer | null = null;
 	#agentsDebounce: Timer | null = null;
@@ -896,6 +905,7 @@ export class CollabHost {
 		this.#compactionEndSeen = false;
 		this.#retryEndSeen = false;
 		this.#unnotified.clear();
+		this.#queuedTerminalNotices.clear();
 		clearTimeout(this.#resyncRetry ?? undefined);
 		this.#resyncRetry = null;
 		clearTimeout(this.#agentsDebounce ?? undefined);
@@ -1085,7 +1095,9 @@ export class CollabHost {
 		// Served by the relay but not registered here: shed, or its welcome was
 		// refused. Its frames would otherwise be judged as a read-only peer's.
 		if (frame.t !== "hello" && !this.#peers.has(fromPeer)) {
-			this.#sendResync(fromPeer);
+			const notice = this.#unnotified.get(fromPeer);
+			if (!notice) this.#sendResync(fromPeer);
+			else if (!this.#queuedTerminalNotices.has(fromPeer)) this.#sendOrRetryNotice(fromPeer, notice);
 			return;
 		}
 		// An old-room answer may wait for rollback, but cannot settle against
@@ -1177,6 +1189,13 @@ export class CollabHost {
 		snapshotRequest: unknown,
 		fromPeer: number,
 	): void {
+		// A guest told to leave is not welcomed again; the goodbye is repeated if it was lost.
+		const owed = this.#unnotified.get(fromPeer);
+		if (owed?.t === "bye") {
+			if (!this.#queuedTerminalNotices.has(fromPeer)) this.#sendOrRetryNotice(fromPeer, owed);
+			return;
+		}
+		this.#unnotified.delete(fromPeer);
 		if (this.#ctx.session.isSessionTransitioning) {
 			this.#send({ t: "error", message: "Session transition in progress; join again when it completes" }, fromPeer);
 			return;
@@ -1196,7 +1215,6 @@ export class CollabHost {
 		const cleanName = name.trim().slice(0, 64) || `guest-${fromPeer}`;
 		const canWrite = this.#verifyWriteToken(writeToken);
 		const firstPeer = this.#peers.size === 0;
-		const registered = this.#peers.get(fromPeer);
 		const peer: CollabPeer = {
 			name: cleanName,
 			canWrite,
@@ -1211,10 +1229,17 @@ export class CollabHost {
 		if (!socket) return;
 		// A joining guest is welcomed by the path a resync uses, so both carry the same fields, asks and bookkeeping.
 		const { state, admitted } = this.#welcome(socket, [[fromPeer, peer]], peerId => {
-			// The guest applies nothing before a welcome, so record nothing for it either.
-			if (registered) this.#peers.set(peerId, registered);
-			else this.#peers.delete(peerId);
-			logger.debug("collab: welcome batch was not admitted; leaving the peer unregistered", { fromPeer: peerId });
+			// The guest applies nothing before a welcome, so record nothing for it either, and tell it: a first
+			// hello is refused with an error, a repeated one, which ends a joined guest's replica, with a goodbye.
+			logger.debug("collab: welcome batch was not admitted; refusing the peer", { fromPeer: peerId });
+			this.#peers.delete(peerId);
+			this.#dropAskRecipient(peerId);
+			this.#sendOrRetryNotice(
+				peerId,
+				rejoin ? { t: "bye", reason: BATCH_LIMIT_ERROR } : { t: "error", message: BATCH_LIMIT_ERROR },
+			);
+			this.#updateStatusSegment();
+			this.#scheduleStateBroadcast();
 		});
 		if (!admitted.has(fromPeer)) return;
 		// State broadcasts pause while no guest is joined, so the dedupe baseline
@@ -1856,6 +1881,7 @@ export class CollabHost {
 	#handleRoomRecreated(): void {
 		if (this.#stopped) return;
 		this.#unnotified.clear();
+		this.#queuedTerminalNotices.clear();
 		if (this.#peers.size === 0 && this.#pendingUi.size === 0) return;
 		// Identities first: settle() fans `ui-request-end` out over #peers, and those
 		// ids belong to the room that just went away.
@@ -1875,6 +1901,8 @@ export class CollabHost {
 
 	/** Identity and UI only: the socket already retired the peer and dropped its backlog. */
 	#handlePeerLeft(peer: number): void {
+		this.#unnotified.delete(peer);
+		this.#queuedTerminalNotices.delete(peer);
 		const name = this.#peers.get(peer)?.name;
 		this.#peers.delete(peer);
 		this.#dropAskRecipient(peer);
@@ -1888,13 +1916,20 @@ export class CollabHost {
 	/** The socket discarded this peer's backlog to keep the room alive; drop it and tell it to rejoin. */
 	#handlePeerOverload(peer: number): void {
 		if (this.#stopped) return;
+		const owed = this.#unnotified.get(peer);
+		// A refused welcome's notice already answers the peer, and a terminal one must not become a resync request.
+		if (owed && (owed.t === "bye" || !owed.resync)) {
+			if (owed.t === "bye") {
+				// The queue just discarded the goodbye along with the rest of the peer's backlog.
+				this.#queuedTerminalNotices.delete(peer);
+				this.#sendOrRetryNotice(peer, owed);
+			}
+			return;
+		}
 		const name = this.#peers.get(peer)?.name;
 		this.#peers.delete(peer);
 		this.#dropAskRecipient(peer);
-		if (!this.#sendResync(peer)) {
-			this.#unnotified.add(peer);
-			this.#scheduleResyncRetry();
-		}
+		this.#sendOrRetryNotice(peer, { t: "error", message: RESYNC_MESSAGE, resync: true });
 		if (name) {
 			this.#ctx.session.emitNotice(
 				"warning",
@@ -1906,11 +1941,30 @@ export class CollabHost {
 		this.#scheduleStateBroadcast();
 	}
 
-	/** @returns whether the queue admitted the notice. */
+	/** @returns whether the queue admitted the resync request. */
 	#sendResync(peer: number): boolean {
-		const frame: CollabFrame = { t: "error", message: RESYNC_MESSAGE, resync: true };
+		return this.#sendNotice(peer, { t: "error", message: RESYNC_MESSAGE, resync: true });
+	}
+
+	/** @returns whether the queue admitted the notice. */
+	#sendNotice(peer: number, frame: HostNotice): boolean {
 		if (this.#sendSuppressed(frame)) return false;
 		return this.#socket?.send(frame, peer) ?? false;
+	}
+
+	/**
+	 * Tell a peer the host no longer lists it, and keep telling it until the queue admits the notice. A
+	 * `bye` stays recorded after it is queued, so the peer's later frames repeat it instead of earning a resync.
+	 */
+	#sendOrRetryNotice(peer: number, frame: HostNotice): void {
+		if (frame.t === "bye") this.#unnotified.set(peer, frame);
+		if (this.#sendNotice(peer, frame)) {
+			if (frame.t === "bye") this.#queuedTerminalNotices.add(peer);
+			else this.#unnotified.delete(peer);
+		} else {
+			this.#unnotified.set(peer, frame);
+			this.#scheduleResyncRetry();
+		}
 	}
 
 	/**
@@ -1919,13 +1973,16 @@ export class CollabHost {
 	 * leaves, or it says hello again.
 	 */
 	#scheduleResyncRetry(): void {
-		if (this.#resyncRetry || this.#unnotified.size === 0) return;
+		if (this.#resyncRetry || ![...this.#unnotified.keys()].some(peer => !this.#queuedTerminalNotices.has(peer))) return;
 		this.#resyncRetry = setTimeout(() => {
 			this.#resyncRetry = null;
 			if (this.#stopped) return;
-			for (const peer of this.#unnotified) {
-				if (!this.#socket?.isServing(peer) || this.#peers.has(peer) || this.#sendResync(peer)) {
+			for (const [peer, frame] of this.#unnotified) {
+				if (!this.#socket?.isServing(peer) || this.#peers.has(peer)) {
 					this.#unnotified.delete(peer);
+					this.#queuedTerminalNotices.delete(peer);
+				} else if (!this.#queuedTerminalNotices.has(peer)) {
+					this.#sendOrRetryNotice(peer, frame);
 				}
 			}
 			this.#scheduleResyncRetry();

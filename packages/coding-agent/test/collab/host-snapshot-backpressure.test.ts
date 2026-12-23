@@ -461,3 +461,42 @@ it("welcomes a resynced guest with the same fields as its first welcome", async 
 	}
 	expect(welcomes("tail")[0]?.history).toBeDefined();
 }, 20_000);
+
+it("refuses an independent large welcome while another occupies the queue", async () => {
+	const { probe, join, framesOf } = await startHost(1100, true);
+	const ws = probe.hostSocket();
+	const batches = spyOn(CollabSocket.prototype, "sendBatch");
+	cleanups.push(() => batches.mockRestore());
+	ws.bufferedAmount = HIGH_WATER_MARK;
+	join("a");
+	await waitFor(() => batches.mock.calls.length >= 1, "first welcome was not queued");
+	join("b");
+	await waitFor(() => batches.mock.calls.length >= 2, "second welcome was not attempted");
+	probe.unthrottle();
+	await waitFor(
+		() => framesOf("a").some(isFinalChunk) && framesOf("b").some(frame => frame.t === "error"),
+		"admission replies did not finish",
+		30_000,
+	);
+	expect(framesOf("b")).toContainEqual({ t: "error", message: "Collab transfer backlog is full; reconnect to resync." });
+	expect(framesOf("b").some(frame => frame.t === "welcome")).toBe(false);
+}, 40_000);
+
+it("reports a terminal error when a replacement welcome is refused", async () => {
+	const { host, probe, join, framesOf } = await startHost(96, true);
+	const ws = probe.hostSocket();
+	const guest = join("guest");
+	await drainUntil(ws, () => framesOf("guest").some(isFinalChunk), "initial welcome did not finish");
+	const batches = spyOn(CollabSocket.prototype, "sendBatch").mockImplementation(frames => {
+		frames[Symbol.iterator]().return?.(undefined);
+		return false;
+	});
+	cleanups.push(() => batches.mockRestore());
+	guest.send({ t: "hello", proto: COLLAB_PROTO, name: "guest" });
+	await drainUntil(
+		ws,
+		() => framesOf("guest").some(frame => frame.t === "bye" && frame.reason.includes("backlog is full")),
+		"terminal notice did not arrive",
+	);
+	expect(host.stopped).toBe(false);
+}, 20_000);
