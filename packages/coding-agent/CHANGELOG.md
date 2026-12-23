@@ -65,6 +65,9 @@
 ### Added
 
 - `history://current/entry/<id>` reads an entry of the current session with the entries around it, including ones before a compaction, via optional `session`, `leaf`, `before` and `after` query parameters; unlike `history://current/full` it does not need `compaction.experimentalContextManagement`
+### Fixed
+
+- Collab guest prompts retain user attribution and apply configured magic keywords. Auto-thinking classifies idle guest prompts and queued user follow-ups; queued steers retain their effort unless enabled `ultrathink` selects the highest supported level within the session ceiling ([#17870](https://github.com/can1357/oh-my-pi/pull/17870) by [@andrewleech](https://github.com/andrewleech)).
 
 ## [19.8.8] - 2026-12-21
 
