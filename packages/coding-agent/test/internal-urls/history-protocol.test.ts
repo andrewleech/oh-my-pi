@@ -822,6 +822,16 @@ describe("history:// protocol", () => {
 	});
 
 	describe("history://current/entry/<id>", () => {
+		it("documents the session and leaf parameters in the URL reference", () => {
+			const handler = new HistoryProtocolHandler();
+			const reference = handler.promptReference();
+
+			expect(reference).toContain("history://current/entry/<id>");
+			expect(reference).toContain("`session` checks the current session id");
+			expect(reference).toContain("`leaf` selects a branch endpoint");
+			expect(reference).toContain("`Earlier:` and `Later:`");
+		});
+
 		it("windows around a middle entry with defaults, target marker, and navigation", async () => {
 			const { context } = windowContext();
 			const resource = await InternalUrlRouter.instance().resolve(entryUrl("e8"), context);

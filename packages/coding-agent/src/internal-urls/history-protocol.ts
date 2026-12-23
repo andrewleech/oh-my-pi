@@ -60,6 +60,7 @@ import { loadSessionTranscriptReadOnly } from "../session/session-loader";
 import type { SessionEntry } from "../session/session-entries";
 import type { SessionStorage } from "../session/session-storage";
 import historyPromptDoc from "../prompts/internal-urls/history.md" with { type: "text" };
+import historyReferenceDoc from "../prompts/internal-urls/history-reference.md" with { type: "text" };
 import {
 	artifactsDirsFromRegistry,
 	callerTranscriptStorage,
@@ -649,6 +650,10 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 
 	promptDoc(): string {
 		return historyPromptDoc.trim();
+	}
+
+	promptReference(): string {
+		return historyReferenceDoc.trim();
 	}
 
 	/**
