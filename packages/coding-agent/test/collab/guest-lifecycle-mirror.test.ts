@@ -563,7 +563,8 @@ describe("collab guest branch and rewind frames", () => {
 		const harness = await branchRoom();
 		const { room, sessionManager } = harness;
 		room.send({ t: "leaf", leafId: "not-held" });
-		await room.barrier();
+		// The rejoin starts a new sync generation, so a barrier sent before the replacement welcome
+		// would be stale; the second hello is the signal that the leaf frame applied.
 		await room.nextReceived("hello");
 		await room.nextReceived("hello");
 		await room.barrier();
