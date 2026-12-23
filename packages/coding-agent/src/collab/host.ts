@@ -1330,7 +1330,8 @@ export class CollabHost {
 			session.isCompacting ||
 			session.isAborting ||
 			session.isSessionTransitioning ||
-			session.isRetrying
+			session.isRetrying ||
+			session.wakeSources !== undefined
 		) {
 			reply("Session is busy");
 			return;

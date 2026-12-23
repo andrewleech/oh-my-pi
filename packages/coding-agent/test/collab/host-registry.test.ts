@@ -49,6 +49,7 @@ type SessionListener = (event: { type: string; [k: string]: unknown }) => void;
 interface HostState {
 	sessionId: string;
 	isStreaming: boolean;
+	hasWakeSources?: boolean;
 	transition?: Promise<void>;
 	showStatus: string[];
 	prompts: string[];
@@ -104,6 +105,9 @@ function makeHostContext(): { ctx: InteractiveModeContext; state: HostState } {
 			},
 			get isStreaming() {
 				return state.isStreaming;
+			},
+			get wakeSources() {
+				return state.hasWakeSources ? {} : undefined;
 			},
 			subscribe: (listener: SessionListener) => {
 				state.subscribed = listener;
@@ -886,6 +890,10 @@ describe("collab host registry lifecycle (#6099)", () => {
 		expect((await request(writer, 2, "selected")).error).toBeTruthy();
 		expect(state.snapcompactCalls).toEqual([]);
 		state.isStreaming = false;
+		state.hasWakeSources = true;
+		expect((await request(writer, 8, "selected")).error).toBe("Session is busy");
+		expect(state.snapcompactCalls).toEqual([]);
+		state.hasWakeSources = false;
 		expect((await request(writer, 3, "off-branch")).error).toBeTruthy();
 		expect((await request(writer, 4, "invalid")).error).toBeTruthy();
 		expect(await request(writer, 5, "selected")).toEqual({ t: "snapcompact-from-result", reqId: 5 });
