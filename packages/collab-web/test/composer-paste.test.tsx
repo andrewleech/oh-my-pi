@@ -2,6 +2,7 @@ import { afterAll, afterEach, describe, expect, it } from "bun:test";
 import { Window } from "happy-dom";
 import { act } from "react";
 import type { Root } from "react-dom/client";
+import type { ComposerProps } from "../src/components/shell/Composer";
 import { GuestClient } from "../src/lib/client";
 import { encodeBase64Url } from "../src/lib/link";
 
@@ -56,21 +57,28 @@ afterAll(() => {
 	}
 });
 
+/**
+ * Composer props. Other composer features add required props (prompt history entries, host commands); the
+ * ones they need are supplied as inert values here and ignored by a Composer that has none of those features.
+ */
+const composerProps = {
+	client,
+	phase: "live",
+	readOnly: false,
+	uiRequest: null,
+	working: false,
+	queuedMessageCount: 0,
+	entries: [],
+	commands: null,
+	command: null,
+} as unknown as ComposerProps;
+
 async function mount(): Promise<{ textarea: HTMLTextAreaElement; sendDisabled: () => boolean }> {
 	const container = window.document.createElement("div");
 	window.document.body.appendChild(container);
 	root = createRoot(container as unknown as Element);
 	await act(async () => {
-		root?.render(
-			<Composer
-				client={client}
-				phase="live"
-				readOnly={false}
-				uiRequest={null}
-				working={false}
-				queuedMessageCount={0}
-			/>,
-		);
+		root?.render(<Composer {...composerProps} />);
 	});
 	const textarea = container.querySelector("textarea");
 	if (!textarea) throw new Error("textarea not rendered");
