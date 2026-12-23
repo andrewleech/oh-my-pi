@@ -1,11 +1,11 @@
 /**
  * Contract: a guest joining a busy session never ends the room.
  *
- * A large session's welcome snapshot is one lazy batch that holds the head of
- * the host's shared FIFO for as long as the uplink takes to drain it. Every
- * live frame the agent emits meanwhile — tool events, entries, state — queues
- * behind it as its own entry and must not trip the send queue's admission cap,
- * which would end sharing for every guest (#17286).
+ * A large session's welcome snapshot is one lazy batch that drains for as long
+ * as the uplink takes. Every live frame the agent emits meanwhile — tool
+ * events, entries, state — queues as its own entry, goes out ahead of the
+ * snapshot's remaining chunks, and must not trip the send queue's admission
+ * cap, which would end sharing for every guest (#17286).
  */
 import { afterEach, expect, it } from "bun:test";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
@@ -15,7 +15,7 @@ import { instrumentRelay, makeSnapshot, waitFor } from "./helpers/throttled-host
 
 afterEach(cleanupCollab);
 
-it("queues a busy agent's live frames behind a draining welcome snapshot instead of ending the room", async () => {
+it("queues a busy agent's live frames ahead of a draining welcome snapshot instead of ending the room", async () => {
 	// Throttled: the first 512 KB snapshot chunk crosses the high-water mark and
 	// nothing drains it until the test says so — a snapshot still in flight.
 	const probe = instrumentRelay(installInMemoryRelay(), { throttle: true });
@@ -47,12 +47,16 @@ it("queues a busy agent's live frames behind a draining welcome snapshot instead
 				? [`${event.type}:${event.toolCallId}`]
 				: [];
 		});
-	await waitFor(() => toolCalls().length === calls * 2, "guest never received every tool event", 10_000);
+	await waitFor(
+		() => toolCalls().length === calls * 2 && frames.some(frame => frame.t === "snapshot-chunk" && frame.final),
+		"guest never received every tool event and the snapshot",
+		10_000,
+	);
 
-	// The replica completes before any live frame lands, and every live frame arrives in emission order.
+	// Live frames reach the guest between its welcome and the end of its snapshot,
+	// every one of them in emission order.
 	const finalAt = frames.findIndex(frame => frame.t === "snapshot-chunk" && frame.final);
-	expect(finalAt).toBeGreaterThan(-1);
-	expect(frames.findIndex(frame => frame.t === "event")).toBeGreaterThan(finalAt);
+	expect(frames.findIndex(frame => frame.t === "event")).toBeLessThan(finalAt);
 	expect(toolCalls()).toEqual(expected);
 	expect(collabEnded(seen)).toEqual([]);
 }, 20_000);

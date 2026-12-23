@@ -13,25 +13,30 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import * as fs from "node:fs/promises";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
-import type {
-	BusChannel,
-	CollabUiRequest,
-	CollabUiRequestDraft,
-	CollabUiResponseValue,
-	TranscriptFileIdentity,
-	AgentEvent as WireAgentEvent,
-	SessionEntry as WireSessionEntry,
+import { PRESERVE_KEY as SNAPCOMPACT_PRESERVE_KEY } from "@oh-my-pi/snapcompact";
+import {
+	type BusChannel,
+	COLLAB_ENTRY_OMITTED_CUSTOM_TYPE,
+	COMPACTION_FRAGMENT_CHARS,
+	type CollabUiRequest,
+	type CollabUiRequestDraft,
+	type CollabUiResponseValue,
+	MAX_COMPACTION_FRAGMENT_BYTES,
+	type TranscriptFileIdentity,
+	type AgentEvent as WireAgentEvent,
+	type SessionEntry as WireSessionEntry,
 } from "@oh-my-pi/pi-wire";
 import { cfgContinueShortcuts } from "../modes/settings";
+import { isBlobRef } from "../session/blob-store";
 import type { InteractiveModeContext } from "../modes/types";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { sendOperatorMessage } from "../registry/agent-chat";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "../session/agent-session";
 import { toWireEvent } from "../session/loop-end-wire";
-import { stripImagesFromMessage, USER_INTERRUPT_LABEL } from "../session/messages";
+import { USER_INTERRUPT_LABEL } from "../session/messages";
 import { describeFallbackApplied } from "../session/retry-fallback-reason";
-import type { SessionEntry as StoredSessionEntry } from "../session/session-entries";
+import type { SessionHeader, SessionEntry as StoredSessionEntry } from "../session/session-entries";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "../task/types";
 import { generateRoomKey, generateWriteToken, importRoomKey } from "./crypto";
 import { collabDisplayName } from "./display-name";
@@ -46,11 +51,14 @@ import {
 	encodeEntryFrame,
 	encodeEventFrame,
 	encodeFrame,
+	encodeHistoryChunk,
 	encodeSnapshotChunk,
 	type EncodedFrame,
 	formatCollabLink,
 	formatCollabWebLink,
 	generateRoomId,
+	type HistoryWindow,
+	mergeMessageUpdates,
 	parseCollabLink,
 } from "./protocol";
 import {
@@ -62,8 +70,8 @@ import {
 	publishCollabHost,
 } from "./registry";
 import { CollabSocket } from "./relay-client";
+import { collabValueHash, placeholdImagesForReplication } from "./replication-images";
 import {
-	COLLAB_ENTRY_OMITTED_CUSTOM_TYPE,
 	copyForReplication,
 	MAX_REPLICATED_PAYLOAD_BYTES,
 	oversizedEntryNotice,
@@ -71,6 +79,7 @@ import {
 	serializeReplicatedEntry,
 	serializeReplicatedEvent,
 } from "./replication-shrink";
+import { parseBudget, parseTailRequest, selectTurnWindow, type TailRequest } from "./tail";
 
 /** Events that change the footer state guests render. */
 const STATE_TRIGGER_EVENTS: Record<string, true> = {
@@ -177,6 +186,11 @@ function linkToWireAncestors<E extends StoredSessionEntry>(
 	return { ...entry, parentId, activeLeafId };
 }
 
+/** A compaction entry that carries a Snapcompact archive. */
+function isArchiveEntry(entry: ReplicatedEntry): boolean {
+	return entry.type === "compaction" && entry.preserveData?.[SNAPCOMPACT_PRESERVE_KEY] != null;
+}
+
 /**
  * The queue key one subagent's progress frames share: its agent id, which is unique where index and parent tool
  * call are not (eval `agent()` and workpool spawns all report index 0 with no parent call). Undefined for an
@@ -198,8 +212,100 @@ const TRANSCRIPT_ENTRY_TOO_LARGE_ERROR = `transcript entry exceeds transcript fe
  * and the seal step care about — not UTF-16 code units (#11433).
  */
 const SNAPSHOT_CHUNK_BYTES = 512 * 1024;
+/** Refusals a deployed fleet host already sends; guests match on these texts. */
+const COMPACTION_FRAGMENT_ERROR =
+	"This session contains a large Snapcompact archive. Reconnect with a guest that supports compaction fragments.";
+const COMPACTION_LIMIT_ERROR = "The Snapcompact archive exceeds the collab transfer size limit.";
+
+/**
+ * One compaction entry's JSON as ordered `compaction-fragment` frames. `byteLength` is the JSON's
+ * UTF-8 size; fragments cut the string by UTF-16 units, so a guest joins them before decoding.
+ */
+function* compactionFragments(
+	json: string,
+	entryId: string,
+	scope: "snapshot" | "live" | "history",
+	byteLength: number,
+	reqId?: number,
+): Generator<CollabFrame> {
+	const transferId = randomBytes(16).toString("hex");
+	const parts = Math.ceil(json.length / COMPACTION_FRAGMENT_CHARS);
+	for (let part = 0; part < parts; part++) {
+		yield {
+			t: "compaction-fragment",
+			transferId,
+			scope,
+			reqId,
+			entryId,
+			part,
+			parts,
+			byteLength,
+			data: json.slice(part * COMPACTION_FRAGMENT_CHARS, (part + 1) * COMPACTION_FRAGMENT_CHARS),
+		};
+	}
+}
 const MAX_PENDING_UI_REQUESTS = 64;
 const RESYNC_MESSAGE = "the host discarded your backlog; rejoin to resync";
+/** What a guest whose welcome the send queue refused is told; it can reconnect for another. */
+const BATCH_LIMIT_ERROR = "Collab transfer backlog is full; reconnect to resync.";
+/** A frame that ends a guest's join: an `error` (the host will not welcome it, or asks it to rejoin) or the terminal `bye`. */
+type HostNotice = Extract<CollabFrame, { t: "error" | "bye" }>;
+/**
+ * Value slices one peer may have queued at once. Every reply is a lazy batch
+ * holding one slot of the socket's shared 256-entry send queue, whose overflow
+ * ends the room; a guest loading several values interleaves their slices, so
+ * this only bounds a runaway. History pages get one slot, see {@link CollabPeer.paging}.
+ */
+const MAX_PENDING_FETCHES_PER_PEER = 16;
+/**
+ * Frame bytes kept free around a `value` frame's `data`: its keys, `reqId`,
+ * `offset`, `total` and `final`. Every number is at most 16 digits, so the
+ * envelope stays under a hundred bytes.
+ */
+const VALUE_FRAME_ENVELOPE_BYTES = 256;
+/**
+ * Fetch-value transfers one peer keeps serialized between slice requests. A
+ * guest loading several values at once interleaves their slices; one evicted
+ * early is only re-serialized, and re-checked against its hash.
+ */
+const MAX_VALUE_TRANSFERS_PER_PEER = 4;
+
+/**
+ * End (exclusive, in UTF-16 units) of the `value` slice of `json` starting at
+ * `offset`, sized so the slice costs at most `budget` UTF-8 bytes once the
+ * frame re-escapes it. The guest counts offsets in UTF-16 units, but the
+ * relay and seal step see UTF-8 bytes: a slice of CJK text costs 3 bytes per
+ * unit, and a quote or backslash of the value's JSON is escaped again (2
+ * bytes). Never splits a surrogate pair.
+ */
+function valueSliceEnd(json: string, offset: number, budget: number): number {
+	let bytes = 0;
+	let i = offset;
+	while (i < json.length) {
+		const unit = json.charCodeAt(i);
+		let units = 1;
+		let cost = 3;
+		if (unit === 0x22 || unit === 0x5c) cost = 2;
+		else if (unit < 0x20) cost = 6;
+		else if (unit < 0x80) cost = 1;
+		else if (unit < 0x800) cost = 2;
+		else if (unit >= 0xd800 && unit <= 0xdfff) {
+			const next = json.charCodeAt(i + 1);
+			if (unit <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+				units = 2;
+				cost = 4;
+			} else {
+				// A lone surrogate serializes as a `\uXXXX` escape.
+				cost = 6;
+			}
+		}
+		if (bytes + cost > budget) break;
+		bytes += cost;
+		i += units;
+	}
+	return i;
+}
+
 /**
  * Outcome of {@link CollabHost.requestGuestUi}. `answered` carries the guest's
  * response (an `undefined` value is a genuine guest cancel); `unavailable`
@@ -218,6 +324,60 @@ interface PendingCollabUiRequest {
 	recipients: Set<number>;
 	retainOnReconnect?: boolean;
 	inputKind: CollabInputKind;
+}
+
+/** The JSON a fetch-value transfer serves, fixed when its first slice passed the hash check. */
+interface ValueTransfer {
+	hash: string;
+	json: string;
+}
+
+interface CollabPeer {
+	name: string;
+	canWrite: boolean;
+	/** The guest reassembles `compaction-fragment` frames in snapshots and live entries. */
+	compactionFragments: boolean;
+	/** The guest also reassembles them in history pages. */
+	historyCompactionFragments: boolean;
+	fetches: number;
+	/**
+	 * A history page is queued. A page is a deep copy of up to the whole
+	 * branch (`maxBytes` is optional), so only one is held per peer; the guest
+	 * pages one at a time anyway.
+	 */
+	paging: boolean;
+	/** The tail the guest asked for at hello; every welcome it gets, a resync's included, honours it. */
+	tailRequest: TailRequest | null;
+	/** The last welcome sent the guest a tail, so it may page in earlier history. */
+	tail: boolean;
+	/**
+	 * Fetch-value transfers in progress, keyed by entry id and path, oldest
+	 * first. Without it every slice request re-serializes and re-hashes the
+	 * whole original, which is quadratic in a large value; it also cuts every
+	 * slice of one transfer from the same string. Dropped with the peer record.
+	 */
+	values: Map<string, ValueTransfer>;
+}
+
+/** The entries a welcome carries, with the window it covers when it is a tail. */
+interface SnapshotSelection {
+	header: SessionHeader;
+	entries: ReplicatedEntry[];
+	history: HistoryWindow | undefined;
+}
+
+/** One snapshot serialized for guest welcomes, shared by every guest it suits. */
+interface WelcomeSnapshot {
+	header: SessionHeader;
+	json: string[];
+	bytes: number[];
+	/** Entry id of each entry sent as `compaction-fragment` frames instead of inside a chunk. */
+	fragments: (string | undefined)[];
+	history: HistoryWindow | undefined;
+	/** Bytes the serialized entries keep reachable; the send queue charges them once for all trains. */
+	retainedBytes: number;
+	/** Chunk trains that send it. */
+	trains: number;
 }
 
 /**
@@ -302,7 +462,7 @@ export class CollabHost {
 	 * yet, and after a shed, when the peer leaves the participant list but is
 	 * still owed a resync error.
 	 */
-	#peers = new Map<number, { name: string; canWrite: boolean }>();
+	#peers = new Map<number, CollabPeer>();
 	/**
 	 * Never reset, including across a room recreation: ids must not be reissued, or
 	 * a late `ui-response` carrying an old id would settle an unrelated new request.
@@ -315,13 +475,20 @@ export class CollabHost {
 	/** An end edge was seen whose settled snapshot has not gone out yet; see `#scheduleStateBroadcast`. */
 	#compactionEndSeen = false;
 	#retryEndSeen = false;
-	/** Shed peers whose resync notice the queue refused, retried until one is admitted. */
-	#unnotified = new Set<number>();
+	/**
+	 * Notices owed to peers the host no longer lists: a shed guest's resync error, a refused welcome's
+	 * error or bye. Retried until the queue admits them; such a guest has no timer of its own.
+	 */
+	#unnotified = new Map<number, HostNotice>();
+	/** Peers whose terminal `bye` the queue admitted. It is repeated only when the peer sends another frame. */
+	#queuedTerminalNotices = new Set<number>();
 	#resyncRetry: Timer | null = null;
 	#streamingInterval: Timer | null = null;
 	#agentsDebounce: Timer | null = null;
 	#busUnsubscribers: (() => void)[] = [];
 	#registryUnsubscribe?: () => void;
+	#guestLeafId: string | null = null;
+	#leafSyncScheduled = false;
 	/** Set the moment `stop()` begins; `#stopped` follows once teardown has run. */
 	#stopping = false;
 	/** The in-flight or finished `stop()`; concurrent callers share it. */
@@ -329,6 +496,10 @@ export class CollabHost {
 	#stopped = false;
 	/** Bumped on every `message_start`; keys a streaming message's superseding updates. */
 	#messageSeq = 0;
+	/** A resync is waiting to take its snapshot; further overflows join it. */
+	#resyncQueued = false;
+	/** The last `message_update` queued for broadcast, as sent, for merging into the next one. */
+	#lastUpdate: { event: Extract<AgentSessionEvent, { type: "message_update" }>; frame: EncodedFrame } | undefined;
 
 	constructor(ctx: InteractiveModeContext, options: CollabHostOptions = {}) {
 		this.#ctx = ctx;
@@ -579,6 +750,13 @@ export class CollabHost {
 		};
 		socket.onRoomRecreated = () => this.#handleRoomRecreated();
 		socket.onPeerOverload = peer => this.#handlePeerOverload(peer);
+		socket.onBacklogDropped = () => {
+			for (const peer of this.#peers.values()) {
+				peer.fetches = 0;
+				peer.paging = false;
+			}
+			void this.#resyncPeers();
+		};
 		socket.onFrame = (frame, fromPeer) => this.#handleFrame(frame, fromPeer);
 		socket.onControl = msg => {
 			if (msg.t === "peer-left") this.#handlePeerLeft(msg.peer);
@@ -662,23 +840,37 @@ export class CollabHost {
 		this.#registryUnsubscribe = AgentRegistry.global().onChange(() => this.#scheduleAgentsBroadcast());
 		this.#ctx.sessionManager.onEntryAppended = entry => {
 			if (isWireSessionEntry(entry) && this.#broadcastAllowed()) {
-				const bounded = serializeReplicatedEntry(
-					linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id)),
-				);
-				const shrunk = bounded.value;
-				if (shrunk.type === "custom_message" && shrunk.customType === COLLAB_ENTRY_OMITTED_CUSTOM_TYPE) {
-					// The live path also emits a guest-visible notice: guests only
-					// apply `message` entries to their agent context, so without
-					// this the substitution would be silently invisible there
-					// (PR #11999 review). Notices never enter agent state.
-					this.#send({ t: "event", event: oversizedEntryNotice(entry.type) });
+				let replicated: ReplicatedEntry;
+				try {
+					replicated = this.#materializeArchive(
+						linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id)),
+					);
+				} catch {
+					this.#refuseAllPeers("Could not resolve Snapcompact archive; rejoin to resync");
+					return;
 				}
-				this.#socket?.send(encodeEntryFrame(bounded.json));
+				if (!this.#broadcastFragmentedCompaction(replicated)) {
+					const bounded = serializeReplicatedEntry(replicated);
+					const shrunk = bounded.value;
+					if (shrunk.type === "custom_message" && shrunk.customType === COLLAB_ENTRY_OMITTED_CUSTOM_TYPE) {
+						// The live path also emits a guest-visible notice: guests only
+						// apply `message` entries to their agent context, so without
+						// this the substitution would be silently invisible there
+						// (PR #11999 review). Notices never enter agent state.
+						this.#send({ t: "event", event: oversizedEntryNotice(entry.type) });
+					}
+					this.#socket?.send(encodeEntryFrame(bounded.json));
+				}
+				// The entry itself moves a guest's leaf, fragmented or not: a `leaf` frame for it
+				// would reach a guest that is still reassembling the entry's fragments.
+				this.#guestLeafId = entry.id;
 			}
 			// Model/thinking/title changes land as entries while idle; refresh
 			// guest state promptly (debounce + JSON diff dedupe).
+			this.#scheduleLeafSync();
 			this.#scheduleStateBroadcast();
 		};
+		this.#ctx.sessionManager.onLeafChanged = () => this.#scheduleLeafSync();
 		this.#updateStatusSegment();
 
 		// Publish to the local host registry only after the relay connection
@@ -766,6 +958,7 @@ export class CollabHost {
 				.catch(err => logger.warn("Collab host registry withdrawal failed", { error: String(err) }));
 		}
 		this.#ctx.sessionManager.onEntryAppended = undefined;
+		this.#ctx.sessionManager.onLeafChanged = undefined;
 		this.#unsubscribe?.();
 		this.#unsubscribe = undefined;
 		for (const unsubscribe of this.#busUnsubscribers) unsubscribe();
@@ -777,6 +970,7 @@ export class CollabHost {
 		this.#compactionEndSeen = false;
 		this.#retryEndSeen = false;
 		this.#unnotified.clear();
+		this.#queuedTerminalNotices.clear();
 		clearTimeout(this.#resyncRetry ?? undefined);
 		this.#resyncRetry = null;
 		clearTimeout(this.#agentsDebounce ?? undefined);
@@ -875,6 +1069,21 @@ export class CollabHost {
 		this.#socket?.send(frame, toPeer);
 	}
 
+	#scheduleLeafSync(): void {
+		if (this.#leafSyncScheduled) return;
+		this.#leafSyncScheduled = true;
+		queueMicrotask(() => {
+			this.#leafSyncScheduled = false;
+			if (this.ending) return;
+			const leafId = wireAncestorId(this.#ctx.sessionManager.getLeafId(), id =>
+				this.#ctx.sessionManager.getEntry(id),
+			);
+			if (leafId === this.#guestLeafId) return;
+			this.#guestLeafId = leafId;
+			this.#send({ t: "leaf", leafId });
+		});
+	}
+
 	#sendSuppressed(frame: CollabFrame | EncodedFrame): boolean {
 		return (
 			this.ending || (!this.#sessionStillCurrent() && (typeof frame === "string" || frame.t !== "ui-request-end"))
@@ -902,18 +1111,41 @@ export class CollabHost {
 		return this.#peers.size > 0 && this.#guestTrafficAllowed();
 	}
 
-	/** Broadcast one session event, bounded and serialized exactly once. */
+	/**
+	 * Broadcast one session event, bounded and serialized once. A
+	 * `message_update` still queued behind a backed-up uplink is merged into
+	 * the next one (see {@link mergeMessageUpdates}); that path serializes the
+	 * merged event again.
+	 */
 	#broadcastEvent(event: AgentSessionEvent): void {
 		if (event.type === "message_start") this.#messageSeq++;
 		if (!this.#broadcastAllowed()) return;
 		const frame = encodeEventFrame(serializeReplicatedEvent(event).json);
+		if (event.type !== "message_update") {
+			if (event.type === "notice") this.#socket?.broadcastAdvisory(frame);
+			else this.#socket?.send(frame);
+			return;
+		}
 		// Each update carries the whole message so far, so a newer one supersedes
 		// any still queued for the same message (#16956). Keyed per message so the
-		// last update of one message is never superseded by the next one's.
-		const socket = this.#socket;
-		if (event.type === "notice") socket?.broadcastAdvisory(frame);
-		else if (event.type === "message_update") socket?.sendLatest(`message_update:${this.#messageSeq}`, frame);
-		else socket?.send(frame);
+		// last update of one message is never superseded by the next one's. The
+		// queued update's text delta is folded into the newer one's so guests
+		// that speak every delta on arrival miss none.
+		let queued = { event, frame };
+		this.#socket?.sendLatest(`message_update:${this.#messageSeq}`, frame, waiting => {
+			const previous = this.#lastUpdate;
+			if (previous?.frame !== waiting) return undefined;
+			const merged = mergeMessageUpdates(previous.event, event);
+			if (!merged) {
+				// The message is cumulative, so a newer update supersedes a waiting one whose delta carried no text
+				// (a tool call's arguments, say); only text and thinking deltas must reach guests one by one.
+				const waitingDelta = previous.event.assistantMessageEvent.type;
+				return waitingDelta === "text_delta" || waitingDelta === "thinking_delta" ? undefined : frame;
+			}
+			queued = { event: merged, frame: encodeEventFrame(serializeReplicatedEvent(merged).json) };
+			return queued.frame;
+		});
+		this.#lastUpdate = queued;
 	}
 
 	#handleFrame(frame: CollabFrame, fromPeer: number): void {
@@ -928,7 +1160,9 @@ export class CollabHost {
 		// Served by the relay but not registered here: shed, or its welcome was
 		// refused. Its frames would otherwise be judged as a read-only peer's.
 		if (frame.t !== "hello" && !this.#peers.has(fromPeer)) {
-			this.#sendResync(fromPeer);
+			const notice = this.#unnotified.get(fromPeer);
+			if (!notice) this.#sendResync(fromPeer);
+			else if (!this.#queuedTerminalNotices.has(fromPeer)) this.#sendOrRetryNotice(fromPeer, notice);
 			return;
 		}
 		// An old-room answer may wait for rollback, but cannot settle against
@@ -943,7 +1177,17 @@ export class CollabHost {
 		if (!this.#guestTrafficAllowed()) return;
 		switch (frame.t) {
 			case "hello":
-				this.#handleHello(frame.name, frame.proto, frame.writeToken, fromPeer);
+				this.#handleHello(
+					frame.name,
+					frame.proto,
+					frame.writeToken,
+					frame.snapshot,
+					{
+						compactionFragments: frame.compactionFragments === true,
+						historyCompactionFragments: frame.historyCompactionFragments === true,
+					},
+					fromPeer,
+				);
 				break;
 			case "prompt":
 				if (this.#rejectWhileStarting("prompting", fromPeer)) break;
@@ -974,6 +1218,12 @@ export class CollabHost {
 					frame.file,
 					fromPeer,
 				);
+				break;
+			case "fetch-history":
+				this.#handleFetchHistory(frame.reqId, frame.before, frame.maxBytes, fromPeer);
+				break;
+			case "fetch-value":
+				this.#handleFetchValue(frame.reqId, frame.entryId, frame.path, frame.hash, frame.offset, fromPeer);
 				break;
 			default:
 				logger.debug("collab host ignoring unexpected frame", { type: frame.t, fromPeer });
@@ -1007,7 +1257,21 @@ export class CollabHost {
 		return true;
 	}
 
-	#handleHello(name: string, proto: number, writeToken: string | undefined, fromPeer: number): void {
+	#handleHello(
+		name: string,
+		proto: number,
+		writeToken: string | undefined,
+		snapshotRequest: unknown,
+		fragmentSupport: { compactionFragments: boolean; historyCompactionFragments: boolean },
+		fromPeer: number,
+	): void {
+		// A guest told to leave is not welcomed again; the goodbye is repeated if it was lost.
+		const owed = this.#unnotified.get(fromPeer);
+		if (owed?.t === "bye") {
+			if (!this.#queuedTerminalNotices.has(fromPeer)) this.#sendOrRetryNotice(fromPeer, owed);
+			return;
+		}
+		this.#unnotified.delete(fromPeer);
 		if (this.#ctx.session.isSessionTransitioning) {
 			this.#send({ t: "error", message: "Session transition in progress; join again when it completes" }, fromPeer);
 			return;
@@ -1019,66 +1283,404 @@ export class CollabHost {
 			);
 			return;
 		}
+		// A repeated hello restarts the join: whatever is still queued from the
+		// previous one (snapshot train, history pages) would otherwise drain
+		// after the new welcome and corrupt the guest's fresh replica.
+		const rejoin = this.#peers.has(fromPeer);
+		if (rejoin) this.#socket?.dropPeer(fromPeer);
 		const cleanName = name.trim().slice(0, 64) || `guest-${fromPeer}`;
 		const canWrite = this.#verifyWriteToken(writeToken);
 		const firstPeer = this.#peers.size === 0;
-		const registered = this.#peers.get(fromPeer);
-		this.#peers.set(fromPeer, { name: cleanName, canWrite });
-
+		const peer: CollabPeer = {
+			name: cleanName,
+			canWrite,
+			...fragmentSupport,
+			fetches: 0,
+			paging: false,
+			tailRequest: parseTailRequest(snapshotRequest),
+			tail: false,
+			values: new Map(),
+		};
+		this.#peers.set(fromPeer, peer);
 		const socket = this.#socket;
 		if (!socket) return;
-		// Serialize the snapshot synchronously: live traffic queued after this
-		// cannot overtake it, and host rewrites of an entry in place cannot leak
-		// into it later, so the live entries are read without a defensive deep
-		// copy. Chunk frames are assembled from these strings only as the
-		// transport drains.
-		const snapshot = this.#ctx.sessionManager.snapshotForReplication();
-		const snapshotEntries = this.#serializeSnapshotEntries(
-			snapshot.entries
-				.filter(isWireSessionEntry)
-				.map(entry => linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id))),
+		// A joining guest is welcomed by the path a resync uses, so both carry the same fields, asks and bookkeeping.
+		const { state, admitted } = this.#welcome(
+			socket,
+			[[fromPeer, peer]],
+			peerId => {
+				// The guest applies nothing before a welcome, so record nothing for it either, and tell it: a first
+				// hello is refused with an error, a repeated one, which ends a joined guest's replica, with a goodbye.
+				logger.debug("collab: welcome batch was not admitted; refusing the peer", { fromPeer: peerId });
+				this.#peers.delete(peerId);
+				this.#dropAskRecipient(peerId);
+				this.#sendOrRetryNotice(
+					peerId,
+					rejoin ? { t: "bye", reason: BATCH_LIMIT_ERROR } : { t: "error", message: BATCH_LIMIT_ERROR },
+				);
+				this.#updateStatusSegment();
+				this.#scheduleStateBroadcast();
+			},
+			// A first hello is refused with an error, a repeated one with a goodbye, as for an unserved batch.
+			(peerId, message) => this.#refusePeer(peerId, message, !rejoin),
 		);
-		const state = this.#buildState();
-		const welcome = encodeFrame({
-			t: "welcome",
-			proto: COLLAB_PROTO,
-			header: snapshot.header,
-			state,
-			agents: this.#snapshotAgents(),
-			entryCount: snapshotEntries.json.length,
-			readOnly: canWrite ? undefined : true,
-		});
-		// Welcome, chunks and replayed asks are one queue entry: up to
-		// MAX_PENDING_UI_REQUESTS asks would exceed the peer's share on their own.
-		const replayed = canWrite ? [...this.#pendingUi.values()].filter(pending => !pending.responsePending) : [];
-		const asks = replayed.map(pending => pending.frame);
-		let retainedBytes = Buffer.byteLength(welcome);
-		for (const bytes of snapshotEntries.bytes) retainedBytes += bytes;
-		for (const ask of asks) retainedBytes += Buffer.byteLength(ask);
-		if (!socket.sendBatch(this.#welcomeBatch(welcome, snapshotEntries, asks), fromPeer, retainedBytes)) {
-			// The guest applies nothing before a welcome, so record nothing for it either.
-			if (registered) this.#peers.set(fromPeer, registered);
-			else this.#peers.delete(fromPeer);
-			logger.debug("collab: welcome batch was not admitted; leaving the peer unregistered", { fromPeer });
-			return;
-		}
+		if (!admitted.has(fromPeer)) return;
 		// State broadcasts pause while no guest is joined, so the dedupe baseline
 		// may predate this welcome; with no other peer to keep current, the welcome
 		// becomes the baseline.
 		if (firstPeer) this.#lastStateJson = JSON.stringify(state);
-		if (canWrite) {
-			for (const pending of replayed) pending.recipients.add(fromPeer);
-		} else {
-			// A hello without the write token demotes the peer; it can no longer answer.
-			this.#dropAskRecipient(fromPeer);
+		// A hello without the write token demotes the peer; it can no longer answer.
+		if (!canWrite) this.#dropAskRecipient(fromPeer);
+		// A guest re-joining (after a stale history cursor, say) never left.
+		if (!rejoin) {
+			this.#ctx.session.emitNotice(
+				"info",
+				`${cleanName} joined the collab session${canWrite ? "" : " (read-only)"}`,
+				"collab",
+			);
 		}
-		this.#ctx.session.emitNotice(
-			"info",
-			`${cleanName} joined the collab session${canWrite ? "" : " (read-only)"}`,
-			"collab",
-		);
 		this.#updateStatusSegment();
 		this.#scheduleStateBroadcast();
+	}
+
+	/**
+	 * Send guests a welcome, any questions they can answer, and the snapshot. Every welcome, a joining
+	 * guest's and a resync's alike, is built here, so a field or step a feature adds to one reaches both.
+	 * A guest that asked for a tail at hello gets the recent end of the active branch within its budget,
+	 * any other the full snapshot. Each snapshot is serialized once and shared
+	 * by every chunk train that sends it, and each train replaces any snapshot
+	 * still queued for its guest.
+	 *
+	 * The snapshot is serialized synchronously, at the welcome's place in the
+	 * queue. Regular frames leave in queue order and a snapshot chunk never goes
+	 * ahead of a regular frame queued before it, so the snapshot covers every frame queued
+	 * before the welcome and every frame queued after it is live traffic the
+	 * guest applies on top. Host rewrites of an entry in place cannot leak into it
+	 * later either, so the live entries are read without a defensive deep copy.
+	 * Chunk frames are assembled from these strings only as the transport drains.
+	 *
+	 * @param refused called for a guest whose batch the queue refused; by default it is shed and told to rejoin.
+	 * @param unserved called for a guest whose snapshot cannot be built or that cannot read it, with the reason;
+	 * by default it is told to leave.
+	 * @returns the state the welcomes carried and the guests whose batch the queue admitted.
+	 */
+	#welcome(
+		socket: CollabSocket,
+		guests: readonly (readonly [number, CollabPeer])[],
+		refused: (peerId: number) => void = peerId => this.#handlePeerOverload(peerId),
+		unserved: (peerId: number, message: string) => void = (peerId, message) => this.#refusePeer(peerId, message),
+	): { state: CollabSessionState; admitted: ReadonlySet<number> } {
+		const state = this.#buildState();
+		const agents = this.#snapshotAgents();
+		const leafId = wireAncestorId(this.#ctx.sessionManager.getLeafId(), id =>
+			this.#ctx.sessionManager.getEntry(id),
+		);
+		const snapshots = new Map<number | undefined | null, WelcomeSnapshot | null>();
+		const prepared = { remaining: 2 * MAX_COMPACTION_FRAGMENT_BYTES };
+		const trains: { peerId: number; peer: CollabPeer; snapshot: WelcomeSnapshot }[] = [];
+		let refusedAny = false;
+		const refuse = (peerId: number, message: string): void => {
+			unserved(peerId, message);
+			refusedAny = true;
+		};
+		for (const [peerId, peer] of guests) {
+			const key = peer.tailRequest ? peer.tailRequest.maxBytes : null;
+			let snapshot = snapshots.get(key);
+			if (snapshot === undefined) {
+				try {
+					snapshot = this.#welcomeSnapshot(peer.tailRequest, prepared);
+				} catch {
+					snapshot = null;
+				}
+				snapshots.set(key, snapshot);
+			}
+			if (!snapshot) {
+				refuse(peerId, "Could not resolve or serialize Snapcompact archive; join failed");
+				continue;
+			}
+			const refusal = this.#fragmentRefusal(peer, snapshot);
+			if (refusal) {
+				refuse(peerId, refusal);
+				continue;
+			}
+			snapshot.trains++;
+			trains.push({ peerId, peer, snapshot });
+		}
+		if (refusedAny) {
+			this.#updateStatusSegment();
+			this.#scheduleStateBroadcast();
+		}
+		const admitted = new Set<number>();
+		for (const { peerId, peer, snapshot } of trains) {
+			peer.tail = snapshot.history !== undefined;
+			const welcome = encodeFrame({
+				t: "welcome",
+				proto: COLLAB_PROTO,
+				header: snapshot.header,
+				state,
+				agents,
+				entryCount: snapshot.json.length,
+				readOnly: peer.canWrite ? undefined : true,
+				history: snapshot.history,
+				leafId,
+			});
+			const replayed = peer.canWrite
+				? [...this.#pendingUi.values()].filter(pending => !pending.responsePending)
+				: [];
+			const asks = replayed.map(pending => pending.frame);
+			// Trains sharing a snapshot are charged for it once, through `shared`.
+			const shared = snapshot.trains > 1;
+			let retainedBytes = Buffer.byteLength(welcome);
+			if (!shared) retainedBytes += snapshot.retainedBytes;
+			for (const ask of asks) retainedBytes += Buffer.byteLength(ask);
+			if (
+				socket.sendBatch(
+					this.#welcomeBatch(welcome, snapshot, asks, snapshot.trains === 1),
+					peerId,
+					retainedBytes,
+					true,
+					1 + asks.length,
+					shared ? snapshot : undefined,
+				)
+			) {
+				admitted.add(peerId);
+				this.#guestLeafId = leafId;
+				for (const pending of replayed) pending.recipients.add(peerId);
+			} else {
+				refused(peerId);
+			}
+		}
+		return { state, admitted };
+	}
+
+	/**
+	 * Welcome every joined guest again after the socket dropped its over-limit
+	 * backlog: each may have missed live frames, and a welcome replaces a guest's
+	 * replica whole. Overflows before the resync takes its snapshot share it.
+	 * Skipped while the relay is unreachable, since the reconnect recreates the
+	 * room and every guest joins again with its own hello.
+	 */
+	async #resyncPeers(): Promise<void> {
+		if (this.#resyncQueued) return;
+		this.#resyncQueued = true;
+		try {
+			// Let the caller finish queuing this turn's frames: the snapshot taken
+			// below already covers them, so they must reach guests ahead of the welcome.
+			await Promise.resolve();
+			while (!this.ending && this.#ctx.session.isSessionTransitioning) {
+				await this.#ctx.session.waitForSessionTransition();
+			}
+		} finally {
+			this.#resyncQueued = false;
+		}
+		const socket = this.#socket;
+		if (!socket?.isOpen || !this.#guestTrafficAllowed() || this.#peers.size === 0) return;
+		logger.warn("collab: resyncing guests after the send backlog was dropped", { peers: this.#peers.size });
+		this.#welcome(socket, Array.from(this.#peers));
+	}
+
+	/** The tail a guest asked for, or the full snapshot when it asked for none or the tail is unavailable. */
+	#welcomeSnapshot(tailRequest: TailRequest | null, prepared: { remaining: number }): WelcomeSnapshot {
+		const snapshot = this.#selectSnapshot(tailRequest, prepared);
+		const { json, bytes, fragments } = this.#serializeSnapshotEntries(snapshot.entries);
+		let retainedBytes = 0;
+		for (const size of bytes) retainedBytes += size;
+		return { header: snapshot.header, json, bytes, fragments, history: snapshot.history, retainedBytes, trains: 0 };
+	}
+
+	/**
+	 * The entries a welcome carries, Snapcompact archives inlined: the tail a guest asked for,
+	 * or the full snapshot when it asked for none or the tail is unavailable. `prepared` bounds
+	 * the archive bytes one batch of welcomes may materialize; it is charged what this takes.
+	 *
+	 * @throws when an archive cannot be resolved or exceeds the transfer limit.
+	 */
+	#selectSnapshot(
+		tailRequest: TailRequest | null,
+		prepared: { remaining: number } = { remaining: 2 * MAX_COMPACTION_FRAGMENT_BYTES },
+	): SnapshotSelection {
+		const budget = { remaining: Math.min(MAX_COMPACTION_FRAGMENT_BYTES, prepared.remaining) };
+		const granted = budget.remaining;
+		try {
+			const tail = tailRequest ? this.#selectTail(tailRequest.maxBytes, budget) : null;
+			if (tail) return tail;
+			const snapshot = this.#ctx.sessionManager.snapshotForReplication();
+			return {
+				header: snapshot.header,
+				entries: snapshot.entries.filter(isWireSessionEntry).map(entry =>
+					this.#materializeArchive(
+						linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id)),
+						budget,
+					),
+				),
+				history: undefined,
+			};
+		} finally {
+			prepared.remaining -= granted - budget.remaining;
+		}
+	}
+
+	/** A refusal of the guest's join for an archive it cannot take, if any. */
+	#fragmentRefusal(
+		peer: CollabPeer,
+		snapshot: { json: string[]; bytes: number[]; fragments: (string | undefined)[] },
+	) {
+		if (
+			snapshot.fragments.some(
+				(id, i) => id !== undefined && (snapshot.bytes[i] ?? 0) > MAX_COMPACTION_FRAGMENT_BYTES,
+			)
+		)
+			return COMPACTION_LIMIT_ERROR;
+		if (!peer.compactionFragments && snapshot.fragments.some(id => id !== undefined))
+			return COMPACTION_FRAGMENT_ERROR;
+		return undefined;
+	}
+
+	/** Say goodbye to every joined guest and forget them; each rejoins for a fresh snapshot. */
+	#refuseAllPeers(reason: string): void {
+		for (const peerId of this.#peers.keys()) this.#refusePeer(peerId, reason);
+		this.#updateStatusSegment();
+	}
+
+	#refusePeer(peerId: number, reason: string, error = false): void {
+		this.#peers.delete(peerId);
+		this.#dropAskRecipient(peerId);
+		this.#sendOrRetryNotice(peerId, error ? { t: "error", message: reason } : { t: "bye", reason });
+	}
+
+	/**
+	 * Send a live compaction entry whose Snapcompact archive does not fit one frame as
+	 * `compaction-fragment` frames. Guests that cannot reassemble them are refused with the
+	 * same message the fleet host gives; one that cannot take the backlog is shed and
+	 * rejoins, as for any other frame the queue refuses.
+	 *
+	 * @returns whether the entry was handled here; false leaves it to the ordinary frame path.
+	 */
+	#broadcastFragmentedCompaction(replicated: ReplicatedEntry): boolean {
+		if (replicated.type !== "compaction" || replicated.preserveData?.[SNAPCOMPACT_PRESERVE_KEY] == null) return false;
+		let json: string;
+		try {
+			json = JSON.stringify(replicated);
+		} catch {
+			this.#refuseAllPeers("Could not serialize Snapcompact archive; rejoin to resync");
+			return true;
+		}
+		const bytes = Buffer.byteLength(json, "utf8");
+		if (bytes <= MAX_REPLICATED_PAYLOAD_BYTES) return false;
+		const socket = this.#socket;
+		// Every peer's train reads the one string; the queue charges it once.
+		const shared = { retainedBytes: bytes };
+		for (const [peerId, peer] of this.#peers) {
+			if (!peer.compactionFragments || bytes > MAX_COMPACTION_FRAGMENT_BYTES) {
+				this.#refusePeer(
+					peerId,
+					bytes > MAX_COMPACTION_FRAGMENT_BYTES ? COMPACTION_LIMIT_ERROR : COMPACTION_FRAGMENT_ERROR,
+				);
+			} else if (
+				!socket?.sendBatch(compactionFragments(json, replicated.id, "live", bytes), peerId, 0, false, 1, shared)
+			) {
+				this.#handlePeerOverload(peerId);
+			}
+		}
+		this.#updateStatusSegment();
+		return true;
+	}
+
+	/**
+	 * `entry` with the frame blobs of its Snapcompact archive read back in: the session stores
+	 * large frames by reference, which mean nothing to a guest. The archive's JSON size is
+	 * counted against `budget` first, from the blobs' sizes, so an archive past the collab
+	 * transfer limit is refused before any blob is read. Returns `entry` itself when it
+	 * carries no archive; never changes it.
+	 *
+	 * @throws when the archive exceeds `budget`, is cyclic, or a frame blob is unavailable.
+	 */
+	#materializeArchive<E extends ReplicatedEntry>(
+		entry: E,
+		budget: { remaining: number } = { remaining: MAX_COMPACTION_FRAGMENT_BYTES },
+	): E {
+		if (entry.type !== "compaction" || !entry.preserveData) return entry;
+		const archive = entry.preserveData[SNAPCOMPACT_PRESERVE_KEY];
+		if (!isRecord(archive)) return entry;
+		let archiveBytes = 0;
+		const limit = Math.min(MAX_COMPACTION_FRAGMENT_BYTES, budget.remaining);
+		const blobs = new WeakMap<object, { bytes: number; read(): string }>();
+		const active = new Set<object>();
+		const charge = (bytes: number): void => {
+			archiveBytes += bytes;
+			if (archiveBytes > limit) throw new Error("Snapcompact archive exceeds collab transfer limit");
+		};
+		const countString = (text: string): void => {
+			for (let i = 0; i < text.length; i++) {
+				const code = text.charCodeAt(i);
+				if (code < 0x20) charge(code === 8 || code === 9 || code === 10 || code === 12 || code === 13 ? 2 : 6);
+				else if (code === 34 || code === 92) charge(2);
+				else if (code < 0x80) charge(1);
+				else if (code < 0x800) charge(2);
+				else if (
+					code >= 0xd800 &&
+					code <= 0xdbff &&
+					i + 1 < text.length &&
+					text.charCodeAt(i + 1) >= 0xdc00 &&
+					text.charCodeAt(i + 1) <= 0xdfff
+				) {
+					charge(4);
+					i++;
+				} else if (code >= 0xd800 && code <= 0xdfff) charge(6);
+				else charge(3);
+			}
+		};
+		const countArchive = (value: unknown, frame = false): void => {
+			if (typeof value === "string") {
+				countString(value);
+				return;
+			}
+			if (!value || typeof value !== "object") return;
+			if (active.has(value)) throw new Error("Cyclic Snapcompact archive");
+			active.add(value);
+			if (Array.isArray(value)) {
+				for (const item of value) countArchive(item, frame);
+			} else {
+				for (const key of Object.keys(value)) {
+					countString(key);
+					const child = (value as Record<string, unknown>)[key];
+					if (frame && key === "data" && typeof child === "string" && isBlobRef(child)) {
+						const lazy = this.#ctx.sessionManager.resolveFrameData(child);
+						if (!lazy) throw new Error("Snapcompact frame blob unavailable");
+						blobs.set(value, lazy);
+						charge(lazy.bytes);
+					} else {
+						countArchive(child, key === "frames");
+					}
+				}
+			}
+			active.delete(value);
+		};
+		countArchive(archive);
+		budget.remaining -= archiveBytes;
+		const materialize = (value: Record<string, unknown>): Record<string, unknown> => {
+			const frames = Array.isArray(value.frames)
+				? value.frames.map(frame => {
+						if (!isRecord(frame) || typeof frame.data !== "string") return frame;
+						if (!isBlobRef(frame.data)) return frame;
+						const lazy = blobs.get(frame);
+						const data = lazy?.read();
+						if (data === undefined || isBlobRef(data) || data.length > lazy!.bytes)
+							throw new Error("Snapcompact frame blob unavailable");
+						return { ...frame, data };
+					})
+				: value.frames;
+			const view = value.withoutThinking;
+			const withoutThinking =
+				isRecord(view) && isRecord(view.archive) ? { ...view, archive: materialize(view.archive) } : view;
+			return { ...value, frames, withoutThinking };
+		};
+		return { ...entry, preserveData: { ...entry.preserveData, [SNAPCOMPACT_PRESERVE_KEY]: materialize(archive) } };
+	}
+
+	/** `entry` as a full snapshot sends it: parent and active-leaf links name entries guests receive ({@link linkToWireAncestors}). */
+	#replicateEntry(entry: StoredSessionEntry & WireSessionEntry): ReplicatedEntry {
+		return linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id));
 	}
 
 	/**
@@ -1092,11 +1694,22 @@ export class CollabHost {
 	 *
 	 * When the snapshot exceeds {@link WELCOME_IMAGE_STRIP_THRESHOLD} — or holds
 	 * an entry that does not serialize as-is (a non-JSON leaf such as `BigInt`,
-	 * a throwing `toJSON`, nesting past the engine limit) — images are stripped
-	 * from private copies of the message entries first, so the chunker falls
+	 * a throwing `toJSON`, nesting past the engine limit) — images are replaced
+	 * with loadable placeholders in private copies first, so the chunker falls
 	 * back to clipping or placeholders only for what is still too large.
+	 *
+	 * A Snapcompact archive that does not fit one frame is not shrunk: its entry
+	 * stays whole, is marked in `fragments`, and ships as `compaction-fragment`
+	 * frames. Its size does not count toward the image-strip threshold, as it
+	 * never shares a chunk with the images that threshold protects.
+	 *
+	 * @throws when a Snapcompact entry cannot be serialized.
 	 */
-	#serializeSnapshotEntries(entries: ReplicatedEntry[]): { json: string[]; bytes: number[] } {
+	#serializeSnapshotEntries(entries: ReplicatedEntry[]): {
+		json: string[];
+		bytes: number[];
+		fragments: (string | undefined)[];
+	} {
 		const raw: (string | null)[] = [];
 		const bytes: number[] = [];
 		let total = 0;
@@ -1114,49 +1727,57 @@ export class CollabHost {
 			}
 			raw.push(json);
 			bytes.push(entryBytes);
-			total += entryBytes;
+			if (!isArchiveEntry(entry) || entryBytes <= MAX_REPLICATED_PAYLOAD_BYTES) total += entryBytes;
 		}
 		const stripImages = unserializable || total > WELCOME_IMAGE_STRIP_THRESHOLD;
 		let stripped = 0;
 		const json: string[] = [];
+		const fragments: (string | undefined)[] = [];
 		for (const [i, entry] of entries.entries()) {
 			let text = raw[i] ?? null;
 			let source = entry;
-			// `"image` covers every image carrier the stripper handles: `image`
-			// content blocks, `images` arrays, and file-mention `image` fields.
+			// `"image` covers image content blocks, `images` arrays, and
+			// file-mention `image` fields.
 			if (stripImages && entry.type === "message" && (text === null || text.includes('"image'))) {
 				// The JSON round-trip is exactly what a guest would receive; an entry
 				// that does not serialize goes through the depth-bounded walk instead.
 				const copy: ReplicatedEntry = text === null ? copyForReplication(entry) : JSON.parse(text);
-				const removed = copy.type === "message" ? stripImagesFromMessage(copy.message) : 0;
+				const removed = placeholdImagesForReplication(copy);
 				if (removed > 0) {
 					stripped += removed;
 					source = copy;
 					text = null;
 				}
 			}
-			if (text === null || (bytes[i] ?? 0) > MAX_REPLICATED_PAYLOAD_BYTES) {
+			const archive = isArchiveEntry(entry);
+			if (archive && text === null) throw new Error("Could not serialize Snapcompact archive");
+			const fragment = archive && text !== null && (bytes[i] ?? 0) > MAX_REPLICATED_PAYLOAD_BYTES;
+			if (!fragment && (text === null || (bytes[i] ?? 0) > MAX_REPLICATED_PAYLOAD_BYTES)) {
 				// Never throws, and always returns a bounded payload: a throw here
 				// would end the train without its `final: true` terminator, and the
 				// guest would time out its join while the host lists it as joined.
 				text = serializeReplicatedEntry(source).json;
 				bytes[i] = Buffer.byteLength(text, "utf8");
 			}
+			if (text === null) throw new Error("Could not serialize snapshot entry");
 			json.push(text);
+			fragments.push(fragment ? entry.id : undefined);
 		}
-		if (stripImages) logger.info("collab welcome exceeded size threshold; stripped images", { stripped });
-		return { json, bytes };
+		if (stripImages)
+			logger.info("collab welcome exceeded size threshold; replaced images with placeholders", { stripped });
+		return { json, bytes, fragments };
 	}
 
-	/** The welcome, its snapshot chunks, then the replayed asks, as one lazily drained batch. */
+	/** The welcome and replayed asks precede the lazily drained snapshot chunks. */
 	*#welcomeBatch(
 		welcome: EncodedFrame,
-		entries: { json: string[]; bytes: number[] },
+		entries: { json: string[]; bytes: number[]; fragments: (string | undefined)[] },
 		asks: readonly EncodedFrame[],
-	): Generator<EncodedFrame> {
+		release = false,
+	): Generator<EncodedFrame | CollabFrame> {
 		yield welcome;
-		yield* this.#snapshotChunks(entries.json, entries.bytes);
 		yield* asks;
+		yield* this.#snapshotChunks(entries.json, entries.bytes, entries.fragments, release);
 	}
 
 	/**
@@ -1164,26 +1785,343 @@ export class CollabHost {
 	 * Every batch carries at least one entry, and the last batch is tagged
 	 * `final: true` so the guest can finalize the replica. An empty snapshot
 	 * still emits one `final` chunk so the guest never blocks on a missing
-	 * terminator. Each batch's strings are released once its frame is built.
+	 * terminator. With `release`, each batch's strings are released once its
+	 * frame is built. An entry in `fragments` goes out as ordered
+	 * `compaction-fragment` frames in its place between chunks; a snapshot that
+	 * ends on one closes with an empty `final` chunk.
 	 */
-	*#snapshotChunks(entries: string[], bytes: number[]): Generator<EncodedFrame> {
+	*#snapshotChunks(
+		entries: string[],
+		bytes: number[],
+		fragments: (string | undefined)[],
+		release: boolean,
+	): Generator<EncodedFrame | CollabFrame> {
 		if (entries.length === 0) {
 			yield encodeSnapshotChunk([], true);
 			return;
 		}
 		let i = 0;
 		while (i < entries.length) {
+			const fragmentId = fragments[i];
+			if (fragmentId !== undefined) {
+				yield* compactionFragments(entries[i]!, fragmentId, "snapshot", bytes[i]!);
+				if (release) entries[i] = "";
+				i++;
+				if (i === entries.length) yield encodeSnapshotChunk([], true);
+				continue;
+			}
 			const start = i;
 			let batchBytes = 0;
 			while (i < entries.length) {
+				if (fragments[i] !== undefined) break;
 				const entryBytes = bytes[i] ?? 0;
 				if (i > start && batchBytes + entryBytes > SNAPSHOT_CHUNK_BYTES) break;
 				batchBytes += entryBytes;
 				i++;
 			}
 			const batch = entries.slice(start, i);
-			entries.fill("", start, i);
+			if (release) entries.fill("", start, i);
 			yield encodeSnapshotChunk(batch, i >= entries.length);
+		}
+	}
+	/**
+	 * The size a window entry will have on the wire. A Snapcompact archive is measured as the
+	 * JSON `materialize` will produce, frame blobs at their stored size, without reading them;
+	 * the shrinker would answer with its placeholder, and a window would take every archive for free.
+	 */
+	#measureWindowEntry(entry: ReplicatedEntry): number {
+		if (!isArchiveEntry(entry)) return Buffer.byteLength(serializeReplicatedEntry(entry).json, "utf8");
+		const stringBytes = (text: string): number => {
+			let bytes = 2;
+			for (let i = 0; i < text.length; i++) {
+				const code = text.charCodeAt(i);
+				if (code < 0x20) bytes += code === 8 || code === 9 || code === 10 || code === 12 || code === 13 ? 2 : 6;
+				else if (code === 34 || code === 92) bytes += 2;
+				else if (code < 0x80) bytes++;
+				else if (code < 0x800) bytes += 2;
+				else if (
+					code >= 0xd800 &&
+					code <= 0xdbff &&
+					i + 1 < text.length &&
+					text.charCodeAt(i + 1) >= 0xdc00 &&
+					text.charCodeAt(i + 1) <= 0xdfff
+				) {
+					bytes += 4;
+					i++;
+				} else if (code >= 0xd800 && code <= 0xdfff) bytes += 6;
+				else bytes += 3;
+			}
+			return bytes;
+		};
+		const active = new Set<object>();
+		const measure = (value: unknown, frames = false): number => {
+			if (value === null) return 4;
+			if (typeof value === "string") return stringBytes(value);
+			if (typeof value === "boolean") return value ? 4 : 5;
+			if (typeof value === "number") return Number.isFinite(value) ? String(value).length : 4;
+			if (typeof value !== "object") return Infinity;
+			if (active.has(value)) return Infinity;
+			active.add(value);
+			let bytes = 2;
+			if (Array.isArray(value)) {
+				for (let i = 0; i < value.length; i++) {
+					if (i) bytes++;
+					const item = value[i];
+					bytes +=
+						item === undefined || typeof item === "function" || typeof item === "symbol"
+							? 4
+							: measure(item, frames);
+				}
+			} else {
+				let first = true;
+				for (const [key, child] of Object.entries(value)) {
+					if (child === undefined || typeof child === "function" || typeof child === "symbol") continue;
+					if (!first) bytes++;
+					first = false;
+					bytes += stringBytes(key) + 1;
+					if (frames && key === "data" && typeof child === "string" && isBlobRef(child)) {
+						const lazy = this.#ctx.sessionManager.resolveFrameData(child);
+						bytes += lazy ? lazy.bytes + 2 : Infinity;
+					} else bytes += measure(child, key === "frames");
+				}
+			}
+			active.delete(value);
+			return bytes;
+		};
+		return measure(entry);
+	}
+	/**
+	 * The recent end of the active branch within the guest's budget. A `null`
+	 * result falls back to the full snapshot.
+	 *
+	 * @throws when a Snapcompact archive in the window cannot be resolved or exceeds `budget`.
+	 */
+	#selectTail(
+		maxBytes: number | undefined,
+		budget: { remaining: number },
+	): { header: SessionHeader; entries: ReplicatedEntry[]; history: HistoryWindow } | null {
+		const header = this.#ctx.sessionManager.getHeader();
+		if (!header) return null;
+		const path = this.#ctx.sessionManager.getBranch().filter(isWireSessionEntry);
+		const start = selectTurnWindow(path, path.length, maxBytes, entry => this.#measureWindowEntry(entry));
+		return {
+			header: copyForReplication(header),
+			entries: path
+				.slice(start)
+				.map(entry => this.#materializeArchive(this.#replicateEntry(copyForReplication(entry)), budget)),
+			history: { v: 1, startId: path[start]?.id ?? null, hasEarlier: start > 0 },
+		};
+	}
+
+	*#entryChunks(
+		entries: { json: string[]; bytes: number[]; fragments: (string | undefined)[] },
+		frame: (batch: string[], final: boolean) => EncodedFrame,
+		fragment: (json: string, entryId: string, bytes: number) => Generator<CollabFrame>,
+	): Generator<EncodedFrame | CollabFrame> {
+		if (entries.json.length === 0) {
+			yield frame([], true);
+			return;
+		}
+		let i = 0;
+		while (i < entries.json.length) {
+			const fragmentId = entries.fragments[i];
+			if (fragmentId !== undefined) {
+				yield* fragment(entries.json[i]!, fragmentId, entries.bytes[i]!);
+				entries.json[i] = "";
+				i++;
+				if (i === entries.json.length) yield frame([], true);
+				continue;
+			}
+			const start = i;
+			let batchBytes = 0;
+			while (i < entries.json.length) {
+				if (entries.fragments[i] !== undefined) break;
+				const entryBytes = entries.bytes[i] ?? 0;
+				if (i > start && batchBytes + entryBytes > SNAPSHOT_CHUNK_BYTES) break;
+				batchBytes += entryBytes;
+				i++;
+			}
+			const batch = entries.json.slice(start, i);
+			entries.json.fill("", start, i);
+			yield frame(batch, i >= entries.json.length);
+		}
+	}
+
+	#handleFetchHistory(reqId: number, before: string, maxBytes: number | undefined, fromPeer: number): void {
+		if (typeof reqId !== "number") {
+			logger.debug("collab host ignoring fetch-history without a reqId", { fromPeer });
+			return;
+		}
+		const fail = (error: string) => this.#send({ t: "history", reqId, entries: [], final: true, error }, fromPeer);
+		const peer = this.#peers.get(fromPeer);
+		const budget = parseBudget(maxBytes);
+		const socket = this.#socket;
+		if (!peer || !socket) return fail("join before fetching history");
+		if (!peer.tail) return fail("history is only available after a tail join");
+		if (typeof before !== "string" || budget === null) return fail("malformed fetch-history");
+		if (peer.paging) return fail("busy");
+		const path = this.#ctx.sessionManager.getBranch().filter(isWireSessionEntry);
+		const end = path.findIndex(entry => entry.id === before);
+		if (end < 0) return fail("stale");
+		let start: number;
+		let serialized: { json: string[]; bytes: number[]; fragments: (string | undefined)[] };
+		try {
+			start = selectTurnWindow(path, end, budget, entry => this.#measureWindowEntry(entry));
+			const archives = { remaining: MAX_COMPACTION_FRAGMENT_BYTES };
+			serialized = this.#serializeSnapshotEntries(
+				path
+					.slice(start, end)
+					.map(entry => this.#materializeArchive(this.#replicateEntry(copyForReplication(entry)), archives)),
+			);
+		} catch {
+			return fail("Could not resolve or serialize Snapcompact archive");
+		}
+		const refusal = this.#fragmentRefusal(
+			{ ...peer, compactionFragments: peer.historyCompactionFragments },
+			serialized,
+		);
+		if (refusal) return fail(refusal);
+		const retainedBytes = serialized.bytes.reduce((sum, size) => sum + size, 0);
+		const startId = start < end ? (path[start]?.id ?? null) : null;
+		const hasEarlier = start > 0;
+		peer.paging = true;
+		if (
+			!socket.sendBatch(
+				this.#historyFrames(reqId, serialized, startId, hasEarlier, peer),
+				fromPeer,
+				retainedBytes,
+				false,
+			)
+		) {
+			peer.paging = false;
+			fail("busy");
+		}
+	}
+
+	*#historyFrames(
+		reqId: number,
+		entries: { json: string[]; bytes: number[]; fragments: (string | undefined)[] },
+		startId: string | null,
+		hasEarlier: boolean,
+		peer: { paging: boolean },
+	): Generator<EncodedFrame | CollabFrame> {
+		try {
+			yield* this.#entryChunks(
+				entries,
+				(batch, final) => encodeHistoryChunk(reqId, batch, final, startId, hasEarlier),
+				(json, id, bytes) => compactionFragments(json, id, "history", bytes, reqId),
+			);
+		} finally {
+			// Also runs when the socket discards the batch mid-train. A batch
+			// discarded before it started never gets here, but that only happens
+			// when the peer's record is replaced (re-hello) or dropped (left).
+			peer.paging = false;
+		}
+	}
+
+	/**
+	 * A slice of the original value behind a `collabElided` placeholder. The
+	 * guest echoes the hash it was given; a value that has changed since
+	 * (pruning, compaction rewrites, a discarded entry) answers `stale`.
+	 * Only entry types the snapshot itself sends are served, so a view-link
+	 * guest can't read anything a full join wouldn't have shown it.
+	 *
+	 * A transfer's first slice checks the live value; later slices are cut
+	 * from the JSON that check hashed, so a value changing mid-transfer still
+	 * reassembles to exactly what the guest's hash names.
+	 */
+	#handleFetchValue(
+		reqId: number,
+		entryId: string,
+		path: (string | number)[],
+		hash: string,
+		offset: number,
+		fromPeer: number,
+	): void {
+		if (typeof reqId !== "number") {
+			logger.debug("collab host ignoring fetch-value without a reqId", { fromPeer });
+			return;
+		}
+		const fail = (error: string) =>
+			this.#send({ t: "value", reqId, offset: 0, data: "", total: 0, final: true, error }, fromPeer);
+		const peer = this.#peers.get(fromPeer);
+		const socket = this.#socket;
+		if (!peer || !socket) return fail("join before fetching values");
+		if (
+			typeof entryId !== "string" ||
+			!Array.isArray(path) ||
+			!path.every(key => typeof key === "string" || (Number.isInteger(key) && key >= 0)) ||
+			typeof hash !== "string" ||
+			!Number.isInteger(offset) ||
+			offset < 0
+		) {
+			return fail("malformed fetch-value");
+		}
+		if (peer.fetches >= MAX_PENDING_FETCHES_PER_PEER) return fail("busy");
+		const key = `${entryId}\0${JSON.stringify(path)}`;
+		let transfer = offset > 0 ? peer.values.get(key) : undefined;
+		if (transfer?.hash !== hash) {
+			const json = this.#servableValueJson(entryId, path);
+			if (json === undefined || collabValueHash(json) !== hash) {
+				peer.values.delete(key);
+				return fail("stale");
+			}
+			transfer = { hash, json };
+		}
+		const { json } = transfer;
+		if (offset > json.length) return fail("malformed fetch-value");
+		const end = valueSliceEnd(json, offset, MAX_REPLICATED_PAYLOAD_BYTES - VALUE_FRAME_ENVELOPE_BYTES);
+		const final = end >= json.length;
+		// Re-inserted last so the map stays oldest-first; a finished transfer is released.
+		peer.values.delete(key);
+		if (!final) {
+			peer.values.set(key, transfer);
+			for (const oldest of peer.values.keys()) {
+				if (peer.values.size <= MAX_VALUE_TRANSFERS_PER_PEER) break;
+				peer.values.delete(oldest);
+			}
+		}
+		const frame = encodeFrame({
+			t: "value",
+			reqId,
+			offset,
+			data: json.slice(offset, end),
+			total: json.length,
+			final,
+		});
+		peer.fetches++;
+		if (!socket.sendBatch(this.#oneFrame(frame, peer), fromPeer, Buffer.byteLength(frame), false)) {
+			peer.fetches--;
+			peer.values.delete(key);
+			fail("busy");
+		}
+	}
+
+	/**
+	 * JSON of the value at `path` in entry `entryId`, or `undefined` when the
+	 * entry is gone, is a type guests never receive, or has nothing at `path`.
+	 */
+	#servableValueJson(entryId: string, path: (string | number)[]): string | undefined {
+		const entry = this.#ctx.sessionManager.getEntry(entryId);
+		if (!entry || !isWireSessionEntry(entry)) return undefined;
+		let value: unknown = entry;
+		for (const key of path) {
+			if (typeof value !== "object" || value === null || !Object.hasOwn(value, key)) return undefined;
+			value = (value as Record<string | number, unknown>)[key];
+		}
+		try {
+			return JSON.stringify(value);
+		} catch {
+			return undefined;
+		}
+	}
+
+	/** Hold one of the peer's fetch slots until its frame is sent. */
+	*#oneFrame(frame: EncodedFrame, peer: { fetches: number }): Generator<EncodedFrame> {
+		try {
+			yield frame;
+		} finally {
+			peer.fetches--;
 		}
 	}
 
@@ -1369,6 +2307,7 @@ export class CollabHost {
 	#handleRoomRecreated(): void {
 		if (this.#stopped) return;
 		this.#unnotified.clear();
+		this.#queuedTerminalNotices.clear();
 		if (this.#peers.size === 0 && this.#pendingUi.size === 0) return;
 		// Identities first: settle() fans `ui-request-end` out over #peers, and those
 		// ids belong to the room that just went away.
@@ -1388,6 +2327,8 @@ export class CollabHost {
 
 	/** Identity and UI only: the socket already retired the peer and dropped its backlog. */
 	#handlePeerLeft(peer: number): void {
+		this.#unnotified.delete(peer);
+		this.#queuedTerminalNotices.delete(peer);
 		const name = this.#peers.get(peer)?.name;
 		this.#peers.delete(peer);
 		this.#dropAskRecipient(peer);
@@ -1401,13 +2342,20 @@ export class CollabHost {
 	/** The socket discarded this peer's backlog to keep the room alive; drop it and tell it to rejoin. */
 	#handlePeerOverload(peer: number): void {
 		if (this.#stopped) return;
+		const owed = this.#unnotified.get(peer);
+		// A refused welcome's notice already answers the peer, and a terminal one must not become a resync request.
+		if (owed && (owed.t === "bye" || !owed.resync)) {
+			if (owed.t === "bye") {
+				// The queue just discarded the goodbye along with the rest of the peer's backlog.
+				this.#queuedTerminalNotices.delete(peer);
+				this.#sendOrRetryNotice(peer, owed);
+			}
+			return;
+		}
 		const name = this.#peers.get(peer)?.name;
 		this.#peers.delete(peer);
 		this.#dropAskRecipient(peer);
-		if (!this.#sendResync(peer)) {
-			this.#unnotified.add(peer);
-			this.#scheduleResyncRetry();
-		}
+		this.#sendOrRetryNotice(peer, { t: "error", message: RESYNC_MESSAGE, resync: true });
 		if (name) {
 			this.#ctx.session.emitNotice(
 				"warning",
@@ -1419,11 +2367,30 @@ export class CollabHost {
 		this.#scheduleStateBroadcast();
 	}
 
-	/** @returns whether the queue admitted the notice. */
+	/** @returns whether the queue admitted the resync request. */
 	#sendResync(peer: number): boolean {
-		const frame: CollabFrame = { t: "error", message: RESYNC_MESSAGE, resync: true };
+		return this.#sendNotice(peer, { t: "error", message: RESYNC_MESSAGE, resync: true });
+	}
+
+	/** @returns whether the queue admitted the notice. */
+	#sendNotice(peer: number, frame: HostNotice): boolean {
 		if (this.#sendSuppressed(frame)) return false;
 		return this.#socket?.send(frame, peer) ?? false;
+	}
+
+	/**
+	 * Tell a peer the host no longer lists it, and keep telling it until the queue admits the notice. A
+	 * `bye` stays recorded after it is queued, so the peer's later frames repeat it instead of earning a resync.
+	 */
+	#sendOrRetryNotice(peer: number, frame: HostNotice): void {
+		if (frame.t === "bye") this.#unnotified.set(peer, frame);
+		if (this.#sendNotice(peer, frame)) {
+			if (frame.t === "bye") this.#queuedTerminalNotices.add(peer);
+			else this.#unnotified.delete(peer);
+		} else {
+			this.#unnotified.set(peer, frame);
+			this.#scheduleResyncRetry();
+		}
 	}
 
 	/**
@@ -1432,13 +2399,16 @@ export class CollabHost {
 	 * leaves, or it says hello again.
 	 */
 	#scheduleResyncRetry(): void {
-		if (this.#resyncRetry || this.#unnotified.size === 0) return;
+		if (this.#resyncRetry || ![...this.#unnotified.keys()].some(peer => !this.#queuedTerminalNotices.has(peer))) return;
 		this.#resyncRetry = setTimeout(() => {
 			this.#resyncRetry = null;
 			if (this.#stopped) return;
-			for (const peer of this.#unnotified) {
-				if (!this.#socket?.isServing(peer) || this.#peers.has(peer) || this.#sendResync(peer)) {
+			for (const [peer, frame] of this.#unnotified) {
+				if (!this.#socket?.isServing(peer) || this.#peers.has(peer)) {
 					this.#unnotified.delete(peer);
+					this.#queuedTerminalNotices.delete(peer);
+				} else if (!this.#queuedTerminalNotices.has(peer)) {
+					this.#sendOrRetryNotice(peer, frame);
 				}
 			}
 			this.#scheduleResyncRetry();

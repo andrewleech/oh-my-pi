@@ -2,6 +2,38 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Collab hosts speak protocol version 4 and reject older guests: they send live frames between a joining guest's snapshot chunks, which a version 3 guest would drop. Version 4 guests say hello again as version 3 when an older host refuses the join.
+
+### Added
+
+- Added compaction fragments to collab: a Snapcompact archive too large for one frame now crosses to guests whole, as ordered fragments in snapshots, history pages and live entries, and hosts refuse a guest that cannot read them with a clear message instead of sending a truncated archive; the terminal guest advertises and reassembles them, so it can join sessions that hold a large archive
+- Added tail-first collab joins: guests that ask receive only the latest turns, then fetch earlier history and trimmed content on demand ([#9469](https://github.com/can1357/oh-my-pi/issues/9469), [#9328](https://github.com/can1357/oh-my-pi/issues/9328), [#11859](https://github.com/can1357/oh-my-pi/issues/11859), [#13389](https://github.com/can1357/oh-my-pi/pull/13389) by [@andrewleech](https://github.com/andrewleech))
+
+### Changed
+
+- Collab guests now get an `[image <type>, <size> not sent]` placeholder, loadable on demand, where an oversized snapshot or entry drops an image; previously the image was removed or its data clipped ([#13389](https://github.com/can1357/oh-my-pi/pull/13389) by [@andrewleech](https://github.com/andrewleech))
+
+### Fixed
+
+- Collab guests stay on the host's active branch: the host sends its leaf with the snapshot and on every branch change, and guests rebuild their transcript and model context to match
+- Fixed tail-first Collab snapshots and history pages losing earlier transcript entries when a non-replicated record separates visible entries; they now link entries to the nearest replicated ancestor exactly as a full snapshot does, including at a `/clear` boundary and in `activeLeafId`.
+- Collab guests stay current while another guest's snapshot loads: live frames go out ahead of the snapshot's chunks (a snapshot still gets its share of the uplink while the session streams), and a joining guest holds them until its snapshot is complete, then applies them on top of it. A goodbye ends the session as soon as it arrives, and transcript replies no longer wait for a snapshot.
+- A Collab host whose send backlog outgrows its limit no longer ends the room: it drops the backlog and welcomes every joined guest again, serializing one snapshot for all of them and charging its memory once. A guest is shed only when that frees room; a backlog made of broadcasts alone resyncs everyone instead.
+- A queued `message_update` is replaced by the next update of its message, on the host and on a guest still loading its snapshot, and the replaced update's streamed text or thinking delta is joined into the newer one so no word is lost.
+- A guest's new welcome replaces only the snapshot still queued for it, so refused prompts and transcript or history replies queued for that guest survive a resync, and a welcome and its replayed host questions precede later frames, including a question's end.
+- A Collab guest that runs out of automatic rejoins before its replica finished loading returns to its local session instead of sitting on a half-loaded replica.
+- A Collab terminal guest rejects a snapshot that holds more or fewer entries than its welcome promised, instead of loading a partial replica.
+- A Collab terminal guest saves an unsaved local session to disk before its replica replaces it, so leaving the room returns to that session.
+- A Collab terminal guest counts the host questions replayed behind a welcome as snapshot progress, so a slow uplink delivering them no longer times the join out, and shows a host error at once instead of after the snapshot a resync is still loading.
+- A Collab terminal guest ignores frames of a connection that closed and of a hello it has since replaced, and no longer finishes joining on a replica that was dropped meanwhile. A goodbye still ends the session when it was queued behind a reconnecting close.
+- A Collab terminal guest returns to its local session when the host rejects its hello after a reconnect, and loads a fresh snapshot when applying a live entry or event fails, instead of continuing on a replica that no longer matches the host.
+- A Collab host now tells a guest whose welcome the send queue refused (an error for a first join, a goodbye for a repeated hello) and repeats the notice until the queue admits it, where the guest used to wait out its welcome timeout.
+- A Collab guest resynced after the host dropped its backlog now receives exactly the welcome a joining guest does: the host builds both in one place, so nothing a join provides is lost on a resync.
+- A queued `message_update` whose delta carries no text, such as a tool call's arguments, is replaced by the next update of its message instead of piling up behind a stalled uplink.
+- A Collab terminal guest asks the host for a fresh snapshot, instead of joining on one, when the parent links of the host's active branch in it are broken or loop.
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed

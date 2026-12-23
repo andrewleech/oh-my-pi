@@ -34,6 +34,24 @@ describe("SessionManager append and tree traversal", () => {
 		expect(session.getEntry(id2)).toMatchObject({ type: "message", message: { content: [{ text: "second" }] } });
 	});
 
+	it("reports every leaf move to the collab tap, and none for an off-branch append", () => {
+		const session = SessionManager.inMemory();
+		let leafChanges = 0;
+		session.onLeafChanged = () => leafChanges++;
+
+		const id1 = session.appendMessage(userMsg("1"));
+		session.appendMessage(assistantMsg("2"));
+		session.appendThinkingLevelChange("high");
+		expect(leafChanges).toBe(3);
+
+		session.branch(id1);
+		expect(leafChanges).toBe(4);
+		session.appendMessageToBranch(userMsg("inactive"), null);
+		expect(leafChanges).toBe(4);
+		session.resetLeaf();
+		expect(leafChanges).toBe(5);
+	});
+
 	it("appendCompaction integrates into tree", () => {
 		const session = SessionManager.inMemory();
 		const [id1, id2] = appendAlternating(session, "1", "2");
