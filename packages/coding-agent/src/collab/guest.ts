@@ -252,8 +252,12 @@ export class CollabGuestLink {
 	#snapshotProgressTimer: Timer | null = null;
 	/** Set in {@link join}: fails the first join, or rejoins once joined. */
 	#onSnapshotTimeout: (() => void) | null = null;
-	/** Set in {@link join}: re-introduces this guest within the auto-rejoin budget, for a host leaf the replica cannot hold. */
-	#rejoin: ((message: string) => void) | null = null;
+	/** Say hello again from outside the frame handler; set while {@link join} runs. */
+	#requestRejoin: ((message: string) => void) | null = null;
+	/** Bumped when a connection closes: work begun on an earlier connection must not touch the replica. */
+	#connectionGeneration = 0;
+	/** Bumped by every hello: frames and snapshot work of an earlier sync no longer describe the replica. */
+	#syncGeneration = 0;
 	/** Frames at the start of a welcome (replayed host questions) that still count as snapshot progress. */
 	#snapshotPrefixRemaining = 0;
 	/** base64url write token from a full link; absent when joined via a view link. */
@@ -368,6 +372,7 @@ export class CollabGuestLink {
 
 		const firstWelcome = Promise.withResolvers<void>();
 		let joined = false;
+		let connectionOpen = false;
 		this.#joinReject = err => firstWelcome.reject(err);
 
 		const finishJoin = (): void => {
@@ -386,6 +391,7 @@ export class CollabGuestLink {
 			});
 		};
 		const introduce = (): void => {
+			this.#syncGeneration++;
 			this.#welcomed = false;
 			this.#pendingSnapshot = null;
 			this.#clearSnapshotProgressTimer();
@@ -413,7 +419,7 @@ export class CollabGuestLink {
 			this.#clearUiRequests();
 			introduce();
 		};
-		this.#rejoin = rejoin;
+		this.#requestRejoin = rejoin;
 		this.#onSnapshotTimeout = () => {
 			const message = "timed out waiting for the host's session snapshot";
 			if (joined) rejoin(message);
@@ -426,6 +432,7 @@ export class CollabGuestLink {
 		};
 		socket.onOpen = () => {
 			if (this.#left) return;
+			connectionOpen = true;
 			helloProto = COLLAB_PROTO;
 			introduce();
 		};
@@ -433,18 +440,31 @@ export class CollabGuestLink {
 			// A transcript reply changes nothing in the replica, so it need not wait
 			// for the snapshot to load or its replica to activate.
 			if (frame.t === "transcript") {
-				if (!this.#left) this.#applyFrame(frame);
+				if (!this.#left && connectionOpen) this.#applyFrame(frame);
 				return;
 			}
+			const connection = this.#connectionGeneration;
+			const sync = this.#syncGeneration;
 			this.#applyChain = this.#applyChain
 				.then(async () => {
 					if (this.#left) return;
+					// The host's goodbye can arrive ahead of the snapshot's chunks, and it ends the session
+					// whatever the snapshot's state. One queued behind a connection that has just closed still
+					// counts; one from a connection since replaced does not.
+					if (frame.t === "bye") {
+						const closed = !connectionOpen && connection + 1 === this.#connectionGeneration;
+						if (connection === this.#connectionGeneration || closed) this.#applyFrame(frame);
+						return;
+					}
+					// A frame of a closed connection, or one answering an earlier hello, describes a replica
+					// this guest has already replaced.
+					if (this.#isStale(connection, sync)) return;
 					if (frame.t === "welcome") {
 						this.#clearWelcomeTimer();
 						this.#beginWelcome(frame, joined);
 						if (frame.entryCount === 0) {
 							await this.#finalizeSnapshot();
-							finishJoin();
+							if (this.#welcomed) finishJoin();
 						}
 						return;
 					}
@@ -452,7 +472,7 @@ export class CollabGuestLink {
 						const ready = this.#accumulateSnapshotChunk(frame);
 						if (ready) {
 							await this.#finalizeSnapshot();
-							finishJoin();
+							if (this.#welcomed) finishJoin();
 						}
 						return;
 					}
@@ -479,14 +499,11 @@ export class CollabGuestLink {
 							sendHello();
 							return;
 						}
-						if (joined) this.#ctx.showError(`Collab host: ${frame.message}`);
-						else firstWelcome.reject(new Error(frame.message));
-						return;
-					}
-					// The host's goodbye can arrive ahead of the snapshot's chunks, and
-					// it ends the session whatever the snapshot's state.
-					if (frame.t === "bye") {
-						this.#applyFrame(frame);
+						if (joined) {
+							// A host that refuses the hello of a joined guest has no replica to offer it any more.
+							this.#ctx.showError(`Collab host: ${frame.message}`);
+							this.#restoreAfterDisconnect();
+						} else firstWelcome.reject(new Error(frame.message));
 						return;
 					}
 					// The host sends live traffic alongside the chunks, and all of it
@@ -519,21 +536,32 @@ export class CollabGuestLink {
 						live.push(held);
 						return;
 					}
-					if (!this.#welcomed || this.#left) return;
+					if (!this.#welcomed) return;
 					const result = this.#applyFrame(frame);
 					if (result) await result;
 				})
 				.catch(err => {
+					if (this.#isStale(connection, sync)) return;
 					logger.warn("collab guest frame apply failed", { type: frame.t, error: String(err) });
-					if (frame.t === "welcome" || frame.t === "snapshot-chunk") {
-						if (!joined) firstWelcome.reject(toError(err));
-						else this.#restoreAfterDisconnect();
-					} else if (frame.t === "leaf") {
-						this.#rejoin?.("its active branch is not in the replica");
+					if (!joined) {
+						firstWelcome.reject(toError(err));
+						return;
+					}
+					this.#ctx.showError(`Collab replication failed: ${String(err)}`);
+					if (frame.t === "welcome" || frame.t === "snapshot-chunk" || !this.#welcomed) {
+						// The replica never loaded, so there is nothing to keep.
+						this.#restoreAfterDisconnect();
+					} else {
+						// A replica that missed or mangled a frame no longer matches the host's; load it again.
+						rejoin(frame.t === "leaf" ? "its active branch is not in the replica" : "replication failed");
 					}
 				});
 		};
 		socket.onClose = (reason, willReconnect) => {
+			connectionOpen = false;
+			this.#connectionGeneration++;
+			this.#welcomed = false;
+			this.#pendingSnapshot = null;
 			this.#clearWelcomeTimer();
 			this.#clearSnapshotProgressTimer();
 			this.#flushPendingTranscripts();
@@ -669,9 +697,11 @@ export class CollabGuestLink {
 			logger.warn("collab guest snapshot leaf was not held; requesting a fresh snapshot", {
 				leafId: pending.leafId,
 			});
-			this.#rejoin?.("its active branch is not in the snapshot");
+			this.#requestRejoin?.("its active branch is not in the snapshot");
 			return;
 		}
+		const connection = this.#connectionGeneration;
+		const sync = this.#syncGeneration;
 		const replicaPath = path.join(getConfigRootDir(), "collab", `${this.#roomId}-${this.#replicaId}.jsonl`);
 		// A child of the host's session, as a sibling move is.
 		const header = {
@@ -694,12 +724,12 @@ export class CollabGuestLink {
 			await fs.unlink(tempPath).catch(() => {});
 			throw err;
 		}
-		if (this.#left) return;
+		if (this.#isStale(connection, sync)) return;
 		if (!this.#replicaActivated && this.#returnSessionFile) {
 			// The local session becomes the return point only once it is on disk; an unwritten one would be lost.
 			await this.#ctx.sessionManager.ensureOnDisk();
 			this.#returnSessionFile = this.#ctx.sessionManager.getSessionFile() ?? null;
-			if (this.#left) return;
+			if (this.#isStale(connection, sync)) return;
 		}
 
 		// Resume through AgentSession without adopting the host's cwd. The replica
@@ -712,7 +742,7 @@ export class CollabGuestLink {
 		if (pending.leafId === null) this.#ctx.sessionManager.resetLeaf();
 		else if (pending.leafId && this.#ctx.sessionManager.getEntry(pending.leafId))
 			this.#ctx.sessionManager.branch(pending.leafId);
-		if (this.#left) return;
+		if (this.#isStale(connection, sync)) return;
 		this.#ctx.eventController.resetTranscriptAnchors();
 		this.#clearAgentMirror();
 		this.state = pending.state;
@@ -731,9 +761,9 @@ export class CollabGuestLink {
 			isCompacting: pending.state.isCompacting ?? false,
 			isRetrying: pending.state.isRetrying ?? false,
 		});
-		if (this.#left) return;
+		if (this.#isStale(connection, sync)) return;
 		await this.#ctx.reloadTodos();
-		if (this.#left) return;
+		if (this.#isStale(connection, sync)) return;
 		this.#updateStatusSegment();
 		this.#readOnly = pending.readOnly;
 		this.#canRewind = pending.canRewind;
@@ -744,11 +774,14 @@ export class CollabGuestLink {
 		);
 		for (const frame of pending.live) {
 			// A replayed frame can start a fresh hello; remaining frames belong to the old snapshot.
-			if (this.#left || !this.#welcomed) return;
+			if (this.#isStale(connection, sync) || !this.#welcomed) return;
 			try {
 				this.#applyFrame(frame);
 			} catch (err) {
 				logger.warn("collab guest frame apply failed", { type: frame.t, error: String(err) });
+				this.#ctx.showError(`Collab replication failed: ${String(err)}`);
+				this.#requestRejoin?.("replication failed");
+				return;
 			}
 		}
 	}
@@ -769,6 +802,11 @@ export class CollabGuestLink {
 			throw err;
 		}
 		reconcileGuestSnapshotHostState(this.#ctx, this.state?.isStreaming ?? false, activity);
+	}
+
+	/** Whether the work begun at these generations was overtaken by a close, a newer hello or leaving. */
+	#isStale(connection: number, sync: number): boolean {
+		return this.#left || connection !== this.#connectionGeneration || sync !== this.#syncGeneration;
 	}
 
 	#armWelcomeTimer(onTimeout: () => void): void {
@@ -809,7 +847,7 @@ export class CollabGuestLink {
 		else if (this.#ctx.sessionManager.getEntry(leafId)) this.#ctx.sessionManager.branch(leafId);
 		else {
 			logger.warn("collab guest leaf was not held; requesting a fresh snapshot", { leafId });
-			this.#rejoin?.("its active branch is not in the replica");
+			this.#requestRejoin?.("its active branch is not in the replica");
 			return;
 		}
 		if (this.#ctx.sessionManager.getLeafId() === previousLeafId) return;

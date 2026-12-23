@@ -158,6 +158,24 @@ async function startGuest(name: string, options: Options = {}) {
 	};
 }
 
+/** Resolve once every task queued so far has run, the guest's frame chain included. */
+function settle(): Promise<void> {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	setImmediate(resolve);
+	return promise;
+}
+
+it("restores the local session when the host rejects a reconnect", async () => {
+	const h = await startGuest("reject-reconnect");
+	await h.joined;
+	// The host asks for a resync and then refuses the guest's hello.
+	h.room.answer = (socket, peer) => socket.send({ t: "error", message: "resync refused" }, peer);
+	h.host.send({ t: "error", message: "rejoin", resync: true });
+	await h.restored;
+	expect(h.errors).toContain("Collab host: resync refused");
+	expect(h.hellos).toHaveLength(2);
+});
+
 it.each([
 	["fewer", 2, ["a"]],
 	["more", 1, ["a", "b"]],
@@ -170,6 +188,25 @@ it.each([
 	});
 	await expect(h.joined).rejects.toThrow("Snapshot entry count does not match the welcome");
 	expect(h.applied).toEqual([]);
+});
+
+it("holds a replayed host dialog open through the snapshot's transcript redraw", async () => {
+	const presented = Promise.withResolvers<AbortSignal>();
+	const h = await startGuest("dialog", {
+		ctx: {
+			showHookSelector: (_title: string, _options: unknown, opts: { signal: AbortSignal }) => {
+				presented.resolve(opts.signal);
+				return new Promise(() => {});
+			},
+		},
+		answer: (socket, peer) => {
+			socket.send(welcome(1), peer);
+			socket.send({ t: "ui-request", request: { reqId: 7, kind: "select", title: "pick", options: [{ label: "a" }] } }, peer);
+			socket.send({ t: "snapshot-chunk", entries: [messageEntry("snap-1")], final: true }, peer);
+		},
+	});
+	await h.joined;
+	expect((await presented.promise).aborted).toBe(false);
 });
 
 it("saves an unsaved local session before the replica replaces it, and only then", async () => {
@@ -226,4 +263,33 @@ it("counts each replayed host question behind a welcome as snapshot progress, wi
 	h.host.send({ t: "error", message: "barrier" });
 	// The welcome armed the snapshot timer once, and each of the first 64 questions armed it again; no more.
 	expect(await barrier.promise).toBe(1 + 64);
+});
+
+it.each(["after", "before"] as const)(
+	"ends the session on a goodbye delivered %s a reconnecting close",
+	async order => {
+		const h = await startGuest(`bye-${order}`);
+		await h.joined;
+		const socket = h.guestSocket();
+		if (order === "after") {
+			socket.onClose?.("connection lost", true);
+			socket.onFrame?.({ t: "bye", reason: "host stopped" }, 0);
+		} else {
+			socket.onFrame?.({ t: "bye", reason: "host stopped" }, 0);
+			socket.onClose?.("connection lost", true);
+		}
+		await h.restored;
+		expect(h.statuses).toContain("Collab session ended (host stopped)");
+	},
+);
+
+it("discards a frame queued behind a connection that has since closed", async () => {
+	const h = await startGuest("closed-connection");
+	await h.joined;
+	h.applied.length = 0;
+	const socket = h.guestSocket();
+	socket.onFrame?.({ t: "entry", entry: messageEntry("late") }, 0);
+	socket.onClose?.("connection lost", true);
+	await settle();
+	expect(h.applied).toEqual([]);
 });
