@@ -356,6 +356,8 @@ export class GuestClient {
 		}
 		this.#clearSnapshotProgressTimer();
 		this.#pendingSnapshot = null;
+		// The host may have run a rewind or fork before it dropped this guest, and its result is gone.
+		this.#failPendingActions("the host session reloaded; the action result is unknown, check before retrying");
 		this.#clearUiRequests();
 		this.#phase = "reconnecting";
 		this.#socket.send({ t: "hello", proto: COLLAB_PROTO, name: this.#name, writeToken: this.#writeToken });

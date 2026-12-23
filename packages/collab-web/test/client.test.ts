@@ -128,6 +128,18 @@ it("sends rewind and resolves the host-provided text and images", async () => {
 	await expect(result).resolves.toEqual({ draft: "unfinished", images: [image], replaceDraft: true });
 });
 
+it("reports unknown action results when a host rejoin interrupts pending rewind and fork requests", async () => {
+	captureSent();
+	const { client, apply, welcome } = guest(false);
+	welcome(0, false, { rewind: true });
+	const rewind = client.sendRewind("entry");
+	const fork = client.sendFork("entry", "branch");
+	apply(REJOIN);
+	const error = "the host session reloaded; the action result is unknown, check before retrying";
+	await expect(rewind).rejects.toThrow(error);
+	await expect(fork).rejects.toThrow(error);
+});
+
 it("rejects rewind when the host does not advertise writable rewind support", async () => {
 	const { client } = guest();
 	await expect(client.sendRewind("prompt-1")).rejects.toThrow("does not support rewind");
