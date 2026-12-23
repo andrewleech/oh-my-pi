@@ -81,6 +81,34 @@ function captureSent() {
 
 const textMessage = (text: string) => assistant([{ type: "text", text }]);
 
+/** An oversized compaction entry split into the host's 64 KiB fragments, ready to deliver frame by frame. */
+function compactionFragments(scope: "snapshot" | "live", transferId = "transfer") {
+	const entry: SessionEntry = {
+		type: "compaction",
+		id: "compact",
+		parentId: null,
+		timestamp: TIMESTAMP,
+		summary: "archive 😀\n".repeat(120_000),
+		firstKeptEntryId: "first",
+		tokensBefore: 123,
+	};
+	const json = JSON.stringify(entry);
+	const size = 64 * 1024;
+	const parts = Math.ceil(json.length / size);
+	const byteLength = new TextEncoder().encode(json).byteLength;
+	const frames: Extract<HostFrame, { t: "compaction-fragment" }>[] = Array.from({ length: parts }, (_, part) => ({
+		t: "compaction-fragment",
+		transferId,
+		scope,
+		entryId: entry.id,
+		part,
+		parts,
+		byteLength,
+		data: json.slice(part * size, (part + 1) * size),
+	}));
+	return { entry, frames };
+}
+
 it("rejects invalid links and reports a host rejecting hello before welcome", () => {
 	expect(() => new GuestClient("not a link", "tester")).toThrow();
 	const { apply, snap } = guest(false);
@@ -106,6 +134,201 @@ it("keeps existing entries visible during resync and appends queued live entries
 		loading: null,
 		stream: null,
 		streamDone: false,
+	});
+});
+
+describe("compaction fragments", () => {
+	it("advertises fragment support in every hello, including the v3 fallback", () => {
+		const { sent, open } = captureSent();
+		const { client, apply, welcome } = guest();
+		client.sendAbort();
+		open();
+		welcome();
+		apply(REJOIN);
+		apply({ t: "error", message: `protocol mismatch: host speaks v3, guest sent v${COLLAB_PROTO}` });
+		const hellos = sent.filter((frame): frame is Extract<GuestFrame, { t: "hello" }> => frame.t === "hello");
+		expect(hellos).toHaveLength(3);
+		expect(hellos[2]).toMatchObject({ proto: 3 });
+		for (const hello of hellos) {
+			expect(hello).toMatchObject({ compactionFragments: true, historyCompactionFragments: true });
+		}
+	});
+
+	it("counts a snapshot transfer as one logical entry, placed between chunks", () => {
+		const { entry, frames } = compactionFragments("snapshot");
+		const next = userEntry("next");
+		const live = userEntry("live");
+		const { apply, snap, welcome, chunk, entry: liveEntry } = guest(false);
+		welcome(2);
+		for (const frame of frames.slice(0, -1)) apply(frame);
+		expect(snap()).toMatchObject({ entries: [], loading: { received: 0, total: 2 } });
+		apply(frames[frames.length - 1]);
+		expect(snap().loading).toEqual({ received: 1, total: 2 });
+		chunk([next]);
+		liveEntry(live);
+		expect(snap()).toMatchObject({ phase: "live", entries: [entry, next, live], loading: null });
+	});
+
+	it("holds chunks and live entries behind a snapshot transfer still arriving", () => {
+		const { entry, frames } = compactionFragments("snapshot");
+		const next = userEntry("next");
+		const live = userEntry("live");
+		const { apply, snap, welcome, chunk, entry: liveEntry } = guest(false);
+		welcome(2);
+		apply(frames[0]);
+		chunk([next]);
+		liveEntry(live);
+		expect(snap()).toMatchObject({ phase: "connecting", entries: [], loading: { received: 0, total: 2 } });
+		for (const frame of frames.slice(1)) apply(frame);
+		expect(snap()).toMatchObject({ phase: "live", entries: [entry, next, live] });
+	});
+
+	it("applies a live transfer as an entry when it completes, ahead of later entries", () => {
+		const first = compactionFragments("live");
+		const second = compactionFragments("live", "second");
+		const next = userEntry("next");
+		const { apply, snap, entry: liveEntry } = guest();
+		for (const frame of first.frames.slice(0, -1)) apply(frame);
+		expect(snap().entries).toEqual([]);
+		apply(first.frames[first.frames.length - 1]);
+		liveEntry(next);
+		expect(snap().entries).toEqual([first.entry, next]);
+
+		// Entries and transfers that arrive while an earlier transfer is open wait in arrival order.
+		const { apply: applyB, snap: snapB, entry: entryB } = guest();
+		applyB(first.frames[0]);
+		entryB(next);
+		for (const frame of second.frames) applyB(frame);
+		expect(snapB().entries).toEqual([]);
+		for (const frame of first.frames.slice(1)) applyB(frame);
+		expect(snapB().entries).toEqual([first.entry, next, second.entry]);
+	});
+
+	it("keeps a live transfer behind an in-flight snapshot until the snapshot completes", () => {
+		const { entry, frames } = compactionFragments("live");
+		const { apply, snap, welcome, chunk } = guest(true, [FIRST]);
+		welcome(2);
+		for (const frame of frames) apply(frame);
+		expect(snap()).toMatchObject({ entries: [FIRST], loading: { received: 0, total: 2 } });
+		chunk([FIRST, SECOND]);
+		expect(snap()).toMatchObject({ phase: "live", entries: [FIRST, SECOND, entry], loading: null });
+	});
+
+	it("ignores the rest of a transfer a new welcome supersedes", () => {
+		const { entry, frames } = compactionFragments("snapshot");
+		const { apply, snap, welcome } = guest(false);
+		welcome(1);
+		apply(frames[0]);
+		welcome(1);
+		for (const frame of frames.slice(1)) apply(frame);
+		expect(snap()).toMatchObject({ phase: "connecting", entries: [], loading: { received: 0, total: 1 } });
+		for (const frame of compactionFragments("snapshot", "replacement").frames) apply(frame);
+		expect(snap()).toMatchObject({ phase: "live", entries: [entry] });
+
+		const live = compactionFragments("live");
+		const replacement = userEntry("replacement");
+		const resync = guest();
+		resync.apply(live.frames[0]);
+		resync.welcome(1);
+		for (const frame of live.frames.slice(1)) resync.apply(frame);
+		resync.chunk([replacement]);
+		expect(resync.snap()).toMatchObject({ phase: "live", entries: [replacement] });
+	});
+
+	it("says hello again after a malformed snapshot fragment of a welcomed guest", () => {
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		const { hellos } = captureSent();
+		const { frames } = compactionFragments("snapshot");
+		const { apply, snap, welcome } = guest(false);
+		welcome(1);
+		apply(frames[1]);
+		expect(snap()).toMatchObject({ phase: "reconnecting", entries: [] });
+		expect(hellos()).toBe(1);
+	});
+
+	it("says hello again after a malformed live transfer and ignores its remaining fragments", () => {
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		const { hellos } = captureSent();
+		const { frames } = compactionFragments("live");
+		const { apply, snap, welcome } = guest();
+		apply(frames[0]);
+		apply({ ...frames[1], byteLength: frames[1].byteLength + 1 });
+		expect(snap()).toMatchObject({ phase: "reconnecting", entries: [] });
+		expect(hellos()).toBe(1);
+		for (const frame of frames.slice(2)) apply(frame);
+		expect(snap()).toMatchObject({ phase: "reconnecting", notices: [] });
+		expect(hellos()).toBe(1);
+		welcome();
+		expect(snap().phase).toBe("live");
+
+		// Each malformed transfer spends the rejoin budget; once it is gone the session ends.
+		for (let i = 2; i <= 3; i++) {
+			apply({ ...frames[1], transferId: `bad${i}` });
+			expect(hellos()).toBe(i);
+			welcome();
+		}
+		apply({ ...frames[1], transferId: "bad4" });
+		expect(snap()).toMatchObject({ phase: "ended", entries: [] });
+	});
+
+	it("says hello again when a live transfer stalls, and ends a joining guest whose snapshot transfer stalls", () => {
+		vi.useFakeTimers();
+		const { hellos } = captureSent();
+		const { frames } = compactionFragments("live");
+		const { apply, snap } = guest();
+		apply(frames[0]);
+		vi.advanceTimersByTime(29_999);
+		apply(frames[1]);
+		vi.advanceTimersByTime(29_999);
+		expect(snap().phase).toBe("live");
+		vi.advanceTimersByTime(1);
+		expect(snap().phase).toBe("reconnecting");
+		expect(hellos()).toBe(1);
+
+		const joining = guest(false);
+		joining.welcome(1);
+		joining.apply(compactionFragments("snapshot").frames[0]);
+		vi.advanceTimersByTime(30_000);
+		expect(joining.snap()).toMatchObject({
+			phase: "ended",
+			endedReason: "timed out waiting for compaction fragments",
+		});
+	});
+
+	it("resets an interrupted transfer when the connection drops", () => {
+		const sent: GuestFrame[] = [];
+		let socket: CollabSocket | undefined;
+		vi.spyOn(CollabSocket.prototype, "send").mockImplementation(frame => {
+			sent.push(frame);
+		});
+		vi.spyOn(CollabSocket.prototype, "connect").mockImplementation(function (this: CollabSocket) {
+			socket = this;
+			this.onOpen?.();
+		});
+		const client = guestClient();
+		clients.push(client);
+		client.connect();
+		expect(sent[0]).toMatchObject({ t: "hello", compactionFragments: true, historyCompactionFragments: true });
+		const { entry, frames } = compactionFragments("snapshot");
+		client.applyFrameForTest({ ...WELCOME, entryCount: 1 });
+		client.applyFrameForTest(frames[0]);
+		socket!.onClose?.("connection lost", true);
+		expect(client.getSnapshot()).toMatchObject({ phase: "reconnecting", entries: [] });
+		expect(client.getSnapshot().notices.map(notice => notice.message)).toEqual([
+			"compaction transfer interrupted; reconnecting",
+		]);
+		socket!.onOpen?.();
+		expect(sent[1]).toMatchObject({ t: "hello", compactionFragments: true });
+		client.applyFrameForTest({ ...WELCOME, entryCount: 1 });
+		for (const frame of frames) client.applyFrameForTest(frame);
+		expect(client.getSnapshot()).toMatchObject({ phase: "live", entries: [entry] });
+
+		client.applyFrameForTest(compactionFragments("live", "later").frames[0]);
+		socket!.onClose?.("host gone", false);
+		expect(client.getSnapshot()).toMatchObject({
+			phase: "ended",
+			endedReason: "compaction transfer interrupted: host gone",
+		});
 	});
 });
 
@@ -527,6 +750,68 @@ describe("GuestClient tail-first sessions", () => {
 
 		client.fetchHistory();
 		expect(requests(sent, "fetch-history")).toEqual([]);
+	});
+
+	it("assembles history fragments in page order alongside a live transfer", () => {
+		const { client, sent } = liveTail(5, 6);
+		const history = compactionFragments("snapshot");
+		const live = compactionFragments("live", "live-transfer");
+		client.fetchHistory();
+		const { reqId } = requests(sent, "fetch-history")[0];
+		client.applyFrameForTest({ t: "history", reqId, entries: [turn(2)], final: false });
+		client.applyFrameForTest({ ...history.frames[0], scope: "history", reqId });
+		client.applyFrameForTest(live.frames[0]);
+		for (const frame of history.frames.slice(1)) client.applyFrameForTest({ ...frame, scope: "history", reqId });
+		client.applyFrameForTest({ t: "history", reqId, entries: [turn(4)], final: true, hasEarlier: true });
+		expect(ids(client)).toEqual(["t2", "compact", "t4", "t5", "t6"]);
+		for (const frame of live.frames.slice(1)) client.applyFrameForTest(frame);
+		expect(ids(client)).toEqual(["t2", "compact", "t4", "t5", "t6", "compact"]);
+	});
+
+	it("ignores late history fragments after a page timeout", () => {
+		vi.useFakeTimers();
+		const { client, sent } = liveTail(5, 6);
+		const { frames } = compactionFragments("snapshot");
+		client.fetchHistory();
+		const { reqId } = requests(sent, "fetch-history")[0];
+		client.applyFrameForTest({ ...frames[0], scope: "history", reqId });
+		vi.advanceTimersByTime(30_000);
+		for (const frame of frames.slice(1)) client.applyFrameForTest({ ...frame, scope: "history", reqId });
+		expect(ids(client)).toEqual(["t5", "t6"]);
+		expect(client.getSnapshot().history?.error).toBe("timed out loading earlier messages");
+		expect(client.getSnapshot().phase).toBe("live");
+	});
+
+	it("fails only the history request for malformed history fragments", () => {
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		const { client, sent } = liveTail(5, 6);
+		const { frames } = compactionFragments("snapshot");
+		client.fetchHistory();
+		const { reqId } = requests(sent, "fetch-history")[0];
+		client.applyFrameForTest({ ...frames[1], scope: "history", reqId });
+		expect(client.getSnapshot().history).toMatchObject({
+			loading: false,
+			error: "failed to load history compaction",
+		});
+		client.applyFrameForTest({ t: "entry", entry: turn(7) });
+		expect(client.getSnapshot().phase).toBe("live");
+		expect(ids(client)).toEqual(["t5", "t6", "t7"]);
+		client.fetchHistory();
+		expect(requests(sent, "fetch-history")).toHaveLength(2);
+	});
+
+	it("drops a page whose compaction transfer is cut short by the next frame", () => {
+		const { client, sent } = liveTail(5, 6);
+		const { frames } = compactionFragments("snapshot");
+		client.fetchHistory();
+		const { reqId } = requests(sent, "fetch-history")[0];
+		client.applyFrameForTest({ ...frames[0], scope: "history", reqId });
+		client.applyFrameForTest({ t: "history", reqId, entries: [turn(4)], final: true, hasEarlier: true });
+		expect(ids(client)).toEqual(["t5", "t6"]);
+		expect(client.getSnapshot().history).toMatchObject({
+			loading: false,
+			error: "incomplete history compaction transfer",
+		});
 	});
 
 	it("prepends a multi-frame page in one commit, dropping rows it repeats", () => {
