@@ -19,8 +19,10 @@ export interface ComposerProps {
 	/** Prompts queued behind the running turn. */
 	queuedMessageCount: number;
 	rewindDraft?: { id: number; text?: string; images?: ImageContent[] };
-	commands: GuestSnapshot["commands"];
-	command: GuestSnapshot["command"];
+	/** Slash commands the host advertised; absent or `null` sends slash text as a plain prompt. */
+	commands?: GuestSnapshot["commands"];
+	/** Latest slash command run, until dismissed. */
+	command?: GuestSnapshot["command"];
 }
 
 /** Textarea metrics: line-height 20px + 8px vertical padding × 2 (kept in sync with shell.css). */
@@ -206,8 +208,8 @@ export const Composer = memo(function Composer({
 	working,
 	queuedMessageCount,
 	rewindDraft,
-	commands,
-	command,
+	commands = null,
+	command = null,
 }: ComposerProps): ReactNode {
 	const [text, setText] = useState("");
 	const [highlight, setHighlight] = useState<number | null>(null);
