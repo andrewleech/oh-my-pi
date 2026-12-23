@@ -22,7 +22,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, ImageContent } from "@oh-my-pi/pi-ai";
-import { getConfigRootDir, logger, toError } from "@oh-my-pi/pi-utils";
+import { getConfigRootDir, isRecord, logger, toError } from "@oh-my-pi/pi-utils";
 import { type CompactionFragment, CompactionFragmentAssembler, takeAutoRejoin } from "@oh-my-pi/pi-wire";
 import type { AgentHubRemote, AgentHubRemoteTranscript } from "../modes/view-model/overlays/agent-hub";
 import type { GuestHostActivity } from "../modes/controllers/event-controller";
@@ -1095,6 +1095,14 @@ export class CollabGuestLink {
 					// exactly as the host does after appendCompaction/branchWithSummary
 					// (session-maintenance.ts, agent-session.ts).
 					this.#ctx.session.agent.replaceMessages(this.#ctx.session.buildDisplaySessionContext().messages);
+					// A selected-range Snapcompact replaces the transcript the host shows, and
+					// no event describes it, so draw it from the replica.
+					if (
+						frame.entry.type === "compaction" &&
+						isRecord(frame.entry.details) &&
+						frame.entry.details.selectedRange === true
+					)
+						return this.#renderReplicaTranscript();
 				}
 				break;
 			}

@@ -25,6 +25,7 @@
 - A web guest keeps showing only the host's active branch when it loads a trimmed value or earlier messages, and loads a fresh snapshot when that branch has a missing ancestor or a parent loop instead of showing a partial transcript. A leaf update that arrives ahead of the welcome is ignored.
 - Render whole-form Ask requests for browser guests ([#20344](https://github.com/can1357/oh-my-pi/pull/20344) by [@andrewleech](https://github.com/andrewleech)).
 - A rewind or fork that the host's rejoin interrupts now reports that its result is unknown and asks the user to check the session before retrying
+- Web guests with write access can choose "Snapcompact from here" on a prompt in the transcript when the host supports it
 
 ## [19.5.1] - 2026-12-11
 
