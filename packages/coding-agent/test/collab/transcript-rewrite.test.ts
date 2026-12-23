@@ -27,7 +27,10 @@ import { agentTranscriptSource } from "@oh-my-pi/pi-coding-agent/modes/agent-hub
 import type { AgentHubRemote } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/agent-hub";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { SESSION_TITLE_SLOT_BYTES } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import {
+	SESSION_TITLE_SLOT_BYTES,
+	TAN_FORK_BOUNDARY_CUSTOM_TYPE,
+} from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { refreshDirsFromEnv, TempDir } from "@oh-my-pi/pi-utils";
 import type { TranscriptFileIdentity } from "@oh-my-pi/pi-wire";
@@ -513,5 +516,171 @@ describe("collab host transcript reads", () => {
 			newSize: first.length,
 			error: expect.stringContaining("transcript fetch cap"),
 		});
+	});
+});
+
+/** A message record of `bytes` bytes (newline included), named `id`. */
+function messageRecord(id: string, bytes = 0): string {
+	const bare = JSON.stringify({ type: "message", id, pad: "" });
+	return `${JSON.stringify({ type: "message", id, pad: "p".repeat(Math.max(0, bytes - bare.length - 1)) })}\n`;
+}
+
+/** The boundary record a side request appends right after the copy of its parent's history. */
+function boundaryRecord(ownId: string): string {
+	return `${JSON.stringify({ type: "custom", id: `boundary-${ownId}`, customType: TAN_FORK_BOUNDARY_CUSTOM_TYPE, data: ownId })}\n`;
+}
+
+/** A forked agent's file header: it names a parent session. */
+function forkHeader(id: string): string {
+	return `${JSON.stringify({ type: "session", id, parentSession: "parent-session" })}\n`;
+}
+
+describe("collab host transcript of a forked agent", () => {
+	const ids = (text: string) =>
+		text
+			.split("\n")
+			.filter(line => line.length > 0)
+			.map(line => JSON.parse(line).id);
+
+	/** Count the bytes the host reads from `file` through its open descriptors. */
+	function countReads(file: string): { bytes(): number; reset(): void } {
+		let total = 0;
+		const open = fsp.open;
+		const spy = spyOn(fsp, "open").mockImplementation(async (...args) => {
+			const handle = await open(...args);
+			if (args[0] === file) {
+				const read = handle.read.bind(handle) as (...a: unknown[]) => Promise<{ bytesRead: number }>;
+				(handle as unknown as { read: unknown }).read = async (...a: unknown[]) => {
+					const result = await read(...a);
+					total += result.bytesRead;
+					return result;
+				};
+			}
+			return handle;
+		});
+		defer(() => spy.mockRestore());
+		return { bytes: () => total, reset: () => void (total = 0) };
+	}
+
+	const parent = Array.from({ length: 50 }, (_, i) => messageRecord(`parent-${i}`, 400)).join("");
+	// An earlier /tan of the parent left its own boundary in the copied history.
+	const staleBoundary = boundaryRecord("earlier-clone");
+	const own = `${forkHeader("child")}${parent}${staleBoundary}${boundaryRecord("child")}`;
+	const childRecords = `${messageRecord("developer-note")}${messageRecord("child-1")}`;
+
+	it("serves a forked agent's file from the record after its own boundary, then its appended records", async () => {
+		const { guest, agentId, sessionFile } = await servedTranscript(`${own}${childRecords}`);
+		const size = Buffer.byteLength(`${own}${childRecords}`);
+		guest.send({ t: "fetch-transcript", reqId: 1, agentId, fromByte: 0, atRecordStart: true });
+		expect(await guest.expect("transcript")).toEqual({
+			t: "transcript",
+			reqId: 1,
+			text: childRecords,
+			newSize: size,
+			file: identityOf(sessionFile),
+		});
+		const appended = messageRecord("child-2");
+		fs.appendFileSync(sessionFile, appended);
+		guest.send({ t: "fetch-transcript", reqId: 2, agentId, fromByte: size, atRecordStart: true });
+		expect(await guest.expect("transcript")).toEqual({
+			t: "transcript",
+			reqId: 2,
+			text: appended,
+			newSize: size + Buffer.byteLength(appended),
+			file: identityOf(sessionFile),
+		});
+	});
+
+	it("answers a read that starts inside the copied history as one from its start", async () => {
+		const { guest, agentId } = await servedTranscript(`${own}${childRecords}`);
+		const size = Buffer.byteLength(`${own}${childRecords}`);
+		const copiedRecord =
+			Buffer.byteLength(forkHeader("child")) + 3 * Buffer.byteLength(messageRecord("parent-0", 400));
+		// An unflagged cursor inside a record, then a flagged one at a record start, both before the boundary.
+		for (const [reqId, request] of [
+			[1, { fromByte: 123 }],
+			[2, { fromByte: copiedRecord, atRecordStart: true }],
+		] as const) {
+			guest.send({ t: "fetch-transcript", reqId, agentId, ...request });
+			const reply = await guest.expect("transcript");
+			expect(ids(reply.text)).toEqual(["developer-note", "child-1"]);
+			expect(reply.newSize).toBe(size);
+		}
+	});
+
+	it("keeps the cursor of a read from the boundary on and answers a read past the end without a scan", async () => {
+		const { guest, agentId, sessionFile } = await servedTranscript(`${own}${childRecords}`);
+		const size = Buffer.byteLength(`${own}${childRecords}`);
+		const reads = countReads(sessionFile);
+		guest.send({ t: "fetch-transcript", reqId: 1, agentId, fromByte: Number.MAX_SAFE_INTEGER });
+		expect(await guest.expect("transcript")).toMatchObject({ text: "", newSize: size });
+		expect(reads.bytes()).toBe(0);
+		const boundaryEnd = size - Buffer.byteLength(childRecords);
+		guest.send({ t: "fetch-transcript", reqId: 2, agentId, fromByte: boundaryEnd, atRecordStart: true });
+		expect(await guest.expect("transcript")).toMatchObject({ text: childRecords, newSize: size });
+	});
+
+	it("serves a file without a fork boundary whole, as before", async () => {
+		// An ordinary subagent has no parent; a fork whose boundary is not written has one.
+		const plain = `${JSON.stringify({ type: "session", id: "plain" })}\n${parent}`;
+		const unfinished = `${forkHeader("unfinished")}${parent}`;
+		for (const text of [plain, unfinished]) {
+			const { guest, agentId, sessionFile } = await servedTranscript(text);
+			guest.send({ t: "fetch-transcript", reqId: 1, agentId, fromByte: 0 });
+			expect(await guest.expect("transcript")).toEqual({
+				t: "transcript",
+				reqId: 1,
+				text,
+				newSize: Buffer.byteLength(text),
+				file: identityOf(sessionFile),
+			});
+		}
+	});
+
+	it("serves a file whole when its only boundary names another session", async () => {
+		const text = `${forkHeader("child")}${parent}${staleBoundary}${childRecords}`;
+		const { guest, agentId, sessionFile } = await servedTranscript(text);
+		guest.send({ t: "fetch-transcript", reqId: 1, agentId, fromByte: 0 });
+		expect(await guest.expect("transcript")).toEqual({
+			t: "transcript",
+			reqId: 1,
+			text,
+			newSize: Buffer.byteLength(text),
+			file: identityOf(sessionFile),
+		});
+	});
+
+	it("starts at the boundary when the copied history fills many scan reads, and reads nothing of the copy again", async () => {
+		const copy = Array.from({ length: 20 }, (_, i) => messageRecord(`parent-${i}`, 200 * 1024)).join("");
+		const head = `${forkHeader("child")}${copy}${boundaryRecord("child")}`;
+		// Child records after the boundary fill more than three reply caps.
+		const child = Array.from({ length: 12 }, (_, i) => messageRecord(`child-${i}`, 300 * 1024)).join("");
+		const { guest, agentId, sessionFile } = await servedTranscript(`${head}${child}`);
+		const reads = countReads(sessionFile);
+		const size = Buffer.byteLength(`${head}${child}`);
+		let cursor: number = 0;
+		const served: string[] = [];
+		const readsPerReply: number[] = [];
+		for (let reqId = 1; cursor < size; reqId++) {
+			reads.reset();
+			guest.send({
+				t: "fetch-transcript",
+				reqId,
+				agentId,
+				fromByte: cursor,
+				...(cursor > 0 ? { atRecordStart: true as const } : {}),
+			});
+			const reply = await guest.expect("transcript");
+			expect(reply.error).toBeUndefined();
+			expect(reply.newSize).toBeGreaterThan(cursor);
+			served.push(...ids(reply.text));
+			cursor = reply.newSize;
+			readsPerReply.push(reads.bytes());
+		}
+		expect(served).toEqual(Array.from({ length: 12 }, (_, i) => `child-${i}`));
+		// The first reply scans the copy once, up to the boundary: it never reads the child's records for the scan.
+		expect(readsPerReply[0]).toBeLessThanOrEqual(Buffer.byteLength(head) + 256 * 1024 + TRANSCRIPT_READ_CAP + 1);
+		// Later replies read what they serve and the byte before it, nothing of the copy.
+		for (const bytes of readsPerReply.slice(1)) expect(bytes).toBeLessThanOrEqual(TRANSCRIPT_READ_CAP + 1);
 	});
 });

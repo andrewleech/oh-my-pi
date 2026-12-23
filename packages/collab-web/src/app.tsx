@@ -310,6 +310,7 @@ function Session({ client, onLeave, onRejoin }: SessionProps): ReactNode {
 						rewindDraft={rewindDraft}
 						commands={snap.commands}
 						command={snap.command}
+						onSideRequestStarted={setSelectedId}
 					/>
 					{actionNotice !== null && (
 						<div className="sh-action-notice" role="status">
