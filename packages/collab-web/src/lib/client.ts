@@ -186,7 +186,10 @@ export class GuestClient {
 	#reqSeq = 0;
 	#noticeSeq = 0;
 	#everConnected = false;
+	/** This connection has been welcomed; cleared by every open, close and rejoin. */
 	#welcomed = false;
+	/** A welcome was ever applied: the replica holds a session, so failures rejoin instead of ending. */
+	#everWelcomed = false;
 	#autoRejoins: number[] = [];
 	/** A live replica re-sent hello after a stale history cursor and awaits the fresh welcome. */
 	#rejoining = false;
@@ -247,6 +250,10 @@ export class GuestClient {
 		this.#name = displayName;
 		this.#writeToken = parsed.writeToken ? encodeBase64Url(parsed.writeToken) : undefined;
 		this.#socket = new CollabSocket({ wsUrl: parsed.wsUrl, role: "guest", key: importRoomKey(parsed.key) });
+		this.#socket.onConnecting = () => {
+			// A reconnect that never opens would otherwise wait for ever: no hello is sent to time out.
+			if (this.#everWelcomed) this.#armWelcomeTimer();
+		};
 		this.#socket.onOpen = () => this.#handleOpen();
 		this.#socket.onFrame = frame => this.#applyFrameSafe(frame);
 		this.#socket.onClose = (reason, willReconnect) => this.#handleClose(reason, willReconnect);
@@ -420,9 +427,10 @@ export class GuestClient {
 
 	#handleOpen(): void {
 		this.#helloProto = COLLAB_PROTO;
+		this.#welcomed = false;
 		this.#sendHello();
 		// Before the first welcome, connect()'s timer already covers this hello.
-		if (this.#welcomed) this.#armRejoinTimer();
+		if (this.#everWelcomed) this.#armRejoinTimer();
 		this.#phase = this.#everConnected ? "reconnecting" : "waiting";
 		this.#everConnected = true;
 		this.#commit();
@@ -441,6 +449,7 @@ export class GuestClient {
 		this.#clearSnapshotProgressTimer();
 		this.#pendingSnapshot = null;
 		this.#clearUiRequests();
+		this.#welcomed = false;
 		this.#phase = "reconnecting";
 		this.#sendHello();
 		this.#armRejoinTimer();
@@ -469,6 +478,7 @@ export class GuestClient {
 	}
 
 	#handleClose(reason: string, willReconnect: boolean): void {
+		this.#welcomed = false;
 		this.#clearSnapshotProgressTimer();
 		// The host discards this peer's queued replies with the connection.
 		this.#dropPendingHistory(null);
@@ -480,7 +490,7 @@ export class GuestClient {
 			// re-arms the timer. Otherwise a retry backoff past the timeout (a
 			// host restart, a laptop sleep) would end a guest that should just
 			// keep retrying.
-			if (this.#welcomed) this.#clearWelcomeTimer();
+			if (this.#everWelcomed) this.#clearWelcomeTimer();
 			// The next open's hello supersedes an in-session rejoin.
 			this.#rejoining = false;
 			// The next welcome restarts the snapshot; drop the partial one.
@@ -621,7 +631,7 @@ export class GuestClient {
 				// A failed welcome must never go live through its snapshot chunks. A
 				// guest already in the session says hello again instead, which also
 				// drops any earlier welcome's snapshot and timer.
-				if (this.#welcomed) this.#rejoin(reason);
+				if (this.#everWelcomed) this.#rejoin(reason);
 				else this.#end(reason);
 				return;
 			}
@@ -631,6 +641,8 @@ export class GuestClient {
 	}
 
 	#applyFrame(frame: HostFrame): void {
+		// Entries before this connection's welcome are covered by the snapshot it brings.
+		if (!this.#welcomed && (frame.t === "entry" || frame.t === "snapshot-chunk")) return;
 		switch (frame.t) {
 			case "welcome": {
 				// Read every field that can throw on a malformed frame before any
@@ -678,6 +690,7 @@ export class GuestClient {
 				this.#readOnly = frame.readOnly === true;
 				this.#clearUiRequests();
 				this.#welcomed = true;
+				this.#everWelcomed = true;
 				this.#rejoining = false;
 				this.#clearWelcomeTimer();
 				if (frame.entryCount === 0) {

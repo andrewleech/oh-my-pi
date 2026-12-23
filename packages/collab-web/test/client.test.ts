@@ -71,7 +71,12 @@ function captureSent() {
 		socket = this;
 		sent.push(frame);
 	});
-	return { sent, open: () => socket!.onOpen!(), hellos: () => sent.filter(frame => frame.t === "hello").length };
+	return {
+		sent,
+		open: () => socket!.onOpen!(),
+		socket: () => socket!,
+		hellos: () => sent.filter(frame => frame.t === "hello").length,
+	};
 }
 
 const textMessage = (text: string) => assistant([{ type: "text", text }]);
@@ -647,12 +652,14 @@ describe("GuestClient tail-first sessions", () => {
 		socket().onClose?.("room closed", true);
 		for (const backoff of [1_000, 20_000, 35_000, 35_000]) {
 			vi.advanceTimersByTime(backoff);
+			socket().onConnecting?.();
 			socket().onOpen?.();
 			socket().onClose?.("no such room", true);
 		}
 		vi.advanceTimersByTime(60_000);
 		expect(client.getSnapshot().phase).toBe("reconnecting");
 
+		socket().onConnecting?.();
 		socket().onOpen?.();
 		client.applyFrameForTest(tailWelcome(1, "t5", true));
 		client.applyFrameForTest(snapshotChunk([turn(5)]));
@@ -750,5 +757,45 @@ describe("GuestClient tail-first sessions", () => {
 		const loading = client.loadFull("u1", IMAGE_RECORD);
 		socket().onClose?.("network lost", true);
 		expect(await loading).toBe("connection lost; try again");
+	});
+});
+
+describe("GuestClient reconnect and snapshot recovery", () => {
+	it("ends a session whose reconnect attempt never opens", () => {
+		vi.useFakeTimers();
+		const { socket } = captureSent();
+		const { client, snap } = guest();
+		client.sendAbort();
+		socket().onClose?.("lost", true);
+		expect(snap().phase).toBe("reconnecting");
+		socket().onConnecting?.();
+		vi.advanceTimersByTime(29_999);
+		expect(snap().phase).toBe("reconnecting");
+		vi.advanceTimersByTime(1);
+		expect(snap()).toMatchObject({ phase: "ended", endedReason: "timed out waiting for the host's welcome" });
+	});
+
+	it("ends the session at once when the host refuses the hello of a reconnect", () => {
+		const { socket } = captureSent();
+		const { client, apply, snap } = guest();
+		client.sendAbort();
+		socket().onClose?.("lost", true);
+		socket().onOpen?.();
+		apply({ t: "error", message: "join rejected" });
+		expect(snap()).toMatchObject({ phase: "ended", endedReason: "join rejected" });
+	});
+
+	it("ignores entries that arrive ahead of its connection's welcome", () => {
+		const { socket } = captureSent();
+		const { client, apply, snap, welcome, chunk } = guest(true, [FIRST]);
+		client.sendAbort();
+		socket().onClose?.("lost", true);
+		socket().onOpen?.();
+		apply({ t: "entry", entry: SECOND });
+		chunk([SECOND]);
+		expect(snap().entries).toEqual([FIRST]);
+		welcome(1);
+		chunk([SECOND]);
+		expect(snap()).toMatchObject({ phase: "live", entries: [SECOND] });
 	});
 });

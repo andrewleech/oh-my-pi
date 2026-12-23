@@ -30,6 +30,8 @@ export interface CollabSocketOptions {
 }
 
 export class CollabSocket {
+	/** Fires when a connection attempt starts, after any retry backoff. */
+	onConnecting?: () => void;
 	/** Fires after every successful (re)connect. */
 	onOpen?: () => void;
 	onFrame?: (frame: HostFrame, fromPeer: number) => void;
@@ -43,6 +45,8 @@ export class CollabSocket {
 	#attempt = 0;
 	/** Terminal state: intentional close or fatal failure. Cleared by connect(). */
 	#closed = false;
+	/** Bumped by every intentional or fatal close; a frame sealed under an earlier one is never sent. */
+	#generation = 0;
 	/** Allows a previously joined guest to outlive room recreation races. */
 	#retryMissingRoom = false;
 	/** Serializes seal() so frames hit the wire in send() order. */
@@ -69,10 +73,12 @@ export class CollabSocket {
 	}
 
 	send(frame: GuestFrame, targetPeer = 0): void {
+		const generation = this.#generation;
 		this.#sendChain = this.#sendChain
 			.then(async () => {
-				if (this.#closed) return;
+				if (this.#closed || generation !== this.#generation) return;
 				const sealed = await seal(await this.#opts.key, frame);
+				if (this.#closed || generation !== this.#generation) return;
 				const envelope = packEnvelope(targetPeer, sealed);
 				const ws = this.#ws;
 				if (ws && ws.readyState === WebSocket.OPEN) {
@@ -93,6 +99,7 @@ export class CollabSocket {
 		this.#retry.clear();
 		const wasClosed = this.#closed;
 		this.#closed = true;
+		this.#generation++;
 		this.#retryMissingRoom = false;
 		this.#pendingSends.length = 0;
 		const ws = this.#ws;
@@ -111,6 +118,7 @@ export class CollabSocket {
 		const ws = new WebSocket(`${this.#opts.wsUrl}?role=${this.#opts.role}`);
 		ws.binaryType = "arraybuffer";
 		this.#ws = ws;
+		this.onConnecting?.();
 		ws.onopen = () => {
 			if (this.#ws !== ws) return;
 			if (!this.#retryMissingRoom) this.#attempt = 0;
@@ -158,7 +166,7 @@ export class CollabSocket {
 				try {
 					frame = (await open(await this.#opts.key, envelope.payload)) as HostFrame;
 				} catch {
-					this.#failFatal("bad key or corrupted frame");
+					if (this.#ws === ws) this.#failFatal("bad key or corrupted frame");
 					return;
 				}
 				if (this.#ws !== ws) return;
@@ -196,6 +204,7 @@ export class CollabSocket {
 	#failFatal(reason: string): void {
 		if (this.#closed) return;
 		this.#closed = true;
+		this.#generation++;
 		this.#retry.clear();
 		this.#pendingSends.length = 0;
 		const ws = this.#ws;
