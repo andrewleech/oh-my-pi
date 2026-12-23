@@ -626,7 +626,13 @@ export class CollabGuestLink {
 			return false;
 		}
 		pending.entries.push(...frame.entries);
-		const complete = frame.final || pending.entries.length >= pending.entryCount;
+		if (
+			pending.entries.length > pending.entryCount ||
+			(frame.final && pending.entries.length !== pending.entryCount)
+		) {
+			throw new Error("Snapshot entry count does not match the welcome");
+		}
+		const complete = pending.entries.length === pending.entryCount;
 		if (complete) {
 			this.#clearSnapshotProgressTimer();
 		} else {

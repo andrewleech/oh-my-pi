@@ -1,0 +1,173 @@
+/**
+ * Contract: the TUI guest's join and recovery paths leave it either on a replica that matches the host or on
+ * its local session, never on a half-loaded replica and never driven by frames of a connection or hello it has
+ * moved past. Drives a real `CollabGuestLink` against a scripted host over the in-memory relay.
+ */
+import { afterEach, beforeEach, expect, it, spyOn } from "bun:test";
+import * as fsp from "node:fs/promises";
+import { generateRoomKey, importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
+import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
+import { COLLAB_PROTO, type CollabFrame, formatCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
+import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { guestContext } from "../helpers/tcodingagen21";
+import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
+
+const cleanups: (() => unknown)[] = [];
+let mocks: { mockRestore(): void }[] = [];
+
+beforeEach(() => {
+	AgentRegistry.resetGlobalForTests();
+	installInMemoryRelay();
+	mocks = [spyOn(Bun, "write").mockResolvedValue(0), spyOn(fsp, "rename").mockResolvedValue(undefined)];
+});
+
+afterEach(async () => {
+	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+	for (const mock of mocks) mock.mockRestore();
+	uninstallInMemoryRelay();
+	AgentRegistry.resetGlobalForTests();
+});
+
+function messageEntry(id: string): SessionEntry {
+	return {
+		type: "message",
+		id,
+		parentId: null,
+		timestamp: "2026-10-26T00:00:00Z",
+		message: { role: "user", content: id, timestamp: 0 },
+	};
+}
+
+function welcome(entryCount: number): CollabFrame {
+	return {
+		t: "welcome",
+		proto: COLLAB_PROTO,
+		header: { type: "session", id: "remote-session", timestamp: "2026-10-26T00:00:00Z", cwd: "/tmp" },
+		state: {
+			isStreaming: false,
+			queuedMessageCount: 0,
+			sessionName: "host session",
+			cwd: "/tmp",
+			participants: [{ name: "Host", role: "host" }],
+		},
+		agents: [],
+		entryCount,
+	} as CollabFrame;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && Object.getPrototypeOf(value) === Object.prototype;
+}
+
+/** `over` laid onto `base`: plain objects merge, anything else replaces. */
+function merge(base: Record<string, unknown>, over: Record<string, unknown>): Record<string, unknown> {
+	const merged = { ...base };
+	for (const [key, value] of Object.entries(over)) {
+		const current = merged[key];
+		merged[key] = isRecord(current) && isRecord(value) ? merge(current, value) : value;
+	}
+	return merged;
+}
+
+interface Options {
+	/** Merged onto the guest's context. */
+	ctx?: Record<string, unknown>;
+	/** How the scripted host answers a hello; defaults to a one-entry welcome and snapshot. */
+	answer?: (host: CollabSocket, peer: number) => void;
+}
+
+/** A guest joining a scripted host. `joined` settles with the join; `answer` can change per hello. */
+async function startGuest(name: string, options: Options = {}) {
+	const roomKey = generateRoomKey();
+	const roomId = `guest-join-recovery-${name}`;
+	const host = new CollabSocket({
+		wsUrl: `ws://localhost:8788/r/${roomId}`,
+		role: "host",
+		key: await importRoomKey(roomKey),
+	});
+	cleanups.push(() => host.close());
+	const opened = Promise.withResolvers<void>();
+	host.onOpen = () => opened.resolve();
+	const hellos: number[] = [];
+	const room = {
+		answer:
+			options.answer ??
+			((socket: CollabSocket, peer: number) => {
+				socket.send(welcome(1), peer);
+				socket.send({ t: "snapshot-chunk", entries: [messageEntry("snap-1")], final: true }, peer);
+			}),
+	};
+	host.onFrame = (frame, peer) => {
+		if (frame.t !== "hello") return;
+		hellos.push(peer);
+		room.answer(host, peer);
+	};
+	host.connect();
+	await opened.promise;
+
+	// The guest's own socket, to drive its handlers as the transport would.
+	const sockets: CollabSocket[] = [];
+	const connect = CollabSocket.prototype.connect;
+	const connectSpy = spyOn(CollabSocket.prototype, "connect").mockImplementation(function (this: CollabSocket) {
+		sockets.push(this);
+		return connect.call(this);
+	});
+	cleanups.push(() => connectSpy.mockRestore());
+
+	const errors: string[] = [];
+	const statuses: string[] = [];
+	const applied: string[] = [];
+	const restored = Promise.withResolvers<void>();
+	const ctx = guestContext(
+		merge(
+			{
+				showError: (message: string) => void errors.push(message),
+				showStatus: (message: string) => void statuses.push(message),
+				sessionManager: { ingestReplicatedEntry: (entry: SessionEntry) => void applied.push(entry.id) },
+				session: { switchSession: () => Promise.resolve(true), agent: { replaceMessages: () => {} } },
+				showHookEditor: () => new Promise(() => {}),
+			},
+			options.ctx ?? {},
+		),
+	);
+	// The guest hands the process back through setCollabGuest(undefined) once it restored the local session.
+	const setCollabGuest = ctx.setCollabGuest.bind(ctx);
+	Object.assign(ctx, {
+		setCollabGuest: (guest: CollabGuestLink | undefined) => {
+			setCollabGuest(guest);
+			if (guest === undefined) restored.resolve();
+		},
+	});
+	const guest = new CollabGuestLink(ctx);
+	cleanups.push(() => guest.leave("test cleanup").catch(() => {}));
+	const link = formatCollabLink("ws://localhost:8788", roomId, roomKey);
+	const joined = guest.join(link);
+	cleanups.push(() => joined.catch(() => {}));
+	return {
+		host,
+		room,
+		hellos,
+		joined,
+		errors,
+		statuses,
+		applied,
+		restored: restored.promise,
+		guestSocket: () => sockets[0] as CollabSocket,
+	};
+}
+
+it.each([
+	["fewer", 2, ["a"]],
+	["more", 1, ["a", "b"]],
+])("rejects a snapshot with %s entries than its welcome promised", async (_name, promised, entries) => {
+	const h = await startGuest(`count-${promised}-${entries.length}`, {
+		answer: (socket, peer) => {
+			socket.send(welcome(promised), peer);
+			socket.send({ t: "snapshot-chunk", entries: entries.map(messageEntry), final: true }, peer);
+		},
+	});
+	await expect(h.joined).rejects.toThrow("Snapshot entry count does not match the welcome");
+	expect(h.applied).toEqual([]);
+});
