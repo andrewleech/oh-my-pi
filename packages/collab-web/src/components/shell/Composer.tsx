@@ -25,7 +25,8 @@ export interface ComposerProps {
 	client: GuestClient;
 	phase: ConnectionPhase;
 	readOnly: boolean;
-	entries: readonly SessionEntry[];
+	/** Transcript entries the prompt history is read from; none until the guest has joined. */
+	entries?: readonly SessionEntry[];
 	/** Pending host-side UI request this guest can answer. */
 	uiRequest: CollabUiRequest | null;
 	/** Host agent turn in flight. */
@@ -142,12 +143,14 @@ function AskEditor({ prefill, onSubmit }: AskEditorProps): ReactNode {
 	);
 }
 
+const NO_ENTRIES: readonly SessionEntry[] = [];
+
 /** Memoized on its snapshot fields, so streaming frames that leave them untouched skip it. */
 export const Composer = memo(function Composer({
 	client,
 	phase,
 	readOnly,
-	entries,
+	entries = NO_ENTRIES,
 	uiRequest,
 	working,
 	queuedMessageCount,
