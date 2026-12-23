@@ -190,6 +190,8 @@ export class GuestClient {
 	#welcomed = false;
 	/** A welcome was ever applied: the replica holds a session, so failures rejoin instead of ending. */
 	#everWelcomed = false;
+	/** Welcome-prefix frames (replayed host questions) that still count as snapshot progress. */
+	#snapshotPrefixRemaining = 0;
 	#autoRejoins: number[] = [];
 	/** A live replica re-sent hello after a stale history cursor and awaits the fresh welcome. */
 	#rejoining = false;
@@ -626,11 +628,14 @@ export class GuestClient {
 			this.#applyFrame(frame);
 		} catch (err) {
 			console.warn("collab: failed to apply frame", frame.t, err);
-			if (frame.t === "welcome") {
-				const reason = `failed to apply session snapshot: ${err instanceof Error ? err.message : String(err)}`;
-				// A failed welcome must never go live through its snapshot chunks. A
-				// guest already in the session says hello again instead, which also
-				// drops any earlier welcome's snapshot and timer.
+			if (frame.t === "welcome" || frame.t === "snapshot-chunk" || frame.t === "entry") {
+				const reason =
+					frame.t === "welcome"
+						? `failed to apply session snapshot: ${err instanceof Error ? err.message : String(err)}`
+						: `failed to apply session data: ${err instanceof Error ? err.message : String(err)}`;
+				// A failed welcome must never go live through its snapshot chunks, and a replica that failed to
+				// take a snapshot chunk or an entry no longer matches the host's. A guest already in the session
+				// says hello again instead, which also drops any earlier welcome's snapshot and timer.
 				if (this.#everWelcomed) this.#rejoin(reason);
 				else this.#end(reason);
 				return;
@@ -641,6 +646,15 @@ export class GuestClient {
 	}
 
 	#applyFrame(frame: HostFrame): void {
+		if (this.#pendingSnapshot !== null) {
+			if (frame.t === "snapshot-chunk") {
+				this.#snapshotPrefixRemaining = 0;
+			} else if (frame.t === "ui-request" && this.#snapshotPrefixRemaining > 0) {
+				// Replayed host questions precede the chunks; each one is progress, within a bound.
+				this.#snapshotPrefixRemaining--;
+				this.#armSnapshotProgressTimer();
+			}
+		}
 		// Entries before this connection's welcome are covered by the snapshot it brings.
 		if (!this.#welcomed && (frame.t === "entry" || frame.t === "snapshot-chunk")) return;
 		switch (frame.t) {
@@ -691,6 +705,7 @@ export class GuestClient {
 				this.#clearUiRequests();
 				this.#welcomed = true;
 				this.#everWelcomed = true;
+				this.#snapshotPrefixRemaining = 64;
 				this.#rejoining = false;
 				this.#clearWelcomeTimer();
 				if (frame.entryCount === 0) {
@@ -708,11 +723,18 @@ export class GuestClient {
 				// only advance `loading`: publishing entries per chunk re-renders
 				// the transcript per chunk, and a 50 MB session is ~100 chunks.
 				const pending = this.#pendingSnapshot;
-				if (pending === null) return;
+				if (pending === null) {
+					if (frame.entries.length > 0) throw new Error("unexpected snapshot entries");
+					return;
+				}
+				const received = pending.entries.length + frame.entries.length;
+				if (received > pending.total || (frame.final && received !== pending.total)) {
+					throw new Error("snapshot entry count does not match welcome");
+				}
 				pending.entries.push(...frame.entries);
-				// Complete on `final` or once every promised entry arrived, so a
-				// lost final chunk doesn't strand a fully received transcript.
-				if (!frame.final && pending.entries.length < pending.total) {
+				// Complete once every promised entry arrived, so a lost final chunk
+				// doesn't strand a fully received transcript.
+				if (received < pending.total) {
 					this.#armSnapshotProgressTimer();
 					break;
 				}

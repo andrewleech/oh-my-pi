@@ -15,6 +15,7 @@
 - Collab web guests now render only the host's active session branch and follow later leaf changes
 - A live replica whose resync snapshot stops arriving says hello again instead of ending the session.
 - A web guest whose reconnect attempt never opens now ends after the welcome timeout instead of waiting for ever, and a host that refuses the hello of a reconnect ends the session at once. Entries that arrive ahead of a connection's welcome are ignored, as the welcome's snapshot covers them.
+- A web guest rejects a snapshot that holds more or fewer entries than its welcome promised and loads a fresh one, counts the host questions replayed behind a welcome as snapshot progress, and loads a fresh snapshot when applying a snapshot chunk or an entry fails.
 - A frame sealed across an intentional close is no longer sent on the next connection, and an old connection's frame that fails to decrypt no longer closes its successor.
 
 ## [19.5.1] - 2026-12-11

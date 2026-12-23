@@ -761,6 +761,8 @@ describe("GuestClient tail-first sessions", () => {
 });
 
 describe("GuestClient reconnect and snapshot recovery", () => {
+	const hello = (frames: readonly GuestFrame[]) => frames.filter(frame => frame.t === "hello").length;
+
 	it("ends a session whose reconnect attempt never opens", () => {
 		vi.useFakeTimers();
 		const { socket } = captureSent();
@@ -797,5 +799,39 @@ describe("GuestClient reconnect and snapshot recovery", () => {
 		welcome(1);
 		chunk([SECOND]);
 		expect(snap()).toMatchObject({ phase: "live", entries: [SECOND] });
+	});
+
+	it.each([
+		["fewer", 2, [FIRST], true],
+		["more", 1, [FIRST, SECOND], false],
+	] as const)(
+		"rejoins after a snapshot with %s entries than its welcome promised",
+		(_name, promised, entries, final) => {
+			vi.spyOn(console, "warn").mockImplementation(() => {});
+			const { sent } = captureSent();
+			const { welcome, chunk, snap } = guest(false);
+			welcome(promised);
+			chunk([...entries], final);
+			expect(snap()).toMatchObject({ phase: "reconnecting", entries: [] });
+			welcome(1);
+			chunk([FIRST]);
+			expect(snap()).toMatchObject({ phase: "live", entries: [FIRST] });
+			expect(hello(sent)).toBe(1);
+		},
+	);
+
+	it("counts a bounded welcome ask prefix as snapshot progress", () => {
+		vi.useFakeTimers();
+		const { welcome, apply, snap } = guest(false);
+		welcome(1);
+		for (let reqId = 0; reqId < 64; reqId++) {
+			vi.advanceTimersByTime(29_999);
+			apply({ t: "ui-request", request: { reqId, kind: "editor", title: "Pending" } });
+			expect(snap().phase).not.toBe("ended");
+		}
+		vi.advanceTimersByTime(29_999);
+		apply({ t: "ui-request", request: { reqId: 64, kind: "editor", title: "Extra" } });
+		vi.advanceTimersByTime(1);
+		expect(snap().endedReason).toBe("timed out waiting for the host's session snapshot");
 	});
 });
