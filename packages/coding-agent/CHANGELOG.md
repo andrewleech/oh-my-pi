@@ -13,7 +13,7 @@
 ### Fixed
 
 - Collab guests stay on the host's active branch: the host sends its leaf with the snapshot and on every branch change, and guests rebuild their transcript and model context to match
-- Fixed tail-first Collab snapshots and history pages losing earlier transcript entries when a non-replicated record separates visible entries; they now preserve the nearest replicated parent.
+- Fixed tail-first Collab snapshots and history pages losing earlier transcript entries when a non-replicated record separates visible entries; they now link entries to the nearest replicated ancestor exactly as a full snapshot does, including at a `/clear` boundary and in `activeLeafId`.
 
 ## [19.8.8] - 2026-12-21
 

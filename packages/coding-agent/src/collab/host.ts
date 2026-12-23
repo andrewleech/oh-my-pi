@@ -1223,18 +1223,9 @@ export class CollabHost {
 		this.#scheduleStateBroadcast();
 	}
 
+	/** `entry` as a full snapshot sends it: parent and active-leaf links name entries guests receive ({@link linkToWireAncestors}). */
 	#replicateEntry(entry: StoredSessionEntry & WireSessionEntry): ReplicatedEntry {
-		let parentId = entry.parentId;
-		while (parentId !== null) {
-			const parent = this.#ctx.sessionManager.getEntry(parentId);
-			if (!parent) {
-				parentId = null;
-				break;
-			}
-			if (isWireSessionEntry(parent)) break;
-			parentId = parent.parentId;
-		}
-		return { ...entry, parentId } as ReplicatedEntry;
+		return linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id));
 	}
 
 	/**

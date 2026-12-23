@@ -393,6 +393,45 @@ describe("collab tail-first snapshot (#9469)", () => {
 		}
 	});
 
+	it("links tail and history entries across a clear boundary exactly as a full snapshot does", async () => {
+		const sessionManager = SessionManager.inMemory("/work/tail-link-parity");
+		sessionManager.appendMessage({ role: "user", content: "before clear", timestamp: 0 });
+		sessionManager.appendResetBoundary();
+		const firstId = sessionManager.appendMessage({ role: "user", content: "after clear", timestamp: 1 });
+		sessionManager.appendCustomEntry("host-only");
+		const secondId = sessionManager.appendMessage({ role: "user", content: "second turn", timestamp: 2 });
+		await running.stop();
+		running = await startHost(sessionManager);
+
+		try {
+			const fullGuest = await RawGuest.connect(running.host.link);
+			const tailGuest = await RawGuest.connect(running.host.link, { mode: "tail", maxBytes: MIB });
+			const historyGuest = await RawGuest.connect(running.host.link, { mode: "tail", maxBytes: 1 });
+			try {
+				const full = (await fullGuest.joined()).entries;
+				const tail = (await tailGuest.joined()).entries;
+				const head = (await historyGuest.joined()).entries;
+				expect(ids(head)).toEqual([secondId]);
+				const page = await historyGuest.fetchHistory(secondId, MIB);
+				const parents = (entries: SessionEntry[]) => entries.map(entry => [entry.id, entry.parentId]);
+				// The clear boundary starts the host's context: nothing after it links back past it.
+				expect(full.find(entry => entry.id === firstId)?.parentId).toBeNull();
+				for (const served of [tail, page.entries]) {
+					const expected = full.filter(entry => served.some(other => other.id === entry.id));
+					expect(served.length).toBeGreaterThan(0);
+					expect(parents(served)).toEqual(parents(expected));
+				}
+			} finally {
+				fullGuest.socket.close();
+				tailGuest.socket.close();
+				historyGuest.socket.close();
+			}
+		} finally {
+			await running.stop();
+			running = await startHost(fixture.sessionManager);
+		}
+	});
+
 	it("answers stale for a cursor that is not on the active branch", async () => {
 		const guest = await RawGuest.connect(running.host.link, { mode: "tail", maxBytes: MIB });
 		try {
