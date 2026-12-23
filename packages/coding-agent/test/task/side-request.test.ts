@@ -493,6 +493,26 @@ describe("startSideRequest", () => {
 		);
 	});
 
+	it("passes the request's images to the child's first model request", async () => {
+		await using h = await fixture();
+		h.script.side.push({ content: ["ok"] });
+		const image = {
+			type: "image" as const,
+			mimeType: "image/png",
+			data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+		};
+
+		const { agentId } = await startSideRequest(h.ctx, { text: "what is this", images: [image] });
+		await h.child(agentId).waitForIdle();
+
+		const messages = h.sideCalls()[0]!.context.messages;
+		const last = messages.at(-1);
+		const blocks = last && last.role === "user" && Array.isArray(last.content) ? last.content : [];
+		// The session re-encodes the image for the model, so the bytes differ; one image block reaches it.
+		expect(blocks.filter(block => block.type === "image")).toHaveLength(1);
+		expect(transcript(messages as AgentMessage[]).at(-1)).toEqual(sideTask("what is this"));
+	});
+
 	it("ends at the last completed turn when the parent is mid-turn after a finished tool round", async () => {
 		await using h = await fixture();
 		await Bun.write(h.dir.join("notes.txt"), "notes\n");
