@@ -23,7 +23,7 @@ import * as path from "node:path";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, ImageContent } from "@oh-my-pi/pi-ai";
 import { getConfigRootDir, logger, toError } from "@oh-my-pi/pi-utils";
-import { takeAutoRejoin } from "@oh-my-pi/pi-wire";
+import { type CompactionFragment, CompactionFragmentAssembler, takeAutoRejoin } from "@oh-my-pi/pi-wire";
 import type { AgentHubRemote, AgentHubRemoteTranscript } from "../modes/view-model/overlays/agent-hub";
 import type { GuestHostActivity } from "../modes/controllers/event-controller";
 import type { InteractiveModeContext } from "../modes/types";
@@ -86,6 +86,25 @@ const TRANSCRIPT_TIMEOUT_MS = 20_000;
 type WelcomeFrame = Extract<CollabFrame, { t: "welcome" }>;
 type SnapshotChunkFrame = Extract<CollabFrame, { t: "snapshot-chunk" }>;
 
+/** A compaction entry arriving as fragments; its place in {@link CollabGuestLink}'s live queue until it completes. */
+interface LiveTransfer {
+	transferId: string;
+	entry?: SessionEntry;
+}
+
+/** Live frames (and unfinished transfers) held behind the snapshot or an earlier transfer. */
+type LiveItem = CollabFrame | LiveTransfer;
+
+/** Whether a held live item is a transfer's place, not a frame (frames carry `t`). */
+function isLiveTransfer(item: LiveItem): item is LiveTransfer {
+	return !("t" in item);
+}
+
+/** Most live items held behind an unfinished compaction transfer. */
+const MAX_HELD_LIVE_ITEMS = 4096;
+/** Most abandoned transfers whose remaining fragments are still ignored. */
+const MAX_STALE_TRANSFERS = 128;
+
 /** Accumulator for an in-flight chunked welcome — see {@link CollabGuestLink}. */
 interface PendingSnapshot {
 	header: WelcomeFrame["header"];
@@ -95,8 +114,6 @@ interface PendingSnapshot {
 	canRewind: boolean;
 	entryCount: number;
 	entries: SessionEntry[];
-	/** Live frames received behind the welcome; they apply on top of the snapshot. */
-	live: CollabFrame[];
 	isResync: boolean;
 	leafId?: string | null;
 }
@@ -260,6 +277,19 @@ export class CollabGuestLink {
 	 * chunk lands (or the snapshot-progress timer fires).
 	 */
 	#pendingSnapshot: PendingSnapshot | null = null;
+	/** Reassembles compaction entries the host sent as `compaction-fragment` frames. */
+	readonly #fragments = new CompactionFragmentAssembler();
+	/** Snapshot-scope transfers still arriving; snapshot chunks may not interleave with them. */
+	#snapshotTransfers = new Map<string, true>();
+	/**
+	 * Live frames held behind the snapshot, in arrival order, and behind an unfinished live
+	 * transfer, which holds its place until its last fragment lands.
+	 */
+	#liveQueue: LiveItem[] = [];
+	#liveTransfers = new Map<string, LiveTransfer>();
+	/** Transfers dropped mid-way, whose remaining fragments are ignored on arrival. */
+	#staleTransfers = new Set<string>();
+	#fragmentProgressTimer: Timer | null = null;
 	/**
 	 * Fires `firstWelcome.reject` from a stalled welcome/snapshot during the
 	 * initial join. Set in {@link join}, cleared on resolve/reject; a stall after
@@ -405,6 +435,7 @@ export class CollabGuestLink {
 				t: "hello",
 				proto: helloProto,
 				name: collabDisplayName(this.#ctx),
+				compactionFragments: true,
 				writeToken: this.#writeToken,
 			});
 		};
@@ -412,6 +443,7 @@ export class CollabGuestLink {
 			this.#syncGeneration++;
 			this.#welcomed = false;
 			this.#pendingSnapshot = null;
+			this.#resetFragments();
 			this.#clearSnapshotProgressTimer();
 			this.#armWelcomeTimer(onWelcomeTimeout);
 			sendHello();
@@ -486,10 +518,18 @@ export class CollabGuestLink {
 						return;
 					}
 					if (frame.t === "snapshot-chunk") {
+						// The host sends a fragmented entry's fragments back to back, so a chunk
+						// that arrives between them is out of order.
+						if (this.#snapshotTransfers.size > 0)
+							throw new Error("Snapshot chunk interleaved with a compaction transfer");
 						const ready = this.#accumulateSnapshotChunk(frame);
 						if (ready) {
 							if (await this.#finalizeSnapshot()) finishJoin();
 						}
+						return;
+					}
+					if (frame.t === "compaction-fragment") {
+						if (await this.#applyFragment(frame)) finishJoin();
 						return;
 					}
 					if (frame.t === "error" && frame.resync) {
@@ -523,33 +563,15 @@ export class CollabGuestLink {
 						return;
 					}
 					// The host sends live traffic alongside the chunks, and all of it
-					// follows the snapshot.
-					if (this.#pendingSnapshot) {
+					// follows the snapshot; it also follows a live compaction transfer
+					// still arriving.
+					if (this.#pendingSnapshot || this.#liveQueue.length > 0) {
 						// Replayed host questions precede the chunks; each one is progress, within a bound.
-						if (frame.t === "ui-request" && this.#snapshotPrefixRemaining > 0) {
+						if (this.#pendingSnapshot && frame.t === "ui-request" && this.#snapshotPrefixRemaining > 0) {
 							this.#snapshotPrefixRemaining--;
 							this.#armSnapshotProgressTimer();
 						}
-						const live = this.#pendingSnapshot.live;
-						let held: CollabFrame = frame;
-						// Consecutive updates of one message merge into the latest, keeping
-						// every streamed delta; another session event in between ends the run.
-						if (frame.t === "event" && frame.event.type === "message_update") {
-							for (let i = live.length - 1; i >= 0; i--) {
-								const prior = live[i];
-								if (prior?.t !== "event") continue;
-								const merged =
-									prior.event.type === "message_update"
-										? mergeMessageUpdates(prior.event, frame.event)
-										: undefined;
-								if (merged) {
-									live.splice(i, 1);
-									held = { t: "event", event: merged };
-								}
-								break;
-							}
-						}
-						live.push(held);
+						this.#holdLive(frame);
 						return;
 					}
 					if (!this.#welcomed) return;
@@ -563,8 +585,14 @@ export class CollabGuestLink {
 						firstWelcome.reject(toError(err));
 						return;
 					}
+					if (frame.t === "compaction-fragment") this.#resetFragments();
 					this.#ctx.showError(`Collab replication failed: ${String(err)}`);
-					if (frame.t === "welcome" || frame.t === "snapshot-chunk" || !this.#welcomed) {
+					if (
+						frame.t === "welcome" ||
+						frame.t === "snapshot-chunk" ||
+						(frame.t === "compaction-fragment" && frame.scope === "snapshot") ||
+						!this.#welcomed
+					) {
 						// The replica never loaded, so there is nothing to keep.
 						this.#restoreAfterDisconnect();
 					} else {
@@ -580,6 +608,7 @@ export class CollabGuestLink {
 			this.#pendingSnapshot = null;
 			this.#clearWelcomeTimer();
 			this.#clearSnapshotProgressTimer();
+			this.#resetFragments();
 			this.#flushPendingTranscripts();
 			if (this.#left) return;
 			if (!joined) {
@@ -654,6 +683,8 @@ export class CollabGuestLink {
 		// The welcome replays every dialog the host still has open to this guest,
 		// whether it answers our hello or a resync the host started itself.
 		this.#clearUiRequests();
+		// It also supersedes whatever the previous one had in flight.
+		this.#resetFragments();
 		this.#pendingSnapshot = {
 			header: frame.header,
 			state: frame.state,
@@ -662,7 +693,6 @@ export class CollabGuestLink {
 			canRewind: frame.rewind === true,
 			entryCount: frame.entryCount,
 			entries: [],
-			live: [],
 			isResync,
 			leafId: frame.leafId,
 		};
@@ -797,21 +827,37 @@ export class CollabGuestLink {
 		this.#ctx.showStatus(
 			pending.isResync ? `Reconnected to collab session${suffix}` : `Joined collab session${suffix}`,
 		);
-		for (const frame of pending.live) {
-			// A replayed frame can start a fresh hello; remaining frames belong to the old snapshot.
-			if (this.#isStale(connection, sync) || !this.#welcomed) return false;
+		await this.#drainLive(connection, sync);
+		return this.#welcomed;
+	}
+
+	/**
+	 * Apply held live items in arrival order, up to the first transfer still arriving.
+	 * A replayed frame can start a fresh hello, which empties the queue: the remaining
+	 * frames belong to the old snapshot. A frame that fails to apply ends the drain and
+	 * loads the replica again.
+	 */
+	async #drainLive(connection: number, sync: number): Promise<void> {
+		while (!this.#isStale(connection, sync) && this.#welcomed && !this.#pendingSnapshot) {
+			const item = this.#liveQueue[0];
+			if (!item) return;
+			let frame: CollabFrame;
+			if (isLiveTransfer(item)) {
+				if (!item.entry) return;
+				frame = { t: "entry", entry: item.entry };
+			} else {
+				frame = item;
+			}
+			this.#liveQueue.shift();
 			try {
-				// A leaf frame redraws the transcript; the frames behind it apply on the branch it selects.
-				const result = this.#applyFrame(frame);
-				if (result) await result;
+				await this.#applyFrame(frame);
 			} catch (err) {
 				logger.warn("collab guest frame apply failed", { type: frame.t, error: String(err) });
 				this.#ctx.showError(`Collab replication failed: ${String(err)}`);
 				this.#requestRejoin?.("replication failed");
-				return false;
+				return;
 			}
 		}
-		return this.#welcomed;
 	}
 
 	/** Render the replica's current branch without abandoning visible rows on render failure. */
@@ -830,6 +876,128 @@ export class CollabGuestLink {
 			throw err;
 		}
 		reconcileGuestSnapshotHostState(this.#ctx, this.state?.isStreaming ?? false, activity);
+	}
+
+	/**
+	 * Hold a live frame behind the snapshot or an unfinished compaction transfer. Consecutive
+	 * updates of one message merge into the latest, keeping every streamed delta; another
+	 * session event in between, or a transfer, ends the run.
+	 */
+	#holdLive(frame: CollabFrame): void {
+		const live = this.#liveQueue;
+		let held = frame;
+		if (frame.t === "event" && frame.event.type === "message_update") {
+			for (let i = live.length - 1; i >= 0; i--) {
+				const prior = live[i];
+				if (!prior || isLiveTransfer(prior)) break;
+				if (prior.t !== "event") continue;
+				const merged =
+					prior.event.type === "message_update" ? mergeMessageUpdates(prior.event, frame.event) : undefined;
+				if (merged) {
+					live.splice(i, 1);
+					held = { t: "event", event: merged };
+				}
+				break;
+			}
+		}
+		if (live.length >= MAX_HELD_LIVE_ITEMS) throw new Error("Collab live frame backlog exceeded its limit");
+		live.push(held);
+	}
+
+	/**
+	 * Take one `compaction-fragment`. A finished snapshot transfer joins the snapshot as an
+	 * entry of its own; a finished live transfer applies as an `entry`, in the order its first
+	 * fragment arrived relative to other live frames.
+	 *
+	 * @returns whether this completed the snapshot and the guest is welcomed, so the join is finished.
+	 * @throws when the fragment is malformed or out of order; the caller discards every transfer.
+	 */
+	async #applyFragment(frame: CompactionFragment): Promise<boolean> {
+		const connection = this.#connectionGeneration;
+		const sync = this.#syncGeneration;
+		// This guest never asks for history pages.
+		if (frame.scope === "history") return false;
+		if (this.#staleTransfers.has(frame.transferId)) {
+			if (frame.part === frame.parts - 1) this.#staleTransfers.delete(frame.transferId);
+			return false;
+		}
+		const pending = this.#pendingSnapshot;
+		if ((!this.#welcomed && !pending) || (frame.scope === "snapshot" && !pending)) {
+			// Left over from a welcome this guest has since replaced.
+			if (frame.part < frame.parts - 1) this.#rememberStaleTransfer(frame.transferId);
+			return false;
+		}
+		// The wire entry type is the stored one without its closed unions; the host sent a stored entry.
+		const entry = this.#fragments.accept(frame) as SessionEntry | undefined;
+		if (frame.scope === "snapshot") {
+			if (!entry) {
+				this.#snapshotTransfers.set(frame.transferId, true);
+				this.#armSnapshotProgressTimer();
+				return false;
+			}
+			this.#snapshotTransfers.delete(frame.transferId);
+			if (!this.#accumulateSnapshotChunk({ t: "snapshot-chunk", entries: [entry], final: false })) return false;
+			return this.#finalizeSnapshot();
+		}
+		let transfer = this.#liveTransfers.get(frame.transferId);
+		if (!transfer) {
+			if (this.#liveQueue.length >= MAX_HELD_LIVE_ITEMS)
+				throw new Error("Collab live frame backlog exceeded its limit");
+			transfer = { transferId: frame.transferId };
+			this.#liveTransfers.set(frame.transferId, transfer);
+			this.#liveQueue.push(transfer);
+		}
+		if (entry) {
+			transfer.entry = entry;
+			this.#liveTransfers.delete(frame.transferId);
+		}
+		if (this.#liveTransfers.size > 0) this.#armFragmentProgressTimer();
+		else this.#clearFragmentProgressTimer();
+		await this.#drainLive(connection, sync);
+		return false;
+	}
+
+	#rememberStaleTransfer(transferId: string): void {
+		this.#staleTransfers.delete(transferId);
+		this.#staleTransfers.add(transferId);
+		for (const id of this.#staleTransfers) {
+			if (this.#staleTransfers.size <= MAX_STALE_TRANSFERS) break;
+			this.#staleTransfers.delete(id);
+		}
+	}
+
+	/**
+	 * Drop every compaction transfer and live frame held behind them. The fragments of a
+	 * transfer that had not finished may still be on their way, and are ignored when they
+	 * arrive instead of being taken for a protocol error.
+	 */
+	#resetFragments(): void {
+		for (const id of this.#snapshotTransfers.keys()) this.#rememberStaleTransfer(id);
+		for (const id of this.#liveTransfers.keys()) this.#rememberStaleTransfer(id);
+		this.#snapshotTransfers.clear();
+		this.#liveTransfers.clear();
+		this.#liveQueue = [];
+		this.#fragments.reset();
+		this.#clearFragmentProgressTimer();
+	}
+
+	/** A live transfer that stops making progress ends in a fresh join, like a stalled snapshot. */
+	#armFragmentProgressTimer(): void {
+		this.#clearFragmentProgressTimer();
+		this.#fragmentProgressTimer = setTimeout(() => {
+			this.#fragmentProgressTimer = null;
+			this.#applyChain = this.#applyChain.then(() => {
+				if (this.#left || this.#liveTransfers.size === 0) return;
+				this.#requestRejoin?.("timed out waiting for a compaction transfer");
+			});
+		}, SNAPSHOT_PROGRESS_TIMEOUT_MS);
+	}
+
+	#clearFragmentProgressTimer(): void {
+		if (this.#fragmentProgressTimer !== null) {
+			clearTimeout(this.#fragmentProgressTimer);
+			this.#fragmentProgressTimer = null;
+		}
 	}
 
 	/** Whether the work begun at these generations was overtaken by a close, a newer hello or leaving. */
@@ -1217,6 +1385,7 @@ export class CollabGuestLink {
 		this.#left = true;
 		this.#joinReject?.(new Error("Collab join cancelled"));
 		this.#clearSnapshotProgressTimer();
+		this.#resetFragments();
 		this.#pendingSnapshot = null;
 		this.#pendingRewinds.clear();
 		this.#socket?.close();

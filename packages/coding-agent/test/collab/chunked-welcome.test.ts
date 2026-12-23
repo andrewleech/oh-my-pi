@@ -30,11 +30,12 @@ const snapshot = {
 		message: { role: "user", content: "x".repeat(16 * 1024), timestamp: 0 },
 	})),
 };
+const hostCtx = hostContext({}, snapshot);
 let link: string;
 
 beforeAll(async () => {
 	installInMemoryRelay();
-	link = (await startHost(hostContext({}, snapshot))).link;
+	link = (await startHost(hostCtx)).link;
 });
 
 afterAll(async () => {
@@ -154,5 +155,63 @@ describe("collab chunked welcome (#3144)", () => {
 		expect(at("replica-activated")).toBeGreaterThanOrEqual(0);
 		expect(at("host-thinking")).toBeGreaterThan(at("replica-activated"));
 		expect(at("status:Joined collab session")).toBeGreaterThan(at("host-thinking"));
+	});
+
+	it("restores an oversized Snapcompact archive to a guest and applies a live one", async () => {
+		const makeArchive = (id: string, parentId: string): SessionEntry =>
+			({
+				type: "compaction",
+				id,
+				parentId,
+				timestamp: "2026-06-20T00:00:01Z",
+				summary: "archive 😀",
+				firstKeptEntryId: parentId,
+				tokensBefore: 100,
+				method: "snapcompact",
+				preserveData: {
+					snapcompact: {
+						text: `start 漢😀 ${"history".repeat(170_000)} end`,
+						frames: [{ data: "aGVsbG8=".repeat(20_000), mimeType: "image/png", cols: 64, rows: 40, chars: 4 }],
+						totalChars: 100,
+						truncatedChars: 0,
+					},
+				},
+			}) as SessionEntry;
+		const before: SessionEntry = {
+			type: "message",
+			id: "before",
+			parentId: null,
+			timestamp: "2026-06-20T00:00:00Z",
+			message: { role: "user", content: "before", timestamp: 0 },
+		};
+		const first = makeArchive("first", before.id);
+		const next = makeArchive("next", first.id);
+		const original = snapshot.entries.splice(0, snapshot.entries.length, before, first);
+		cleanups.push(async () => void snapshot.entries.splice(0, snapshot.entries.length, ...original));
+		let loaded: SessionEntry[] = [];
+		const applied = Promise.withResolvers<SessionEntry>();
+		const guest = new CollabGuestLink(
+			guestContext({
+				session: {
+					switchSession: async (replicaPath: string) => {
+						const lines = (await Bun.file(replicaPath).text()).trimEnd().split("\n");
+						loaded = lines.slice(1).map(line => JSON.parse(line) as SessionEntry);
+						return true;
+					},
+					buildDisplaySessionContext: () => ({ messages: [] }),
+					agent: { replaceMessages: () => {} },
+				},
+				sessionManager: {
+					getEntry: (id: string) => loaded.find(entry => entry.id === id),
+					ingestReplicatedEntry: (entry: SessionEntry) => applied.resolve(entry),
+				},
+			}),
+		);
+		cleanups.push(() => guest.leave("test cleanup").catch(() => {}));
+		await guest.join(link);
+		expect(loaded).toEqual([before, first]);
+		snapshot.entries.push(next);
+		hostCtx.sessionManager.onEntryAppended?.(next as never);
+		expect(await applied.promise).toEqual(next);
 	});
 });
