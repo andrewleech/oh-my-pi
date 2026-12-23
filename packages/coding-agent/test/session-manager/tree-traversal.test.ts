@@ -247,6 +247,46 @@ describe("resolveCutLeaf", () => {
 			tempDir.removeSync();
 		}
 	});
+
+	it("follows tool results on the active branch, not a newer sibling", async () => {
+		const tempDir = TempDir.createSync("@omp-fork-active-batch-");
+		const source = SessionManager.create(tempDir.path(), tempDir.path());
+		let forked: SessionManager | undefined;
+		try {
+			const batch = source.appendMessage(toolCallBatch(["a"]));
+			const activeResult = source.appendMessage(toolResultMsg("a"));
+			source.branch(batch);
+			source.appendMessage(toolResultMsg("a"));
+			source.branch(activeResult);
+			const file = await source.createForkedBranchSessionFile(batch);
+			forked = await SessionManager.open(file, undefined, undefined, { suppressBreadcrumb: true });
+			expect(forked.getBranch().map(entry => entry.id)).toEqual([batch, activeResult]);
+		} finally {
+			await forked?.close();
+			await source.close();
+			tempDir.removeSync();
+		}
+	});
+
+	it("does not extend a cut through a custom user request", async () => {
+		const tempDir = TempDir.createSync("@omp-fork-request-");
+		const source = SessionManager.create(tempDir.path(), tempDir.path());
+		let forked: SessionManager | undefined;
+		try {
+			const batch = source.appendMessage(toolCallBatch(["a"]));
+			const request = source.appendCustomMessageEntry("collab-prompt", "request", true, { from: "guest" }, "user");
+			source.appendMessage(toolResultMsg("a"));
+			expect(source.resolveCutLeaf(batch)).toBe(batch);
+			expect(source.resolveCutLeaf(request)).toBe(request);
+			const file = await source.createForkedBranchSessionFile(request);
+			forked = await SessionManager.open(file, undefined, undefined, { suppressBreadcrumb: true });
+			expect(forked.getBranch().map(entry => entry.id)).toEqual([batch, request]);
+		} finally {
+			await forked?.close();
+			await source.close();
+			tempDir.removeSync();
+		}
+	});
 });
 
 describe("createForkedBranchSessionFile", () => {

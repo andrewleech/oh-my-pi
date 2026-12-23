@@ -5607,9 +5607,13 @@ export class SessionManager {
 	 * only when a later matching result follows them.
 	 */
 	resolveCutLeaf(entryId: string): string {
-		// Context-reset entries end a tool-call batch's cut resolution.
+		// A context reset or a user's request (a message or a custom entry such as a guest prompt) ends a
+		// tool-call batch's cut resolution: results recorded after a request answer calls from before it.
 		const isBatchBoundary = (entry: SessionEntry): boolean =>
-			entry.type === "reset_boundary" || entry.type === "compaction" || entry.type === "branch_summary";
+			entry.type === "reset_boundary" ||
+			entry.type === "compaction" ||
+			entry.type === "branch_summary" ||
+			isUserRequestEntry(entry);
 		const answered = new Set<string>();
 		let batch: AssistantMessage | undefined;
 		const path = this.getBranch(entryId);

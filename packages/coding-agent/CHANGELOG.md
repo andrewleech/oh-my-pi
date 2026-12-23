@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- A fork cut at a Collab guest's request or a skill prompt no longer extends through tool results recorded after that request
 - Collab guests stay on the host's active branch: the host sends its leaf with the snapshot and on every branch change, and guests rebuild their transcript and model context to match
 - Fixed touch prompt action menus closing when releasing a long press
 - Fixed idle native Collab guests ignoring the double-Escape rewind shortcut
