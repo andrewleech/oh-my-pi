@@ -55,7 +55,8 @@ function guest(live = true, entries: SessionEntry[] = [], formSupport = false) {
 	clients.push(client);
 	const apply = client.applyFrameForTest.bind(client);
 	const snap = () => client.getSnapshot();
-	const welcome = (entryCount = 0, readOnly?: boolean) => apply({ ...WELCOME, entryCount, readOnly });
+	const welcome = (entryCount = 0, readOnly?: boolean, extra: Partial<Extract<HostFrame, { t: "welcome" }>> = {}) =>
+		apply({ ...WELCOME, entryCount, readOnly, ...extra });
 	const chunk = (entries: SessionEntry[], final = true) => apply({ t: "snapshot-chunk", entries, final });
 	const event = (event: Event, flush = true) => apply({ t: "event", event }, { flush });
 	const entry = (entry: SessionEntry) => apply({ t: "entry", entry });
@@ -398,6 +399,59 @@ it("does not advertise forms by default on open or rejoin", () => {
 	const hellos = sent.filter(frame => frame.t === "hello");
 	expect(hellos).toHaveLength(2);
 	expect(hellos.every(frame => frame.t === "hello" && !frame.capabilities?.includes("form-v2"))).toBe(true);
+});
+
+it("publishes only the branch leading to the host leaf and follows later leaf changes", () => {
+	const { snap, apply, welcome, chunk } = guest(false);
+	const first = userEntry("e1", "first");
+	const active = { ...message("e2", textMessage("answer")), parentId: "e1" };
+	const sibling = { ...userEntry("e3", "sibling"), parentId: "e1" };
+	welcome(3, false, { rewind: true, leafId: "e2" });
+	chunk([first, active, sibling]);
+	expect(snap().entries.map(entry => entry.id)).toEqual(["e1", "e2"]);
+
+	apply({ t: "leaf", leafId: "e3" });
+	expect(snap().entries.map(entry => entry.id)).toEqual(["e1", "e3"]);
+});
+
+it("sends rewind and resolves the host-provided text and images", async () => {
+	const { sent } = captureSent();
+	const { client, apply, welcome } = guest(false);
+	welcome(0, false, { rewind: true });
+	const result = client.sendRewind("prompt-1");
+	const request = sent.find((frame): frame is Extract<GuestFrame, { t: "rewind" }> => frame.t === "rewind");
+	expect(request).toMatchObject({ t: "rewind", entryId: "prompt-1" });
+	const image: ImageContent = { type: "image", data: "aGk=", mimeType: "image/png" };
+	apply({ t: "rewind-result", reqId: request!.reqId, draft: "unfinished", images: [image], replaceDraft: true });
+	await expect(result).resolves.toEqual({ draft: "unfinished", images: [image], replaceDraft: true });
+});
+
+it("reports unknown action results when a host rejoin interrupts pending rewind and fork requests", async () => {
+	captureSent();
+	const { client, apply, welcome } = guest(false);
+	welcome(0, false, { rewind: true });
+	const rewind = client.sendRewind("entry");
+	const fork = client.sendFork("entry", "branch");
+	apply(REJOIN);
+	const error = "the host session reloaded; the action result is unknown, check before retrying";
+	await expect(rewind).rejects.toThrow(error);
+	await expect(fork).rejects.toThrow(error);
+});
+
+it("sends rewind to an assistant entry and leaves the draft alone when the host does not replace it", async () => {
+	const { sent } = captureSent();
+	const { client, apply, welcome } = guest(false);
+	welcome(0, false, { rewind: true });
+	const result = client.sendRewind("tool-result-2");
+	const request = sent.find((frame): frame is Extract<GuestFrame, { t: "rewind" }> => frame.t === "rewind");
+	expect(request).toMatchObject({ t: "rewind", entryId: "tool-result-2" });
+	apply({ t: "rewind-result", reqId: request!.reqId, replaceDraft: false });
+	await expect(result).resolves.toEqual({ draft: undefined, images: undefined, replaceDraft: false });
+});
+
+it("rejects rewind when the host does not advertise writable rewind support", async () => {
+	const { client } = guest();
+	await expect(client.sendRewind("prompt-1")).rejects.toThrow("does not support rewind");
 });
 
 it("restarts the snapshot timeout on progress and cancels it once the advertised count arrives", () => {

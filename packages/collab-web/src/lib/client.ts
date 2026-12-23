@@ -91,6 +91,7 @@ export interface GuestSnapshot {
 	working: boolean;
 	/** True when this guest joined through a read-only (view) link. */
 	readOnly: boolean;
+	canRewind: boolean;
 	/** Pending host-side UI request (`ask` select/editor) this guest can answer. */
 	uiRequest: CollabUiRequest | null;
 	uiFormStatus: "idle" | "pending" | "rejected";
@@ -195,6 +196,18 @@ interface PendingValue {
 	resolve: (result: ValueResult) => void;
 }
 
+export interface RewindResult {
+	draft?: string;
+	images?: ImageContent[];
+	replaceDraft?: boolean;
+}
+
+interface PendingAction<T> {
+	resolve: (value: T) => void;
+	reject: (error: Error) => void;
+	timer: Timer;
+}
+
 export class GuestClient {
 	readonly #socket: CollabSocket;
 	readonly #name: string;
@@ -205,6 +218,8 @@ export class GuestClient {
 	readonly #pendingTranscripts = new Map<number, PendingTranscript>();
 	/** Keyed by the reqId of the slice in flight. */
 	readonly #pendingValues = new Map<number, PendingValue>();
+	readonly #pendingRewinds = new Map<number, PendingAction<RewindResult>>();
+	readonly #pendingForks = new Map<number, PendingAction<void>>();
 	#reqSeq = 0;
 	#noticeSeq = 0;
 	#everConnected = false;
@@ -259,6 +274,7 @@ export class GuestClient {
 	#activeTools: ReadonlyMap<string, ActiveTool> = new Map();
 	#working = false;
 	#readOnly = false;
+	#canRewind = false;
 	#hasHostLeaf = false;
 	#hostLeafId: string | null = null;
 	#uiRequest: CollabUiRequest | null = null;
@@ -352,6 +368,31 @@ export class GuestClient {
 
 	sendAbort(): void {
 		this.#socket.send({ t: "abort" });
+	}
+	sendRewind(entryId: string): Promise<RewindResult> {
+		if (!this.#canRewind) return Promise.reject(new Error("the host does not support rewind"));
+		const reqId = ++this.#reqSeq;
+		const { promise, resolve, reject } = Promise.withResolvers<RewindResult>();
+		const timer = setTimeout(() => {
+			this.#pendingRewinds.delete(reqId);
+			reject(new Error("the host did not answer the rewind request"));
+		}, 30_000);
+		this.#pendingRewinds.set(reqId, { resolve, reject, timer });
+		this.#socket.send({ t: "rewind", reqId, entryId });
+		return promise;
+	}
+
+	sendFork(entryId: string, name: string): Promise<void> {
+		if (!this.#canRewind) return Promise.reject(new Error("the host does not support forking"));
+		const reqId = ++this.#reqSeq;
+		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		const timer = setTimeout(() => {
+			this.#pendingForks.delete(reqId);
+			reject(new Error("the host did not answer the fork request"));
+		}, 30_000);
+		this.#pendingForks.set(reqId, { resolve, reject, timer });
+		this.#socket.send({ t: "fork", reqId, entryId, name });
+		return promise;
 	}
 
 	/** The `.`/`c` continue shortcut: the host resumes its agent, interrupting a running turn first. */
@@ -501,6 +542,8 @@ export class GuestClient {
 		}
 		this.#clearSnapshotProgressTimer();
 		this.#pendingSnapshot = null;
+		// The host may have run a rewind or fork before it dropped this guest, and its result is gone.
+		this.#failPendingActions("the host session reloaded; the action result is unknown, check before retrying");
 		this.#clearUiRequests();
 		this.#welcomed = false;
 		this.#phase = "reconnecting";
@@ -542,6 +585,7 @@ export class GuestClient {
 		// The host discards this peer's queued replies with the connection.
 		this.#dropPendingHistory(null);
 		this.#failPendingValues("connection lost; try again");
+		this.#failPendingActions("connection lost; try again");
 		if (this.#phase === "ended") return;
 		if (willReconnect) {
 			if (interrupted) this.#pushNotice("error", "compaction transfer interrupted; reconnecting");
@@ -573,6 +617,7 @@ export class GuestClient {
 		this.#failPendingTranscripts();
 		this.#dropPendingHistory(null);
 		this.#failPendingValues("the session ended");
+		this.#failPendingActions("the session ended");
 		this.#clearUiRequests();
 		this.#commit();
 		this.#socket.close();
@@ -716,6 +761,19 @@ export class GuestClient {
 		}
 	}
 
+	#failPendingActions(message: string): void {
+		for (const pending of this.#pendingRewinds.values()) {
+			clearTimeout(pending.timer);
+			pending.reject(new Error(message));
+		}
+		this.#pendingRewinds.clear();
+		for (const pending of this.#pendingForks.values()) {
+			clearTimeout(pending.timer);
+			pending.reject(new Error(message));
+		}
+		this.#pendingForks.clear();
+	}
+
 	#armSnapshotProgressTimer(): void {
 		this.#clearSnapshotProgressTimer();
 		this.#snapshotProgressTimer = setTimeout(() => {
@@ -819,6 +877,7 @@ export class GuestClient {
 				this.#header = frame.header;
 				this.#hasHostLeaf = frame.leafId !== undefined;
 				this.#hostLeafId = frame.leafId ?? null;
+				this.#canRewind = frame.rewind === true && frame.readOnly !== true;
 				if (frame.entryCount === 0) {
 					this.#entries = [];
 					this.#publishedEntries = [];
@@ -841,6 +900,7 @@ export class GuestClient {
 							error: null,
 						}
 					: null;
+				this.#failPendingActions("the host session reloaded; try again");
 				this.#state = frame.state;
 				this.#agents = agents;
 				this.#stream = null;
@@ -1116,6 +1176,24 @@ export class GuestClient {
 				}
 				break;
 			}
+			case "rewind-result": {
+				const pending = this.#pendingRewinds.get(frame.reqId);
+				if (!pending) return;
+				this.#pendingRewinds.delete(frame.reqId);
+				clearTimeout(pending.timer);
+				if (frame.error !== undefined) pending.reject(new Error(frame.error));
+				else pending.resolve({ draft: frame.draft, images: frame.images, replaceDraft: frame.replaceDraft });
+				break;
+			}
+			case "fork-result": {
+				const pending = this.#pendingForks.get(frame.reqId);
+				if (!pending) return;
+				this.#pendingForks.delete(frame.reqId);
+				clearTimeout(pending.timer);
+				if (frame.error !== undefined) pending.reject(new Error(frame.error));
+				else pending.resolve();
+				break;
+			}
 			case "bye":
 				this.#end(frame.reason);
 				return; // #end already committed
@@ -1358,6 +1436,7 @@ export class GuestClient {
 			activeTools: this.#activeTools,
 			working: this.#working,
 			readOnly: this.#readOnly,
+			canRewind: this.#canRewind,
 			uiRequest: this.#uiRequest,
 			uiFormStatus: this.#uiFormStatus,
 			notices: this.#notices,
