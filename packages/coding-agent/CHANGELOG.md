@@ -17,6 +17,8 @@
 - A Collab host no longer sends the result of a rewind or fork to a guest that rejoined after requesting it, and a rejoined guest's fork is no longer blocked by its earlier connection's fork
 - Collab hosts accept a Snapcompact-from-here request from a writable guest, archiving the selected prompt through the active leaf while earlier messages leave the model context
 - Collab hosts accept a Snapcompact-from-here request from a writable guest, archiving the selected user prompt or assistant reply through the active leaf while earlier messages, compaction summaries and context notes leave the model context; failed assistant replies that show text stay in the archive, and the host persists the archive before it reports success
+- Terminal Collab guests redraw their transcript when the host finishes a Snapcompact from a selected entry
+- A Collab host refuses a Snapcompact request while a guest rewind runs, and a rewind request while a Snapcompact runs
 
 ## [19.8.8] - 2026-12-21
 

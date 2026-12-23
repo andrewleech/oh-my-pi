@@ -50,6 +50,7 @@ interface HostState {
 	sessionId: string;
 	isStreaming: boolean;
 	hasWakeSources?: boolean;
+	hasAdmittedSubmission?: boolean;
 	transition?: Promise<void>;
 	showStatus: string[];
 	prompts: string[];
@@ -105,6 +106,9 @@ function makeHostContext(): { ctx: InteractiveModeContext; state: HostState } {
 			},
 			get isStreaming() {
 				return state.isStreaming;
+			},
+			get hasAdmittedSubmission() {
+				return state.hasAdmittedSubmission === true;
 			},
 			get wakeSources() {
 				return state.hasWakeSources ? {} : undefined;
@@ -893,6 +897,10 @@ describe("collab host registry lifecycle (#6099)", () => {
 		expect((await request(writer, 8, "selected")).error).toBe("Session is busy");
 		expect(state.snapcompactCalls).toEqual([]);
 		state.hasWakeSources = false;
+		state.hasAdmittedSubmission = true;
+		expect((await request(writer, 9, "selected")).error).toBe("Session is busy");
+		expect(state.snapcompactCalls).toEqual([]);
+		state.hasAdmittedSubmission = false;
 		expect((await request(writer, 3, "off-branch")).error).toBeTruthy();
 		expect((await request(writer, 4, "invalid")).error).toBeTruthy();
 		expect(await request(writer, 5, "selected")).toEqual({ t: "snapcompact-from-result", reqId: 5 });
@@ -914,6 +922,56 @@ describe("collab host registry lifecycle (#6099)", () => {
 			expect(await writer.until("snapcompact-from-result")).toEqual({ t: "snapcompact-from-result", reqId: 6 });
 		} finally {
 			release.resolve();
+		}
+	});
+
+	it("refuses Snapcompact while a rewind runs and a rewind while Snapcompact runs", async () => {
+		const { ctx, state } = makeHostContext();
+		const prompt = transcriptEntry("prompt", "user");
+		const reply = transcriptEntry("reply", "assistant");
+		state.entries = [prompt, reply];
+		state.branchEntries = [prompt, reply];
+		state.leafId = reply.id;
+		await start(ctx);
+		const writer = await joinWelcomed(host!.link, { name: "writer" });
+		const other = await joinWelcomed(host!.link, { name: "other" });
+		const snapcompact = async (guest: typeof writer, reqId: number) => {
+			guest.send({ t: "snapcompact-from", reqId, entryId: "selected" });
+			return await guest.until("snapcompact-from-result");
+		};
+
+		const rewindEntered = Promise.withResolvers<void>();
+		const rewindRelease = Promise.withResolvers<void>();
+		Object.assign(ctx.session, {
+			navigateTree: async () => {
+				rewindEntered.resolve();
+				await rewindRelease.promise;
+				return { cancelled: false, editorText: "restore prompt", editorImages: [] };
+			},
+		});
+		const rewind = requestRewind(writer, 1, prompt.id);
+		await rewindEntered.promise;
+		expect((await snapcompact(other, 2)).error).toBe("Session is busy");
+		expect(state.snapcompactCalls).toEqual([]);
+		rewindRelease.resolve();
+		expect((await rewind).error).toBeUndefined();
+
+		const snapEntered = Promise.withResolvers<void>();
+		const snapRelease = Promise.withResolvers<void>();
+		const held = spyOn(ctx.session, "snapcompactFrom").mockImplementation(async () => {
+			snapEntered.resolve();
+			await snapRelease.promise;
+			return {} as never;
+		});
+		try {
+			writer.send({ t: "snapcompact-from", reqId: 3, entryId: "selected" });
+			await snapEntered.promise;
+			expect((await requestRewind(other, 4, prompt.id)).error).toBe("Snapcompact is still running");
+			snapRelease.resolve();
+			expect(await writer.until("snapcompact-from-result")).toEqual({ t: "snapcompact-from-result", reqId: 3 });
+			expect(held).toHaveBeenCalledTimes(1);
+		} finally {
+			snapRelease.resolve();
 		}
 	});
 });

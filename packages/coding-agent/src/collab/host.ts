@@ -1326,11 +1326,13 @@ export class CollabHost {
 		}
 		if (
 			this.#snapcompactInProgress ||
+			this.#rewindRunning ||
 			session.isStreaming ||
 			session.isCompacting ||
 			session.isAborting ||
 			session.isSessionTransitioning ||
 			session.isRetrying ||
+			session.hasAdmittedSubmission ||
 			session.wakeSources !== undefined
 		) {
 			reply("Session is busy");
@@ -1476,6 +1478,7 @@ export class CollabHost {
 		if (this.#ctx.session.isSessionTransitioning) return reject("rewind is unavailable during a session transition");
 		if (this.#ctx.focusedAgentId) return reject("rewind is unavailable while viewing a subagent");
 		if (this.#rewindRunning) return reject("another rewind is still running");
+		if (this.#snapcompactInProgress) return reject("Snapcompact is still running");
 		const entry = this.#ctx.sessionManager.getEntry(entryId);
 		if (
 			!entry ||
