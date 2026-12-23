@@ -258,6 +258,92 @@ describe("createExtensionModelQuery", () => {
 		expect(cleared.roles.find(role => role.id === "smol")?.selector).toBeNull();
 	});
 
+	test("setRole keeps the explicit thinking suffix of the default role when the selector has none", async () => {
+		using tempDir = TempDir.createSync("@omp-model-role-suffix-");
+		const agentDir = tempDir.join("agent");
+		const cwd = tempDir.join("project");
+		fs.mkdirSync(agentDir, { recursive: true });
+		fs.mkdirSync(cwd, { recursive: true });
+		const settings = await Settings.loadIsolated({ cwd, agentDir });
+		settings.setModelRole("default", "anthropic/claude-opus-4-8:high");
+		await settings.flush();
+		let active: Model<Api> | undefined = claude;
+		const q = createExtensionModelQuery(registry(), settings, () => active, {
+			setModel: async next => {
+				active = next;
+				return { switched: true };
+			},
+			setThinkingLevel: () => {},
+			getAvailableModels: () => available,
+			getScopedModels: () => [],
+			setModelPreset: () => {},
+		});
+
+		await q.setRole("default", "openai/gpt-5.4");
+
+		expect(active).toBe(gpt);
+		expect(settings.getGlobalModelRole("default")).toBe("openai/gpt-5.4:high");
+	});
+
+	test("setRole leaves a default role without a suffix bare", async () => {
+		using tempDir = TempDir.createSync("@omp-model-role-no-suffix-");
+		const agentDir = tempDir.join("agent");
+		const cwd = tempDir.join("project");
+		fs.mkdirSync(agentDir, { recursive: true });
+		fs.mkdirSync(cwd, { recursive: true });
+		const settings = await Settings.loadIsolated({ cwd, agentDir });
+		settings.setModelRole("default", "anthropic/claude-opus-4-8");
+		await settings.flush();
+		const q = createExtensionModelQuery(registry(), settings, () => claude, {
+			setModel: async () => ({ switched: true }),
+			setThinkingLevel: () => {},
+			getAvailableModels: () => available,
+			getScopedModels: () => [],
+			setModelPreset: () => {},
+		});
+
+		await q.setRole("default", "openai/gpt-5.4");
+
+		expect(settings.getGlobalModelRole("default")).toBe("openai/gpt-5.4");
+	});
+
+	test("resetting the default role resolves its fallback inside the session scope and tells upstream pins apart", async () => {
+		using tempDir = TempDir.createSync("@omp-model-role-scope-");
+		const agentDir = tempDir.join("agent");
+		const cwd = tempDir.join("project");
+		fs.mkdirSync(agentDir, { recursive: true });
+		fs.mkdirSync(cwd, { recursive: true });
+		const settings = await Settings.loadIsolated({ cwd, agentDir });
+		settings.setModelRole("default", "openrouter/vendor/model");
+		await settings.flush();
+		cfgModelRoleStorage.set(settings, "project");
+		await settings.flush();
+		const pinned = (upstream: string): Model<Api> =>
+			({
+				...model("vendor/model", "openrouter"),
+				compat: { openRouterRouting: { only: [upstream] } },
+			}) as Model<Api>;
+		const alpha = pinned("alpha");
+		const beta = pinned("beta");
+		let active: Model<Api> | undefined = alpha;
+		const switchedTo: Model<Api>[] = [];
+		const q = createExtensionModelQuery(registry(), settings, () => active, {
+			setModel: async next => {
+				switchedTo.push(next);
+				active = next;
+				return { switched: true };
+			},
+			setThinkingLevel: () => {},
+			getAvailableModels: () => [alpha, beta],
+			getScopedModels: () => [{ model: beta }],
+			setModelPreset: () => {},
+		});
+
+		await q.setRole("default", null);
+
+		expect(switchedTo).toEqual([beta]);
+	});
+
 	test("family() groups a vendor's point releases and separates vendors", () => {
 		const q = createExtensionModelQuery(registry(), undefined, () => undefined);
 		expect(q.family(claude)).toBe(q.family(claudePrev));

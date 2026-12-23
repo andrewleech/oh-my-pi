@@ -1,4 +1,5 @@
 import type { Api, Model } from "@oh-my-pi/pi-ai";
+import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { parseModelString, formatModelSelectorValue } from "../../config/model-selector";
@@ -13,7 +14,7 @@ import { cfgDefaultThinkingLevel } from "../../session/settings";
 import { cfgModelRoleStorage } from "../../config/model-settings";
 import { formatModelRoleAlias, getKnownRoleIds, getRoleInfo, roleCandidatePool } from "../../config/model-roles";
 import { editSessionModelRole, sessionModelPresetInEffect, withModelRoleMutation } from "../../config/model-presets";
-import { resolveModelRoleValue } from "../../config/model-resolver";
+import { extractExplicitThinkingSelector, resolveModelRoleValue, scopeAllowList } from "../../config/model-resolver";
 import type { ModelRegistry } from "../../config/model-registry";
 import type { Settings } from "../../config/settings";
 import type { ExtensionModelRoleActions, ModelRoleInfo, ModelRolesConfiguration, RoleModel } from "./types";
@@ -96,6 +97,21 @@ function roleModel(model: Model<Api>): RoleModel {
 		name: model.name,
 		thinkingLevels: thinkingLevels.map(String),
 	};
+}
+
+/** The explicit thinking selector a role value already carries; model ids that contain a suffix-like tail stay literal. */
+function existingExplicitThinking(
+	value: string | undefined,
+	settings: Settings,
+	models: readonly Model<Api>[],
+): ConfiguredThinkingLevel | undefined {
+	return extractExplicitThinkingSelector(value, settings, {
+		isLiteralModelId: (provider, id) => {
+			if (provider !== undefined) return models.some(model => model.provider === provider && model.id === id);
+			const lowerId = id.toLowerCase();
+			return models.some(model => model.id.toLowerCase() === lowerId);
+		},
+	});
 }
 
 export async function setExtensionModelRole(
@@ -222,7 +238,18 @@ export async function assignModelRole(
 			(provenance === "runtime" && settings.isProjectModelRoleRuntimeOverrideActive("default")));
 	const shadowedProject =
 		cfgModelRoleStorage.get(settings) === "project" && targetScope === "project" && provenance === "overlay";
-	const persistedSelector = formatModelSelectorValue(selector, concreteThinking);
+	// An assignment without a thinking level keeps the explicit suffix the role already has.
+	const existingValue = shadowedGlobal
+		? settings.getGlobalModelRole("default")
+		: shadowedProject
+			? settings.getProjectModelRole("default")
+			: settings.getModelRole("default");
+	const persistedSelector = formatModelSelectorValue(
+		selector,
+		isAuto || concreteThinking !== undefined
+			? concreteThinking
+			: existingExplicitThinking(existingValue, settings, session.getAvailableModels()),
+	);
 	if (shadowedGlobal) {
 		settings.setModelRole("default", persistedSelector);
 		if (isAuto) cfgDefaultThinkingLevel.set(settings, AUTO_THINKING);
@@ -267,12 +294,12 @@ export async function clearModelRole(
 	const fallbackRoleValue = settings.getModelRole("default");
 	const fallbackProvenance = settings.getModelRoleProvenance("default");
 	if (!fallbackRoleValue || (fallbackProvenance !== "project" && fallbackProvenance !== "global")) return undefined;
-	const scopedModels = session.scopedModels?.map(entry => entry.model) ?? [];
-	const availableModels = scopedModels.length > 0 ? scopedModels : session.getAvailableModels();
+	const availableModels =
+		session.scopedModels && session.scopedModels.length > 0
+			? scopeAllowList(session.scopedModels)
+			: session.getAvailableModels();
 	const resolved = resolveModelRoleValue(fallbackRoleValue, availableModels, { settings });
-	const live = session.model;
-	const liveDiffers =
-		!live || !resolved.model || live.provider !== resolved.model.provider || live.id !== resolved.model.id;
+	const liveDiffers = !routedModelsAreEqual(session.model, resolved.model);
 	if (!resolved.model || (fallbackRoleValue === previousEffectiveRoleValue && !liveDiffers)) return undefined;
 
 	const fallbackModel = resolved.model;
