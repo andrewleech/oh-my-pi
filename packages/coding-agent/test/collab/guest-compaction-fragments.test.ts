@@ -78,6 +78,8 @@ interface Room {
 	helloCount(count: number): Promise<void>;
 	/** Entries the guest ingested live, in order. */
 	ingested: SessionEntry[];
+	/** Leaves the guest selected on its replica, in order. */
+	branched: string[];
 	errors: string[];
 	send(frame: CollabFrame): void;
 	welcome(over?: Partial<Welcome>): void;
@@ -131,6 +133,8 @@ async function room(snapshot?: (send: Room["send"]) => void, entries: SessionEnt
 
 	const ingested: SessionEntry[] = [];
 	const errors: string[] = [];
+	const branched: string[] = [];
+	let leaf: string | null = null;
 	const sentinels = new Map<string, () => void>();
 	let seq = 0;
 	const ctx = guestContext({
@@ -150,6 +154,11 @@ async function room(snapshot?: (send: Room["send"]) => void, entries: SessionEnt
 		sessionManager: {
 			getEntry: (id: string) => ingested.find(entry => entry.id === id),
 			ingestReplicatedEntry: (entry: SessionEntry) => ingested.push(entry),
+			getLeafId: () => leaf,
+			branch: (id: string) => {
+				leaf = id;
+				branched.push(id);
+			},
 		},
 	});
 	const guest = new CollabGuestLink(ctx);
@@ -170,6 +179,7 @@ async function room(snapshot?: (send: Room["send"]) => void, entries: SessionEnt
 			return promise;
 		},
 		ingested,
+		branched,
 		errors,
 		send,
 		welcome,
@@ -208,6 +218,35 @@ describe("guest compaction transfers", () => {
 		expect(joined.ingested.map(entry => entry.id)).toEqual(["first", "plain", "second", "later"]);
 		expect(joined.ingested[0]).toEqual(first);
 		expect(joined.ingested[2]).toEqual(second);
+	});
+
+	it("applies a leaf frame behind a live transfer only once the entry it names is in", async () => {
+		const joined = await room();
+		await joined.join;
+		const big = archive("big", "root");
+		const frames = fragments(big, "live", "i".repeat(32));
+		expect(frames.length).toBeGreaterThan(2);
+
+		joined.send(frames[0]!);
+		// The host's leaf is the archive still arriving: the guest does not hold it yet.
+		joined.send({ t: "leaf", leafId: big.id });
+		for (const fragment of frames.slice(1)) joined.send(fragment);
+		await joined.barrier();
+		expect(joined.ingested.map(entry => entry.id)).toEqual(["big"]);
+		expect(joined.branched).toEqual(["big"]);
+		expect(joined.hellos).toHaveLength(1);
+		expect(joined.errors.filter(error => !error.includes("__barrier_"))).toEqual([]);
+	});
+
+	it("loads the replica again when a held leaf frame names an entry the replica lacks", async () => {
+		const joined = await room();
+		await joined.join;
+		const frames = fragments(archive("big", "root"), "live", "j".repeat(32));
+		joined.send(frames[0]!);
+		joined.send({ t: "leaf", leafId: "elsewhere" });
+		for (const fragment of frames.slice(1)) joined.send(fragment);
+		await joined.helloCount(2);
+		expect(joined.branched).toEqual([]);
 	});
 
 	it("applies live traffic that arrived behind the snapshot, and its fragmented entries, once the replica is active", async () => {
