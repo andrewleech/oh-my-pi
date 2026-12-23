@@ -267,6 +267,27 @@ describe("host serving compaction fragments", () => {
 		expect(legacy.frames.some(frame => frame.t === "compaction-fragment")).toBe(false);
 	});
 
+	it("moves a guest's leaf with a fragmented entry instead of sending a leaf frame ahead of its fragments", async () => {
+		const before = message("before", null);
+		const room = await startRoom([before]);
+		const guest = await connect(room, { compactionFragments: true });
+		const welcome = (await guest.until(frame => frame.t === "welcome")) as Welcome;
+		expect(welcome.leafId).toBe("before");
+		await guest.until(frame => frame.t === "snapshot-chunk" && frame.final);
+
+		// The archive is the host's leaf. The guest takes that leaf from the entry once its fragments
+		// are in, so no `leaf` frame may name it while they are still arriving.
+		const big = archive("live", before.id);
+		room.append(big);
+		await guest.until(frame => frame.t === "compaction-fragment" && frame.part === frame.parts - 1);
+		// A frame queued behind the fragments proves the host had its chance to send a `leaf` frame by now.
+		const next = message("next", big.id);
+		room.append(next);
+		await guest.until(frame => frame.t === "entry" && frame.entry.id === "next");
+		expect(guest.frames.filter(frame => frame.t === "leaf")).toEqual([]);
+		expect(delivered(guest.frames, "live")).toEqual([big, next]);
+	});
+
 	it("reads persisted frame blobs back into the archive it sends", async () => {
 		const before = message("before", null);
 		const big = archive("big", before.id, BLOB_REF);

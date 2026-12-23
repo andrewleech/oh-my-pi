@@ -860,8 +860,10 @@ export class CollabHost {
 						this.#send({ t: "event", event: oversizedEntryNotice(entry.type) });
 					}
 					this.#socket?.send(encodeEntryFrame(bounded.json));
-					this.#guestLeafId = entry.id;
 				}
+				// The entry itself moves a guest's leaf, fragmented or not: a `leaf` frame for it
+				// would reach a guest that is still reassembling the entry's fragments.
+				this.#guestLeafId = entry.id;
 			}
 			// Model/thinking/title changes land as entries while idle; refresh
 			// guest state promptly (debounce + JSON diff dedupe).
