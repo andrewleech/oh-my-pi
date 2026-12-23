@@ -435,3 +435,29 @@ it("supersedes queued tool-call updates without overflowing a stalled uplink", a
 	const updates = framesOf("guest").filter(frame => frame.t === "event" && frame.event.type === "message_update");
 	expect(updates.length).toBeLessThan(300);
 }, 20_000);
+
+it("welcomes a resynced guest with the same fields as its first welcome", async () => {
+	const { probe, join, framesOf, ended, emit, snapshot } = await startHost(96, true);
+	const hostWs = probe.hostSocket();
+	join("full");
+	join("tail", { mode: "tail", maxBytes: 64 * 1024 });
+	const welcomes = (who: string): Extract<CollabFrame, { t: "welcome" }>[] =>
+		framesOf(who).filter((frame): frame is Extract<CollabFrame, { t: "welcome" }> => frame.t === "welcome");
+	await drainUntil(
+		hostWs,
+		() => framesOf("full").some(isFinalChunk) && framesOf("tail").some(isFinalChunk),
+		"the guests never finished joining",
+	);
+	hostWs.bufferedAmount = HIGH_WATER_MARK;
+	flood(emit, OVERFLOW);
+	await drainUntil(hostWs, () => welcomes("full").length > 1 && welcomes("tail").length > 1, "the guests were never resynced");
+	expect(ended()).toEqual([]);
+	for (const who of ["full", "tail"]) {
+		const [first, resync] = welcomes(who);
+		// Every field a feature adds to the welcome must reach a resync too; only live state may differ.
+		expect({ ...resync, state: undefined, agents: undefined }).toEqual({ ...first, state: undefined, agents: undefined });
+		// A joining guest and a resynced one both learn the host's active leaf.
+		expect(first?.leafId).toBe(snapshot.entries.at(-1)?.id);
+	}
+	expect(welcomes("tail")[0]?.history).toBeDefined();
+}, 20_000);

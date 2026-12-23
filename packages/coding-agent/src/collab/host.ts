@@ -1197,76 +1197,32 @@ export class CollabHost {
 		const canWrite = this.#verifyWriteToken(writeToken);
 		const firstPeer = this.#peers.size === 0;
 		const registered = this.#peers.get(fromPeer);
-		const tailRequest = parseTailRequest(snapshotRequest);
-		const tail = tailRequest ? this.#selectTail(tailRequest.maxBytes) : null;
 		const peer: CollabPeer = {
 			name: cleanName,
 			canWrite,
 			fetches: 0,
 			paging: false,
-			tailRequest,
-			tail: tail !== null,
+			tailRequest: parseTailRequest(snapshotRequest),
+			tail: false,
 			values: new Map(),
 		};
 		this.#peers.set(fromPeer, peer);
 		const socket = this.#socket;
 		if (!socket) return;
-		// Serialize the snapshot synchronously so host rewrites cannot leak into it.
-		// Live traffic after the welcome may interleave with its chunks.
-		const snapshot = tail ?? this.#ctx.sessionManager.snapshotForReplication();
-		const leafId = wireAncestorId(this.#ctx.sessionManager.getLeafId(), id =>
-			this.#ctx.sessionManager.getEntry(id),
-		);
-		const snapshotEntries = this.#serializeSnapshotEntries(
-			snapshot.entries
-				.filter(isWireSessionEntry)
-				.map(entry => linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id))),
-		);
-		const state = this.#buildState();
-		const welcome = encodeFrame({
-			t: "welcome",
-			proto: COLLAB_PROTO,
-			header: snapshot.header,
-			state,
-			agents: this.#snapshotAgents(),
-			entryCount: snapshotEntries.json.length,
-			readOnly: canWrite ? undefined : true,
-			leafId,
-			history: tail?.history,
-		});
-		// Welcome, replayed asks and chunks are one queue entry: up to
-		// MAX_PENDING_UI_REQUESTS asks would exceed the peer's share on their own.
-		const replayed = canWrite ? [...this.#pendingUi.values()].filter(pending => !pending.responsePending) : [];
-		const asks = replayed.map(pending => pending.frame);
-		let retainedBytes = Buffer.byteLength(welcome);
-		for (const bytes of snapshotEntries.bytes) retainedBytes += bytes;
-		for (const ask of asks) retainedBytes += Buffer.byteLength(ask);
-		if (
-			!socket.sendBatch(
-				this.#welcomeBatch(welcome, snapshotEntries, asks, true),
-				fromPeer,
-				retainedBytes,
-				true,
-				1 + asks.length,
-			)
-		) {
+		// A joining guest is welcomed by the path a resync uses, so both carry the same fields, asks and bookkeeping.
+		const { state, admitted } = this.#welcome(socket, [[fromPeer, peer]], peerId => {
 			// The guest applies nothing before a welcome, so record nothing for it either.
-			if (registered) this.#peers.set(fromPeer, registered);
-			else this.#peers.delete(fromPeer);
-			logger.debug("collab: welcome batch was not admitted; leaving the peer unregistered", { fromPeer });
-			return;
-		}
+			if (registered) this.#peers.set(peerId, registered);
+			else this.#peers.delete(peerId);
+			logger.debug("collab: welcome batch was not admitted; leaving the peer unregistered", { fromPeer: peerId });
+		});
+		if (!admitted.has(fromPeer)) return;
 		// State broadcasts pause while no guest is joined, so the dedupe baseline
 		// may predate this welcome; with no other peer to keep current, the welcome
 		// becomes the baseline.
 		if (firstPeer) this.#lastStateJson = JSON.stringify(state);
-		this.#guestLeafId = leafId;
-		if (canWrite) {
-			for (const pending of replayed) pending.recipients.add(fromPeer);
-		} else {
-			// A hello without the write token demotes the peer; it can no longer answer.
-			this.#dropAskRecipient(fromPeer);
-		}
+		// A hello without the write token demotes the peer; it can no longer answer.
+		if (!canWrite) this.#dropAskRecipient(fromPeer);
 		// A guest re-joining (after a stale history cursor, say) never left.
 		if (!rejoin) {
 			this.#ctx.session.emitNotice(
@@ -1280,9 +1236,9 @@ export class CollabHost {
 	}
 
 	/**
-	 * Send guests a welcome, any questions they can answer, and the snapshot;
-	 * returns the state the welcomes carried. A guest that asked for a
-	 * tail at hello gets the recent end of the active branch within its budget,
+	 * Send guests a welcome, any questions they can answer, and the snapshot. Every welcome, a joining
+	 * guest's and a resync's alike, is built here, so a field or step a feature adds to one reaches both.
+	 * A guest that asked for a tail at hello gets the recent end of the active branch within its budget,
 	 * any other the full snapshot. Each snapshot is serialized once and shared
 	 * by every chunk train that sends it, and each train replaces any snapshot
 	 * still queued for its guest.
@@ -1294,10 +1250,20 @@ export class CollabHost {
 	 * guest applies on top. Host rewrites of an entry in place cannot leak into it
 	 * later either, so the live entries are read without a defensive deep copy.
 	 * Chunk frames are assembled from these strings only as the transport drains.
+	 *
+	 * @param refused called for a guest whose batch the queue refused; by default it is shed and told to rejoin.
+	 * @returns the state the welcomes carried and the guests whose batch the queue admitted.
 	 */
-	#welcome(socket: CollabSocket, guests: readonly (readonly [number, CollabPeer])[]): CollabSessionState {
+	#welcome(
+		socket: CollabSocket,
+		guests: readonly (readonly [number, CollabPeer])[],
+		refused: (peerId: number) => void = peerId => this.#handlePeerOverload(peerId),
+	): { state: CollabSessionState; admitted: ReadonlySet<number> } {
 		const state = this.#buildState();
 		const agents = this.#snapshotAgents();
+		const leafId = wireAncestorId(this.#ctx.sessionManager.getLeafId(), id =>
+			this.#ctx.sessionManager.getEntry(id),
+		);
 		const snapshots = new Map<number | undefined | null, WelcomeSnapshot>();
 		const trains = guests.map(([peerId, peer]) => {
 			const key = peer.tailRequest ? peer.tailRequest.maxBytes : null;
@@ -1309,6 +1275,7 @@ export class CollabHost {
 			snapshot.trains++;
 			return { peerId, peer, snapshot };
 		});
+		const admitted = new Set<number>();
 		for (const { peerId, peer, snapshot } of trains) {
 			peer.tail = snapshot.history !== undefined;
 			const welcome = encodeFrame({
@@ -1320,6 +1287,7 @@ export class CollabHost {
 				entryCount: snapshot.json.length,
 				readOnly: peer.canWrite ? undefined : true,
 				history: snapshot.history,
+				leafId,
 			});
 			const replayed = peer.canWrite
 				? [...this.#pendingUi.values()].filter(pending => !pending.responsePending)
@@ -1340,12 +1308,14 @@ export class CollabHost {
 					shared ? snapshot : undefined,
 				)
 			) {
+				admitted.add(peerId);
+				this.#guestLeafId = leafId;
 				for (const pending of replayed) pending.recipients.add(peerId);
 			} else {
-				this.#handlePeerOverload(peerId);
+				refused(peerId);
 			}
 		}
-		return state;
+		return { state, admitted };
 	}
 
 	/**

@@ -23,6 +23,7 @@
 - A queued `message_update` is replaced by the next update of its message, on the host and on a guest still loading its snapshot, and the replaced update's streamed text or thinking delta is joined into the newer one so no word is lost.
 - A guest's new welcome replaces only the snapshot still queued for it, so refused prompts and transcript or history replies queued for that guest survive a resync, and a welcome and its replayed host questions precede later frames, including a question's end.
 - A Collab guest that runs out of automatic rejoins before its replica finished loading returns to its local session instead of sitting on a half-loaded replica.
+- A Collab guest resynced after the host dropped its backlog now receives exactly the welcome a joining guest does: the host builds both in one place, so nothing a join provides is lost on a resync.
 - A queued `message_update` whose delta carries no text, such as a tool call's arguments, is replaced by the next update of its message instead of piling up behind a stalled uplink.
 
 ## [19.8.8] - 2026-12-21
