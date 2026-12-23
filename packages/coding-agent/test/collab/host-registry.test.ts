@@ -142,6 +142,7 @@ function makeHostContext(): { ctx: InteractiveModeContext; state: HostState } {
 		rebuildChatFromMessages: () => {},
 		shell: {},
 		statusLine: {
+			refresh: () => {},
 			setCollabStatus: (status: unknown) => {
 				if (status === null) state.tornDown.resolve();
 			},
