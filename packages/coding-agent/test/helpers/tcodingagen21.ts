@@ -192,6 +192,7 @@ const BROADCAST: Record<string, true> = {
 	entry: true,
 	event: true,
 	bus: true,
+	commands: true,
 	"snapshot-chunk": true,
 };
 
