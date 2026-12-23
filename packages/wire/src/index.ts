@@ -598,7 +598,8 @@ export type GuestFrame =
 	| { t: "rewind"; reqId: number; entryId: string }
 	| { t: "fork"; reqId: number; entryId: string; name: string }
 	| { t: "fetch-history"; reqId: number; before: string; maxBytes?: number }
-	| { t: "fetch-value"; reqId: number; entryId: string; path: (string | number)[]; hash: string; offset: number };
+	| { t: "fetch-value"; reqId: number; entryId: string; path: (string | number)[]; hash: string; offset: number }
+	| { t: "snapcompact-from"; reqId: number; entryId: string };
 
 export interface TailSnapshotRequest {
 	mode: "tail";
@@ -640,6 +641,8 @@ export type HostFrame =
 			 * and `fetch-value` are available.
 			 */
 			history?: HistoryWindow;
+			/** The host accepts snapcompact requests from this peer. */
+			snapcompactFrom?: true;
 	  }
 	/**
 	 * Targeted snapshot fragment delivered after `welcome`. Hosts split the
@@ -685,6 +688,7 @@ export type HostFrame =
 			error?: string;
 	  }
 	| { t: "value"; reqId: number; offset: number; data: string; total: number; final: boolean; error?: string }
+	| { t: "snapcompact-from-result"; reqId: number; error?: string }
 	| { t: "bye"; reason: string }
 	/** `resync`: the host no longer counts this guest as joined; the guest should send `hello` again. */
 	| { t: "error"; message: string; resync?: true };
