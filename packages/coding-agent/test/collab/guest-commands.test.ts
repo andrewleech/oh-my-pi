@@ -4,7 +4,7 @@
  * the real CollabHost/CollabSocket over the in-process relay with AES-GCM
  * sealing; only the interactive context and session are stubbed.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
 import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
 import { COMMAND_OUTPUT_MAX_BYTES, capCommandOutput } from "@oh-my-pi/pi-coding-agent/collab/host-commands";
@@ -359,6 +359,47 @@ describe("collab guest commands", () => {
 		expect(await guest.nextFrame()).toEqual({ t: "command-result", reqId: 4, output: "" });
 		guest.socket.send({ t: "command", reqId: 6, text: "/model" });
 		expect(await guest.nextFrame()).toMatchObject({ t: "command-result", reqId: 6 });
+	});
+
+	it("does not answer a command to the identity that replaced the guest which sent it", async () => {
+		const guest = await joinWriter("writer");
+		const prompted = harness.nextPrompt();
+		guest.socket.send({ t: "command", reqId: 4, text: "/deploy" });
+		const call = await prompted;
+
+		// The same peer id says hello again: the host registers a new identity for it.
+		const parsed = parseCollabLink(host.link);
+		if ("error" in parsed || !parsed.writeToken) throw new Error("expected a write link");
+		const writeToken = Buffer.from(parsed.writeToken).toString("base64url");
+		guest.socket.send({ t: "hello", proto: COLLAB_PROTO, name: "writer", writeToken });
+		await expectFrame(guest, "welcome");
+		await expectFrame(guest, "commands");
+
+		call.finish(false);
+		// The new identity may run a command at once, and its result is the first one it sees.
+		guest.socket.send({ t: "command", reqId: 6, text: "/model" });
+		expect(await guest.nextFrame()).toMatchObject({ t: "command-result", reqId: 6 });
+	});
+
+	it("drops a guest and tells it to rejoin when its command result cannot be queued", async () => {
+		const guest = await joinWriter("writer");
+		const send = CollabSocket.prototype.send;
+		const refuse = spyOn(CollabSocket.prototype, "send").mockImplementation(function (
+			this: CollabSocket,
+			frame,
+			peer,
+		) {
+			if (typeof frame !== "string" && frame.t === "command-result") return false;
+			return send.call(this, frame, peer);
+		});
+		try {
+			guest.socket.send({ t: "command", reqId: 8, text: "/model" });
+			const notice = await expectFrame(guest, "error");
+			expect(notice.resync).toBe(true);
+			expect(notice.message).toContain("Pending commands may have run");
+		} finally {
+			refuse.mockRestore();
+		}
 	});
 
 	it("re-advertises to writable guests when the command set changes", async () => {

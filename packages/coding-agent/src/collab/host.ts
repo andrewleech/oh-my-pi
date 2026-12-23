@@ -211,7 +211,8 @@ const TRANSCRIPT_ENTRY_TOO_LARGE_ERROR = `transcript entry exceeds transcript fe
  */
 const SNAPSHOT_CHUNK_BYTES = 512 * 1024;
 const MAX_PENDING_UI_REQUESTS = 64;
-const RESYNC_MESSAGE = "the host discarded your backlog; rejoin to resync";
+const RESYNC_MESSAGE =
+	"the host discarded your backlog; rejoin to resync. Pending commands may have run; check before retrying";
 /**
  * Outcome of {@link CollabHost.requestGuestUi}. `answered` carries the guest's
  * response (an `undefined` value is a genuine guest cancel); `unavailable`
@@ -1134,6 +1135,8 @@ export class CollabHost {
 			logger.debug("collab: welcome batch was not admitted; leaving the peer unregistered", { fromPeer });
 			return;
 		}
+		// A repeated hello replaces the peer identity, so a command the old identity started has no one to answer.
+		this.#commandRuns.delete(fromPeer);
 		// State broadcasts pause while no guest is joined, so the dedupe baseline
 		// may predate this welcome; with no other peer to keep current, the welcome
 		// becomes the baseline.
@@ -1527,13 +1530,22 @@ export class CollabHost {
 			});
 	}
 
+	/** Send a command result, or force a resync when the peer's queue cannot take it: the guest would wait forever. */
+	#sendCommandResult(frame: Extract<CollabFrame, { t: "command-result" }>, peerId: number): void {
+		const socket = this.#socket;
+		if (!socket || this.#sendSuppressed(frame) || socket.send(frame, peerId)) return;
+		if (!socket.isAdmitting(peerId)) return;
+		socket.dropPeer(peerId);
+		this.#handlePeerOverload(peerId);
+	}
+
 	/**
 	 * Run a guest slash command. Every request gets exactly one `command-result`:
 	 * refusals (starting up, read-only, a command from this peer still running,
 	 * unknown command) and failures carry `error`, success carries the output.
 	 */
 	#handleCommand(reqId: number, text: string, fromPeer: number): void {
-		const reject = (error: string): void => this.#send({ t: "command-result", reqId, error }, fromPeer);
+		const reject = (error: string): void => this.#sendCommandResult({ t: "command-result", reqId, error }, fromPeer);
 		const starting = this.#unavailableWhileStarting("running commands");
 		if (starting !== undefined) return reject(starting);
 		const peer = this.#peers.get(fromPeer);
@@ -1552,9 +1564,9 @@ export class CollabHost {
 		)
 			.catch((err: unknown): CollabCommandOutcome => ({ error: err instanceof Error ? err.message : String(err) }))
 			.then(outcome => {
-				if (this.#commandRuns.get(fromPeer) !== run) return;
+				if (this.#commandRuns.get(fromPeer) !== run || this.#peers.get(fromPeer) !== peer) return;
 				this.#commandRuns.delete(fromPeer);
-				this.#send({ t: "command-result", reqId, ...outcome }, fromPeer);
+				this.#sendCommandResult({ t: "command-result", reqId, ...outcome }, fromPeer);
 			});
 	}
 
