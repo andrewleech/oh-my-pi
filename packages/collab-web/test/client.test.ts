@@ -204,6 +204,23 @@ describe("compaction fragments", () => {
 		expect(snapB().entries).toEqual([first.entry, next, second.entry]);
 	});
 
+	it("holds a leaf frame behind a live transfer until the entry it names is in", () => {
+		const { hellos } = captureSent();
+		const { entry, frames } = compactionFragments("live");
+		const { apply, snap, chunk } = guest(false);
+		apply({ ...WELCOME, entryCount: 1, leafId: FIRST.id });
+		chunk([FIRST]);
+		expect(snap().entries).toEqual([FIRST]);
+
+		// The host's leaf is the archive; the guest cannot show it before the last fragment lands.
+		for (const frame of frames.slice(0, -1)) apply(frame);
+		apply({ t: "leaf", leafId: entry.id });
+		expect(snap()).toMatchObject({ phase: "live", entries: [FIRST] });
+		apply(frames[frames.length - 1]);
+		expect(snap()).toMatchObject({ phase: "live", entries: [entry] });
+		expect(hellos()).toBe(0);
+	});
+
 	it("keeps a live transfer behind an in-flight snapshot until the snapshot completes", () => {
 		const { entry, frames } = compactionFragments("live");
 		const { apply, snap, welcome, chunk } = guest(true, [FIRST]);

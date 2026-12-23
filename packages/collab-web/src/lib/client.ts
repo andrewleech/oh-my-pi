@@ -790,9 +790,10 @@ export class GuestClient {
 		if (
 			!this.#drainingFrames &&
 			this.#orderedFrames.length > 0 &&
-			(frame.t === "entry" || frame.t === "snapshot-chunk")
+			(frame.t === "entry" || frame.t === "snapshot-chunk" || frame.t === "leaf")
 		) {
-			// Behind an unfinished compaction transfer: applied in host order once it completes.
+			// Behind an unfinished compaction transfer: applied in host order once it completes. A leaf
+			// frame may name the entry that transfer carries, which the guest does not hold until then.
 			if (this.#orderedFrames.length >= MAX_ORDERED_FRAMES)
 				throw new Error("too many frames waiting for compaction");
 			this.#orderedFrames.push({ kind: "frame", frame });
