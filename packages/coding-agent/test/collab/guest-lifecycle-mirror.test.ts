@@ -462,7 +462,7 @@ async function branchRoom(opts: { isStreaming?: boolean; rewind?: boolean } = {}
 			showStatus: (message: string) => statuses.push(message),
 		},
 		welcome: {
-			rewind: opts.rewind ?? true,
+			...(opts.rewind !== false && { rewind: true as const }),
 			...(opts.isStreaming && { state: { ...welcomeState, isStreaming: true } }),
 		},
 	});
