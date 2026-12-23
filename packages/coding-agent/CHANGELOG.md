@@ -24,6 +24,7 @@
 - A guest's new welcome replaces only the snapshot still queued for it, so refused prompts and transcript or history replies queued for that guest survive a resync, and a welcome and its replayed host questions precede later frames, including a question's end.
 - A Collab guest that runs out of automatic rejoins before its replica finished loading returns to its local session instead of sitting on a half-loaded replica.
 - A Collab terminal guest rejects a snapshot that holds more or fewer entries than its welcome promised, instead of loading a partial replica.
+- A Collab terminal guest saves an unsaved local session to disk before its replica replaces it, so leaving the room returns to that session.
 - A Collab host now tells a guest whose welcome the send queue refused (an error for a first join, a goodbye for a repeated hello) and repeats the notice until the queue admits it, where the guest used to wait out its welcome timeout.
 - A Collab guest resynced after the host dropped its backlog now receives exactly the welcome a joining guest does: the host builds both in one place, so nothing a join provides is lost on a resync.
 - A queued `message_update` whose delta carries no text, such as a tool call's arguments, is replaced by the next update of its message instead of piling up behind a stalled uplink.

@@ -681,6 +681,12 @@ export class CollabGuestLink {
 			throw err;
 		}
 		if (this.#left) return;
+		if (!this.#replicaActivated && this.#returnSessionFile) {
+			// The local session becomes the return point only once it is on disk; an unwritten one would be lost.
+			await this.#ctx.sessionManager.ensureOnDisk();
+			this.#returnSessionFile = this.#ctx.sessionManager.getSessionFile() ?? null;
+			if (this.#left) return;
+		}
 
 		// Resume through AgentSession without adopting the host's cwd. The replica
 		// keeps its model: #applyHostState mirrors the host's, which runs inference.

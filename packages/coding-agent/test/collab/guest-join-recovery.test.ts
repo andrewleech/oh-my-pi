@@ -171,3 +171,32 @@ it.each([
 	await expect(h.joined).rejects.toThrow("Snapshot entry count does not match the welcome");
 	expect(h.applied).toEqual([]);
 });
+
+it("saves an unsaved local session before the replica replaces it, and only then", async () => {
+	const log: string[] = [];
+	const secondLoad = Promise.withResolvers<void>();
+	const h = await startGuest("on-disk", {
+		ctx: {
+			sessionManager: {
+				getSessionFile: () => "/local/session.jsonl",
+				ensureOnDisk: () => {
+					log.push("ensureOnDisk");
+					return Promise.resolve();
+				},
+			},
+			session: {
+				switchSession: () => {
+					log.push("switchSession");
+					if (log.filter(entry => entry === "switchSession").length === 2) secondLoad.resolve();
+					return Promise.resolve(true);
+				},
+			},
+		},
+	});
+	await h.joined;
+	// A resync loads the replica again, with the return point already saved.
+	h.host.send(welcome(1));
+	h.host.send({ t: "snapshot-chunk", entries: [messageEntry("snap-2")], final: true });
+	await secondLoad.promise;
+	expect(log).toEqual(["ensureOnDisk", "switchSession", "switchSession"]);
+});
