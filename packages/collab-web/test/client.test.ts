@@ -627,6 +627,25 @@ it("surfaces notices for live errors and failed retries before ending on bye", (
 	expect(snap()).toMatchObject({ phase: "ended", endedReason: "host left" });
 });
 
+it("hides only collab join notices", () => {
+	const { event, snap } = guest();
+	const notice = (message: string, level: "info" | "warning" | "error" = "info", source?: string) =>
+		event({ type: "notice", level, message, source });
+	notice("Alex joined the collab session", "info", "collab");
+	notice("Alex joined the collab session (read-only)", "info", "collab");
+	expect(snap().notices).toEqual([]);
+	notice("Alex left the collab session", "info", "collab");
+	notice("Alex joined the collab session");
+	notice("Deployment complete", "info", "other");
+	notice("Alex joined the collab session", "warning", "collab");
+	expect(snap().notices.map(({ level, message }) => ({ level, message }))).toEqual([
+		{ level: "info", message: "Alex left the collab session" },
+		{ level: "info", message: "Alex joined the collab session" },
+		{ level: "info", message: "Deployment complete" },
+		{ level: "warning", message: "Alex joined the collab session" },
+	]);
+});
+
 it("rejoins at most three times, ignoring repeats while awaiting a welcome", () => {
 	const { hellos, sent } = captureSent();
 	const { apply, snap, welcome } = guest();
