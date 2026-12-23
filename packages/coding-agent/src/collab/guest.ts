@@ -109,6 +109,24 @@ export interface GuestIdleReconcilerCtx {
 }
 
 /**
+ * Why `leafId` does not lead through `entries` to the root: an entry on the way is `missing`, or the
+ * parent links loop (`cycle`). `undefined` when the whole branch is held.
+ */
+function snapshotBranchFault(entries: readonly SessionEntry[], leafId: string): "missing" | "cycle" | undefined {
+	const byId = new Map(entries.map(entry => [entry.id, entry]));
+	const seen = new Set<string>();
+	let id: string | null = leafId;
+	while (id !== null) {
+		const entry = byId.get(id);
+		if (!entry) return "missing";
+		if (seen.has(id)) return "cycle";
+		seen.add(id);
+		id = entry.parentId;
+	}
+	return undefined;
+}
+
+/**
  * Close the guest UI state held open by an earlier `agent_start` whose
  * matching `agent_end` never reached us — most often because a reconnect
  * dropped the event mid-stream. Reached via {@link reconcileGuestSnapshotHostState}
@@ -694,9 +712,11 @@ export class CollabGuestLink {
 		this.#pendingSnapshot = null;
 		this.#clearSnapshotProgressTimer();
 		if (!pending || this.#left) return false;
-		if (pending.leafId && !pending.entries.some(entry => entry.id === pending.leafId)) {
-			logger.warn("collab guest snapshot leaf was not held; requesting a fresh snapshot", {
+		const fault = pending.leafId ? snapshotBranchFault(pending.entries, pending.leafId) : undefined;
+		if (fault) {
+			logger.warn("collab guest snapshot does not hold the host's active branch; requesting a fresh snapshot", {
 				leafId: pending.leafId,
+				fault,
 			});
 			this.#requestRejoin?.("its active branch is not in the snapshot");
 			return false;

@@ -204,6 +204,21 @@ it("does not complete the join on a snapshot that lacks the host's leaf", async 
 	expect(h.statuses).not.toContain("Joined collab session");
 });
 
+it.each([
+	["a missing parent", [messageEntry("a", "gone")]],
+	["a parent cycle", [messageEntry("a", "b"), messageEntry("b", "a")]],
+])("refuses a snapshot whose active branch has %s and asks for another", async (name, entries) => {
+	const h = await startGuest(`ancestry-${name.replaceAll(" ", "-")}`, {
+		answer: (socket, peer) => {
+			socket.send(welcome(entries.length, "a"), peer);
+			socket.send({ t: "snapshot-chunk", entries, final: true }, peer);
+		},
+	});
+	await expect(h.joined).rejects.toThrow("its active branch is not in the snapshot");
+	expect(h.hellos.length).toBeGreaterThan(1);
+	expect(h.statuses).not.toContain("Joined collab session");
+});
+
 it("holds a replayed host dialog open through the snapshot's transcript redraw", async () => {
 	const presented = Promise.withResolvers<AbortSignal>();
 	const h = await startGuest("dialog", {
