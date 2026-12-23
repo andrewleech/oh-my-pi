@@ -412,7 +412,8 @@ export class GuestClient {
 			return `couldn't show the loaded value: ${err instanceof Error ? err.message : String(err)}`;
 		}
 		this.#entries[index] = patched;
-		this.#publishedEntries = [...this.#entries];
+		// Only the host's branch is shown, however many other branches the replica holds.
+		this.#publishActiveBranch();
 		this.#commit();
 		return null;
 	}
@@ -656,7 +657,7 @@ export class GuestClient {
 			}
 		}
 		// Entries before this connection's welcome are covered by the snapshot it brings.
-		if (!this.#welcomed && (frame.t === "entry" || frame.t === "snapshot-chunk")) return;
+		if (!this.#welcomed && (frame.t === "entry" || frame.t === "snapshot-chunk" || frame.t === "leaf")) return;
 		switch (frame.t) {
 			case "welcome": {
 				// Read every field that can throw on a malformed frame before any
@@ -741,7 +742,8 @@ export class GuestClient {
 				this.#entries = pending.entries;
 				this.#entries.push(...pending.live);
 				this.#pendingSnapshot = null;
-				this.#publishActiveBranch();
+				// A snapshot whose branch has a gap or a loop asked the host for a fresh one: it never goes live.
+				if (!this.#publishActiveBranch()) break;
 				this.#clearSnapshotProgressTimer();
 				this.#phase = "live";
 				break;
@@ -776,7 +778,8 @@ export class GuestClient {
 			case "leaf":
 				this.#hasHostLeaf = true;
 				this.#hostLeafId = frame.leafId;
-				this.#publishActiveBranch();
+				// A snapshot still loading publishes the leaf it completes with.
+				if (this.#pendingSnapshot === null) this.#publishActiveBranch();
 				break;
 			case "event":
 				this.#applyEvent(frame.event);
@@ -852,7 +855,6 @@ export class GuestClient {
 				}
 				this.#dropPendingHistory(null);
 				this.#entries = [...page, ...this.#entries];
-				this.#publishedEntries = [...this.#entries];
 				if (this.#history !== null) {
 					this.#history = {
 						startId: page[0]?.id ?? this.#history.startId,
@@ -861,6 +863,8 @@ export class GuestClient {
 						error: null,
 					};
 				}
+				// Only the host's branch is shown: a page cannot bring entries of another branch on screen.
+				this.#publishActiveBranch();
 				break;
 			}
 			case "ui-request":
@@ -1092,33 +1096,49 @@ export class GuestClient {
 		this.#publishActiveBranch();
 	}
 
-	#publishActiveBranch(): void {
+	/**
+	 * Show the branch that ends at the host's leaf. Returns false, with the shown branch unchanged, when the
+	 * entries held cannot make one: an ancestor is missing or the parent links loop. A guest that is live then
+	 * asks the host for a fresh snapshot; one still loading its snapshot is covered by the next welcome.
+	 */
+	#publishActiveBranch(): boolean {
 		if (!this.#hasHostLeaf) {
 			this.#publishedEntries = [...this.#entries];
-			return;
+			return true;
 		}
 		if (this.#hostLeafId === null) {
 			this.#publishedEntries = [];
-			return;
+			return true;
 		}
 
 		const byId = new Map(this.#entries.map(entry => [entry.id, entry]));
-		let entry = byId.get(this.#hostLeafId);
-		if (!entry) {
-			if (this.#pendingSnapshot === null && this.#welcomed) {
-				this.#pushNotice("warning", "host transcript moved outside the entries held here; reloading");
-				this.#rejoin("host transcript moved outside the entries held here");
-			}
-			return;
-		}
-
+		const seen = new Set<string>();
 		const branch: SessionEntry[] = [];
-		while (entry) {
+		let id: string | null = this.#hostLeafId;
+		while (id !== null) {
+			const entry = byId.get(id);
+			if (entry === undefined) {
+				// A tail snapshot starts mid-branch: its oldest entry names a parent that loads on demand.
+				if (this.#history?.hasEarlier && branch.at(-1)?.id === this.#history.startId) break;
+				return this.#abandonBranch(`session ancestry is missing entry ${id}`);
+			}
+			if (seen.has(id)) return this.#abandonBranch("session ancestry contains a cycle");
+			seen.add(id);
 			branch.push(entry);
-			entry = entry.parentId ? byId.get(entry.parentId) : undefined;
+			id = entry.parentId;
 		}
 		branch.reverse();
 		this.#publishedEntries = branch;
+		return true;
+	}
+
+	/** The replica cannot show the host's branch; say hello again unless a snapshot is about to replace it. */
+	#abandonBranch(reason: string): false {
+		if (this.#pendingSnapshot === null && this.#welcomed) {
+			this.#pushNotice("warning", "host transcript moved outside the entries held here; reloading");
+			this.#rejoin(reason);
+		}
+		return false;
 	}
 
 	#buildSnapshot(): GuestSnapshot {

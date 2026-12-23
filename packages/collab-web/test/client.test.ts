@@ -758,6 +758,57 @@ describe("GuestClient tail-first sessions", () => {
 		socket().onClose?.("network lost", true);
 		expect(await loading).toBe("connection lost; try again");
 	});
+
+	it("shows only the host's branch after loading a trimmed value, even when the replica holds other branches", async () => {
+		const { client, sent, socket } = harness();
+		socket().onOpen?.();
+		const onBranch = { ...turn(2), parentId: "u1" };
+		client.applyFrameForTest({ ...tailWelcome(2, "u1", false), leafId: "t2" } as HostFrame);
+		client.applyFrameForTest(snapshotChunk([screenshot(), onBranch]));
+		// The host moves to an earlier entry and continues from there: t2 is held but off the branch.
+		client.applyFrameForTest({ t: "leaf", leafId: "u1" });
+		client.applyFrameForTest({ t: "entry", entry: { ...turn(3), parentId: "u1" } });
+		expect(ids(client)).toEqual(["u1", "t3"]);
+
+		const json = JSON.stringify(IMAGE);
+		const loading = client.loadFull("u1", IMAGE_RECORD);
+		const { reqId } = requests(sent, "fetch-value")[0];
+		client.applyFrameForTest({ t: "value", reqId, offset: 0, data: json, total: json.length, final: true });
+		expect(await loading).toBeNull();
+		expect(ids(client)).toEqual(["u1", "t3"]);
+		expect(client.getSnapshot().entries[0].collabElided).toBeUndefined();
+	});
+
+	it("publishes a partial ancestry and extends it when a history page lands", () => {
+		const { client, sent, socket } = harness();
+		socket().onOpen?.();
+		const first = { ...turn(1), parentId: "t0" };
+		const last = { ...turn(2), parentId: "t1" };
+		client.applyFrameForTest({ ...tailWelcome(2, "t1", true), leafId: "t2" } as HostFrame);
+		client.applyFrameForTest(snapshotChunk([first, last]));
+		expect(ids(client)).toEqual(["t1", "t2"]);
+		client.fetchHistory();
+		const { reqId } = requests(sent, "fetch-history")[0];
+		client.applyFrameForTest({ t: "history", reqId, entries: [turn(0)], final: true, hasEarlier: false });
+		expect(ids(client)).toEqual(["t0", "t1", "t2"]);
+	});
+
+	it("rejoins when a history page leaves a gap in the active ancestry", () => {
+		const { client, sent, socket } = harness();
+		socket().onOpen?.();
+		const first = { ...turn(2), parentId: "t1" };
+		client.applyFrameForTest({ ...tailWelcome(1, "t2", true), leafId: "t2" } as HostFrame);
+		client.applyFrameForTest(snapshotChunk([first]));
+		client.fetchHistory();
+		const { reqId } = requests(sent, "fetch-history")[0];
+		client.applyFrameForTest({ t: "history", reqId, entries: [turn(0)], final: true, hasEarlier: false });
+		expect(sent.filter(frame => frame.t === "hello")).toHaveLength(2);
+		expect(client.getSnapshot().phase).toBe("reconnecting");
+		expect(ids(client)).toEqual(["t2"]);
+		client.applyFrameForTest({ ...tailWelcome(1, "t0", false), leafId: "t0" } as HostFrame);
+		client.applyFrameForTest(snapshotChunk([turn(0)]));
+		expect(ids(client)).toEqual(["t0"]);
+	});
 });
 
 describe("GuestClient reconnect and snapshot recovery", () => {
@@ -833,5 +884,60 @@ describe("GuestClient reconnect and snapshot recovery", () => {
 		apply({ t: "ui-request", request: { reqId: 64, kind: "editor", title: "Extra" } });
 		vi.advanceTimersByTime(1);
 		expect(snap().endedReason).toBe("timed out waiting for the host's session snapshot");
+	});
+});
+
+describe("GuestClient active branch", () => {
+	const node = (id: string, parentId: string | null): SessionEntry => ({ ...userEntry(id), parentId });
+	const welcomeAt = (entryCount: number, leafId: string | null): HostFrame => ({ ...WELCOME, entryCount, leafId });
+	const ids = (client: GuestClient) => client.getSnapshot().entries.map(entry => entry.id);
+
+	it("shows only the branch that ends at the host leaf and follows later leaf changes", () => {
+		const { client, apply, chunk } = guest(false);
+		apply(welcomeAt(3, "e2"));
+		chunk([node("e1", null), node("e2", "e1"), node("e3", "e1")]);
+		expect(ids(client)).toEqual(["e1", "e2"]);
+		apply({ t: "leaf", leafId: "e3" });
+		expect(ids(client)).toEqual(["e1", "e3"]);
+		apply({ t: "leaf", leafId: null });
+		expect(ids(client)).toEqual([]);
+	});
+
+	it.each([
+		["a missing parent", [node("a", "gone")]],
+		["a parent cycle", [node("a", "b"), node("b", "a")]],
+	])("asks for a fresh snapshot when the snapshot's branch has %s", (_name, entries) => {
+		const { hellos } = captureSent();
+		const { client, apply, chunk } = guest(false);
+		apply(welcomeAt(entries.length, "a"));
+		chunk(entries);
+		expect(client.getSnapshot()).toMatchObject({ phase: "reconnecting", entries: [] });
+		expect(hellos()).toBe(1);
+		apply(welcomeAt(1, "a"));
+		chunk([node("a", null)]);
+		expect(client.getSnapshot().phase).toBe("live");
+		expect(ids(client)).toEqual(["a"]);
+	});
+
+	it("asks for a fresh snapshot when the host moves to an entry the replica does not hold", () => {
+		const { hellos } = captureSent();
+		const { client, apply, chunk } = guest(false);
+		apply(welcomeAt(1, "a"));
+		chunk([node("a", null)]);
+		apply({ t: "leaf", leafId: "elsewhere" });
+		expect(client.getSnapshot().phase).toBe("reconnecting");
+		expect(ids(client)).toEqual(["a"]);
+		expect(hellos()).toBe(1);
+	});
+
+	it("discards a leaf frame that arrives before the welcome", () => {
+		const { hellos } = captureSent();
+		const { client, apply, chunk } = guest(false);
+		apply({ t: "leaf", leafId: "stale" });
+		apply(welcomeAt(1, "a"));
+		chunk([node("a", null)]);
+		expect(client.getSnapshot().phase).toBe("live");
+		expect(ids(client)).toEqual(["a"]);
+		expect(hellos()).toBe(0);
 	});
 });
