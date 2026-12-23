@@ -801,7 +801,9 @@ export class CollabGuestLink {
 			// A replayed frame can start a fresh hello; remaining frames belong to the old snapshot.
 			if (this.#isStale(connection, sync) || !this.#welcomed) return false;
 			try {
-				this.#applyFrame(frame);
+				// A leaf frame redraws the transcript; the frames behind it apply on the branch it selects.
+				const result = this.#applyFrame(frame);
+				if (result) await result;
 			} catch (err) {
 				logger.warn("collab guest frame apply failed", { type: frame.t, error: String(err) });
 				this.#ctx.showError(`Collab replication failed: ${String(err)}`);

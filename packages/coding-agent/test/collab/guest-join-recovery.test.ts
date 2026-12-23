@@ -246,6 +246,42 @@ it("rebuilds the model context from the host's branch once the snapshot's leaf i
 	expect(log).toEqual(["branch b", "build context", "replace messages"]);
 });
 
+it("finishes a replayed branch change before it applies the frames behind it", async () => {
+	const entries = [messageEntry("a"), messageEntry("b", "a")];
+	const log: string[] = [];
+	let leaf: string | null = "b";
+	let renders = 0;
+	const h = await startGuest("replayed-leaf", {
+		ctx: {
+			sessionManager: {
+				getEntry: (id: string) => entries.find(entry => entry.id === id),
+				getLeafId: () => leaf,
+				branch: (id: string) => {
+					leaf = id;
+				},
+				ingestReplicatedEntry: (entry: SessionEntry) => void log.push(`entry ${entry.id}`),
+			},
+			session: { buildDisplaySessionContext: () => ({ messages: [] }) },
+			renderInitialMessages: async () => {
+				// The join's own redraw is the first; the one that follows belongs to the replayed leaf frame.
+				if (++renders === 1) return;
+				log.push("redraw start");
+				await Promise.resolve();
+				log.push("redraw end");
+			},
+		},
+		answer: (socket, peer) => {
+			socket.send(welcome(entries.length, "b"), peer);
+			// Live frames that arrive behind the welcome wait for the snapshot and replay after it.
+			socket.send({ t: "leaf", leafId: "a" }, peer);
+			socket.send({ t: "entry", entry: messageEntry("c", "a") }, peer);
+			socket.send({ t: "snapshot-chunk", entries, final: true }, peer);
+		},
+	});
+	await h.joined;
+	expect(log).toEqual(["redraw start", "redraw end", "entry c"]);
+});
+
 it("holds a replayed host dialog open through the snapshot's transcript redraw", async () => {
 	const presented = Promise.withResolvers<AbortSignal>();
 	const h = await startGuest("dialog", {
