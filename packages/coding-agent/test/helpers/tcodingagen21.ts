@@ -80,8 +80,11 @@ export function hostContext(
 		sessionManager: {
 			getSessionId: () => snapshot.header.id,
 			getCwd: () => snapshot.header.cwd,
+			getLeafId: () => (snapshot.entries as readonly { id: string }[]).at(-1)?.id ?? null,
+			getEntry: (id: string) => (snapshot.entries as readonly { id: string }[]).find(entry => entry.id === id),
 			snapshotForReplication: () => snapshot,
 			onEntryAppended: undefined,
+			onLeafChanged: undefined,
 		},
 		session: {
 			isStreaming: false,
@@ -109,12 +112,24 @@ export function guestContext(over: object = {}): InteractiveModeContext {
 	const ctx: Record<string, unknown> = {
 		collabGuest: undefined,
 		settings: Settings.isolated(),
-		sessionManager: { getSessionFile: () => null, getSessionName: () => "local session", getCwd: () => "/local" },
+		sessionManager: {
+			getSessionFile: () => null,
+			ensureOnDisk: resolved,
+			getSessionName: () => "local session",
+			getCwd: () => "/local",
+		},
 		session: {
 			messages: [],
 			switchSession: async () => true,
 			newSession: resolved,
-			agent: { state: { model: undefined }, setModel: noop, setThinkingLevel: noop, setDisableReasoning: noop },
+			buildDisplaySessionContext: () => ({ messages: [] }),
+			agent: {
+				state: { model: undefined },
+				setModel: noop,
+				setThinkingLevel: noop,
+				setDisableReasoning: noop,
+				replaceMessages: noop,
+			},
 		},
 		clearTransientSessionUi: noop,
 		clearWorking: () => false,

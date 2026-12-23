@@ -2,12 +2,12 @@
  * Contract: a session larger than the send budget is still shareable, and what
  * a welcome snapshot is charged for is what the queue will hold.
  *
- * The budget admits an entry with nothing ahead of it whatever it costs, which
- * is the only reason an oversized snapshot ships at all. That exception is
- * worthless if the host puts something ahead of it itself, so the welcome and
- * the chunks built with it are one queue entry; and the traffic the same hello
+ * The budget does not charge one draining batch whatever it costs, which is the
+ * only reason an oversized snapshot ships at all. The welcome and the chunks
+ * built with it are therefore one queue entry; and the traffic the same hello
  * generates has to be droppable, or the join notice ends sharing over the
- * snapshot it just admitted. A join whose welcome the queue refused must
+ * snapshot it just admitted. A second oversized welcome has no such waiver, and
+ * a join whose welcome the queue refused must
  * register nothing: no participant, no notice, no pending ask.
  */
 import { afterEach, expect, it } from "bun:test";
@@ -29,8 +29,8 @@ const message = (id: string, bytes: number): SessionEntry => ({
 it("registers nothing for a join whose welcome the queue refused", async () => {
 	const probe = instrumentRelay(installInMemoryRelay(), { throttle: true });
 	// 34 x 512 KiB is ~17 MiB: past `MAX_PENDING_SEND_BYTES`, so nothing but the
-	// empty-queue exception can admit it.
-	const { ctx, seen, append } = hostFixture({
+	// waiver for one draining batch can admit it.
+	const { ctx, seen } = hostFixture({
 		header: { type: "session", id: "sess-large", timestamp: "2026-09-09T00:00:00Z", cwd: "/tmp" },
 		entries: Array.from({ length: 34 }, (_, i) => message(`big-${i}`, 512 * 1024)),
 	});
@@ -55,13 +55,13 @@ it("registers nothing for a join whose welcome the queue refused", async () => {
 		settled = result;
 	});
 
-	// One replica-bearing broadcast, admitted while the transport is already past
-	// its high-water mark so it stays queued rather than being handed straight to
-	// the socket. It cannot be shed and it cannot be dropped, so it keeps the
-	// empty-queue floor out of reach and the next oversized welcome has nowhere to go.
+	// A first oversized welcome, admitted while the transport is past its high-water
+	// mark so it stays queued. One draining batch is not charged, so it is the
+	// queue's waived entry, and the next oversized welcome has nowhere to go.
 	hostWs.bufferedAmount = HIGH_WATER_MARK;
-	append(message("live", 200 * 1024));
-	await Bun.sleep(50);
+	join("first", true);
+	await waitFor(() => seen.notices.some(notice => notice.includes("first joined")), "first was never admitted");
+	const peersBefore = Math.max(...seen.participantCounts);
 
 	const refused = join("refused", true);
 	await Bun.sleep(200);
@@ -69,7 +69,7 @@ it("registers nothing for a join whose welcome the queue refused", async () => {
 	// No welcome, so no join, and it was never handed the pending ask.
 	expect(refused.frames.filter(frame => frame.t === "welcome" || frame.t === "ui-request")).toEqual([]);
 	expect(seen.notices.filter(notice => notice.includes("refused joined"))).toEqual([]);
-	expect(seen.participantCounts.filter(count => count > 2)).toEqual([]);
+	expect(seen.participantCounts.filter(count => count > peersBefore)).toEqual([]);
 
 	// The one guest that could answer leaves, which returns the ask to the retained
 	// state for whichever writer joins next rather than settling it.

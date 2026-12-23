@@ -5,7 +5,7 @@
  * that was handed the ask may answer it.
  */
 import { afterEach, expect, it, spyOn } from "bun:test";
-import { COLLAB_PROTO } from "@oh-my-pi/pi-coding-agent/collab/protocol";
+import { COLLAB_PROTO, type CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import { cleanupCollab, drainUntil, hostFixture, onCleanup, startHost } from "../helpers/ucodingagen12";
 import { installInMemoryRelay } from "./helpers/in-memory-relay";
@@ -119,3 +119,59 @@ it("ignores an answer from a writer the ask was never delivered to", async () =>
 	holder.socket.send({ t: "ui-response", reqId, value: "a" });
 	expect(await ask).toEqual({ kind: "answered", value: "a" });
 }, 30_000);
+
+it.each(["first hello", "resync"])(
+	"orders a settled replay before the end during %s",
+	async mode => {
+		const probe = instrumentRelay(installInMemoryRelay(), { throttle: false });
+		const { ctx } = hostFixture(makeSnapshot());
+		const { host, join, writeToken } = await startHost(ctx);
+		const finished = (frames: CollabFrame[]) => frames.some(frame => frame.t === "snapshot-chunk" && frame.final);
+		const holder = join("holder", true);
+		await waitFor(() => finished(holder.frames), "holder did not join");
+		const joiner = mode === "resync" ? join("joiner", true) : null;
+		if (joiner) await waitFor(() => finished(joiner.frames), "joiner did not join");
+		const ask = host.requestGuestUi({ kind: "select", title: "pending", options: [{ label: "yes" }] });
+		if (!ask) throw new Error("host did not offer the ask");
+		await waitFor(() => holder.frames.some(frame => frame.t === "ui-request"), "holder did not receive the ask");
+		const request = holder.frames.find(frame => frame.t === "ui-request");
+		if (request?.t !== "ui-request") throw new Error("missing ask");
+		if (joiner) {
+			await waitFor(() => joiner.frames.some(frame => frame.t === "ui-request"), "joiner did not receive the ask");
+			joiner.frames.length = 0;
+		}
+
+		probe.hostSocket().bufferedAmount = HIGH_WATER_MARK;
+		const sendBatch = CollabSocket.prototype.sendBatch;
+		let admitted = false;
+		const spy = spyOn(CollabSocket.prototype, "sendBatch").mockImplementation(function (this: CollabSocket, ...args) {
+			const result = sendBatch.call(this, ...args);
+			admitted = true;
+			return result;
+		});
+		onCleanup(() => spy.mockRestore());
+		const target = joiner ?? join("joiner", true);
+		if (joiner) joiner.socket.send({ t: "hello", proto: COLLAB_PROTO, name: "joiner", writeToken });
+		await waitFor(() => admitted, "welcome was not admitted");
+		holder.socket.send({ t: "ui-response", reqId: request.request.reqId, value: "yes" });
+		expect(await ask).toEqual({ kind: "answered", value: "yes" });
+		probe.unthrottle();
+		await waitFor(() => finished(target.frames), "snapshot did not drain");
+		const ended = (frame: CollabFrame) => frame.t === "ui-request-end" && frame.reqId === request.request.reqId;
+		await waitFor(() => target.frames.some(ended), "end did not arrive");
+		const frames = target.frames;
+		const welcome = frames.findIndex(frame => frame.t === "welcome");
+		const replay = frames.findIndex(
+			frame => frame.t === "ui-request" && frame.request.reqId === request.request.reqId,
+		);
+		const end = frames.findIndex(ended);
+		const chunks = frames.flatMap((frame, index) => (frame.t === "snapshot-chunk" ? [index] : []));
+		expect(chunks.length).toBeGreaterThan(1);
+		expect(welcome).toBeGreaterThanOrEqual(0);
+		// The welcome and its replayed ask precede later frames, the end included; the end then goes ahead of the chunks.
+		expect(replay).toBeGreaterThan(welcome);
+		expect(end).toBeGreaterThan(replay);
+		expect(chunks[0]).toBeGreaterThan(end);
+	},
+	30_000,
+);

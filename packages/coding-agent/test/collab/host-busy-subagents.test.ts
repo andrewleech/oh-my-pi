@@ -62,10 +62,9 @@ it("keeps a slow guest joined through a flood of subagent progress, with each su
 	// Every session entry arrives; of the progress, each subagent's newest, once.
 	await drainUntil(
 		hostWs,
-		() => frames.some(frame => frame.t === "entry" && frame.entry.id === "during-1500"),
-		"entries appended during the welcome never arrived",
+		() => frames.some(frame => frame.t === "entry" && frame.entry.id === "during-1500") && frames.some(isFinal),
+		"entries appended during the welcome, or the snapshot, never arrived",
 	);
-	expect(frames.some(isFinal)).toBe(true);
 	const entries = frames.flatMap(frame => (frame.t === "entry" ? [frame.entry.id] : []));
 	expect(entries).toEqual(["during-0", "during-500", "during-1000", "during-1500"]);
 	const progress = () => busFrames(TASK_SUBAGENT_PROGRESS_CHANNEL);

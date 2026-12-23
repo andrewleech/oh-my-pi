@@ -1387,6 +1387,8 @@ export class SessionManager {
 	 * in-memory (pre-blob-externalization) entry, so inline images survive.
 	 */
 	onEntryAppended?: (entry: SessionEntry) => void;
+	/** Collab replication tap: invoked after the active leaf moves (a branch switch, a clear, a reload). */
+	onLeafChanged?: () => void;
 
 	#turnBudgetTotal: number | null = null;
 	#turnBudgetHard = false;
@@ -2772,7 +2774,9 @@ export class SessionManager {
 		this.#titleUpdatedAt = timestamp;
 
 		this.#entries = [];
+		const previousLeaf = this.#index.leafId();
 		this.#index.clear();
+		this.#notifyLeafChanged(previousLeaf);
 		this.#cold = undefined;
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = false;
@@ -2810,7 +2814,25 @@ export class SessionManager {
 		this.#titleUpdatedAt = header.timestamp;
 		const repairedUsage = normalizeLoadedUsage(entries);
 		if (repairedUsage > 0) logger.warn("Loaded assistant messages with incomplete usage", { count: repairedUsage });
+		this.#rebuildIndex(entries);
+	}
+
+	/** Rebuild the index from `entries`, then select `leafId` (the replay leaf when omitted). */
+	#rebuildIndex(entries: SessionEntry[], leafId?: string | null): void {
+		const previousLeaf = this.#index.leafId();
 		this.#index.rebuild(entries);
+		if (leafId !== undefined) this.#index.setLeaf(leafId);
+		this.#notifyLeafChanged(previousLeaf);
+	}
+
+	/** Tell the collab tap the active leaf moved, when it differs from `previousLeaf`. */
+	#notifyLeafChanged(previousLeaf: string | null): void {
+		if (previousLeaf === this.#index.leafId()) return;
+		try {
+			this.onLeafChanged?.();
+		} catch (err) {
+			logger.warn("collab leaf hook failed", { error: String(err) });
+		}
 	}
 
 	#freshEntryFields(): { id: string; parentId: string | null; timestamp: string; runtime: RuntimeIdentity } {
@@ -2823,7 +2845,9 @@ export class SessionManager {
 	}
 
 	#setLeaf(id: string | null): void {
+		const previousLeaf = this.#index.leafId();
 		this.#index.setLeaf(id);
+		this.#notifyLeafChanged(previousLeaf);
 		const batch = this.#atomicEntryBatch;
 		if (batch && !batch.collecting) {
 			batch.externalLeafChanged = true;
@@ -2840,8 +2864,10 @@ export class SessionManager {
 		if (entry.type === "message" && entry.message.role === "assistant" && normalizeAssistantUsage(entry.message)) {
 			logger.warn("Assistant message recorded with incomplete usage", { id: entry.id });
 		}
+		const previousLeaf = this.#index.leafId();
 		this.#entries.push(entry);
 		this.#index.insert(entry);
+		this.#notifyLeafChanged(previousLeaf);
 		const batch = this.#atomicEntryBatch;
 		if (batch?.collecting) batch.entryIds.add(entry.id);
 		if (batch && !batch.collecting) {
@@ -2873,8 +2899,10 @@ export class SessionManager {
 		}
 		const restoredLeaf = retainedAncestor(batch.externalLeafChanged ? batch.externalLeafId : batch.preBatchLeafId);
 		this.#entries = retained;
-		this.#index.rebuild(retained);
-		this.#index.setLeaf(restoredLeaf && this.#index.has(restoredLeaf) ? restoredLeaf : null);
+		this.#rebuildIndex(
+			retained,
+			restoredLeaf && retained.some(entry => entry.id === restoredLeaf) ? restoredLeaf : null,
+		);
 	}
 
 	#draftPath(): string | null {
@@ -4127,7 +4155,9 @@ export class SessionManager {
 	releaseRetainedEntries(): void {
 		this.seal();
 		this.#entries = [];
+		const previousLeaf = this.#index.leafId();
 		this.#index.clear();
+		this.#notifyLeafChanged(previousLeaf);
 		this.#cold = undefined;
 		this.#unsavedWaitingEntry = undefined;
 		this.#landedRewrite = undefined;
@@ -4593,8 +4623,10 @@ export class SessionManager {
 		};
 		if (previousTitle) entry.previousTitle = previousTitle;
 		if (trigger) entry.trigger = trigger;
+		const previousLeaf = this.#index.leafId();
 		this.#entries.push(entry);
 		this.#index.insert(entry);
+		this.#notifyLeafChanged(previousLeaf);
 		this.#notifyEntryAppended(entry);
 		await this.#persistTitleChangeEntry(entry, { title, source, updatedAt: timestamp });
 		// Keep the recent-sessions title index current so welcome-screen lookups
@@ -5393,7 +5425,7 @@ export class SessionManager {
 				else leafId = child.id;
 			}
 			this.#entries = this.#entries.filter(candidate => candidate.id !== entryId);
-			this.#index.rebuild(this.#entries);
+			this.#rebuildIndex(this.#entries);
 			if (entry.type === "message" && entry.message.role === "assistant") {
 				const { api, provider, model, usage, stopReason, errorMessage } = entry.message;
 				// Off-branch like late usage: totals count every entry, and the kept
@@ -5540,7 +5572,7 @@ export class SessionManager {
 		this.#titleSource = header.titleSource;
 		this.#titleUpdatedAt = timestamp;
 		this.#hasTitleSlot = true;
-		this.#index.rebuild(this.#entries);
+		this.#rebuildIndex(this.#entries);
 		if (options?.subagentTree) header.forkBaseline = this.#forkBaseline(options.subagentTree);
 		this.#artifactManager = null;
 		this.#artifactManagerLocalRoot = null;
