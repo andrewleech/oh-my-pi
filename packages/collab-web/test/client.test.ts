@@ -1348,3 +1348,32 @@ describe("GuestClient active branch", () => {
 		expect(hellos()).toBe(0);
 	});
 });
+
+it("reports a running command as possibly run when the connection drops", () => {
+	const { socket } = captureSent();
+	const { client, snap } = guest();
+	client.sendCommand("/compact");
+	expect(snap().command?.status).toBe("running");
+	socket().onClose?.("link lost", true);
+	expect(snap().command).toMatchObject({ status: "error" });
+	expect(snap().command?.output).toContain("may still have run");
+});
+
+it("advertises commands, runs one, and ignores stale results", () => {
+	const { sent } = captureSent();
+	const { client, apply, snap, welcome } = guest();
+	const commands = [{ name: "compact", source: "builtin" }] as const;
+	apply({ t: "commands", commands: [...commands] });
+	expect(snap().commands).toEqual([...commands]);
+	client.sendCommand("/compact");
+	const frame = sent[0] as Extract<GuestFrame, { t: "command" }>;
+	expect(frame).toMatchObject({ t: "command", text: "/compact" });
+	apply({ t: "command-result", reqId: frame.reqId + 1, output: "stale" });
+	expect(snap().command?.status).toBe("running");
+	apply({ t: "command-result", reqId: frame.reqId, output: "done" });
+	expect(snap().command).toMatchObject({ status: "done", output: "done" });
+	client.dismissCommand();
+	expect(snap().command).toBeNull();
+	welcome();
+	expect(snap().commands).toBeNull();
+});
