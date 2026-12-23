@@ -347,6 +347,9 @@ export class CollabSocket {
 	 * the same peer. After a welcome, live frames and batches share the uplink.
 	 *
 	 * @param retainedBytes bytes {@link frames} keeps reachable until it drains; the batch's charge.
+	 * @param prefix how many leading frames precede regular frames queued after the batch: a
+	 * welcome's own frames by default, none for other batches. A live entry sent as fragments
+	 * needs its first fragment ahead of the frames that follow it, which refer to it.
 	 * @returns whether the batch was admitted.
 	 */
 	sendBatch(
@@ -354,7 +357,7 @@ export class CollabSocket {
 		targetPeer: number,
 		retainedBytes: number,
 		supersede = true,
-		prefix = 1,
+		prefix = supersede ? 1 : 0,
 		shared?: SharedRetention,
 	): boolean {
 		if (this.#closed) return false;
@@ -364,7 +367,7 @@ export class CollabSocket {
 			bytes: retainedBytes,
 			shared,
 			lazy: supersede,
-			prefixRemaining: supersede ? prefix : 0,
+			prefixRemaining: prefix,
 			advisory: false,
 			cancelled: false,
 			eager: false,

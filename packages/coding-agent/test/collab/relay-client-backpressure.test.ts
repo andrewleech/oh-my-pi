@@ -403,6 +403,27 @@ describe("CollabSocket send budget", () => {
 		expect(snapshot.filter(frame => frame.final)).toEqual([snapshot[299]!]);
 	});
 
+	it("orders a requested prefix of a non-welcome batch before later regular frames and keeps the peer's welcome", async () => {
+		const { socket, ws, key } = await openSocket({ real: true });
+		const welcome: CollabFrame[] = [{ t: "error", message: "welcome" }];
+		const fragments = [
+			{ t: "error", message: "fragment 0" },
+			{ t: "error", message: "fragment 1" },
+		] as CollabFrame[];
+		expect(socket.sendBatch(welcome, 7, 0, true, 1)).toBe(true);
+		expect(socket.sendBatch(fragments, 7, 0, false, 1)).toBe(true);
+		expect(socket.send({ t: "ui-request-end", reqId: 1 }, 7)).toBe(true);
+		await pump(ws, () => ws.sent.length === 4);
+		const received = await Promise.all(ws.sent.map(bytes => open(key, unpackEnvelope(bytes)!.payload)));
+		// The welcome survives the batch, and only the first fragment is ordered ahead of the regular frame.
+		expect(received.map(frame => (frame.t === "error" ? frame.message : frame.t))).toEqual([
+			"welcome",
+			"fragment 0",
+			"ui-request-end",
+			"fragment 1",
+		]);
+	});
+
 	it("replaces a peer's queued snapshot with its next one but keeps the peer's other frames", async () => {
 		const { socket, ws, key } = await openSocket({ real: true });
 		const pulled: string[] = [];
