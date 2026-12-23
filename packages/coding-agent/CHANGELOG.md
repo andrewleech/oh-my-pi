@@ -68,6 +68,9 @@
 ### Fixed
 
 - Collab guest prompts retain user attribution and apply configured magic keywords. Auto-thinking classifies idle guest prompts and queued user follow-ups; queued steers retain their effort unless enabled `ultrathink` selects the highest supported level within the session ceiling ([#17870](https://github.com/can1357/oh-my-pi/pull/17870) by [@andrewleech](https://github.com/andrewleech)).
+### Added
+
+- Anthropic OAuth requests are attributed to the claude.ai Project named by `attributionProject` in `.claude/settings.local.json`, `.claude/settings.json` or `~/.claude/settings.json` (or `CLAUDE_CODE_ATTRIBUTION_PROJECT`), as Claude Code does, so enterprise spend shows under that Project's cost-code tags. `providers.anthropic.claudeAttributionProject` turns it off.
 
 ## [19.8.8] - 2026-12-21
 
