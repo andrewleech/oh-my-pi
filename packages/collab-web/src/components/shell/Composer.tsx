@@ -239,12 +239,15 @@ export const Composer = memo(function Composer({
 	const { composingRef, onCompositionStart, onCompositionEnd } = useCompositionGuard();
 	const startedRef = useRef(onSideRequestStarted);
 	startedRef.current = onSideRequestStarted;
+	// Read by the embed API on demand: images the composer holds or is still preparing.
+	const holdsImagesRef = useRef(false);
 
 	const sideSource = useMemo(
 		() =>
 			createGuestSideRequestSource(client, {
 				read: () => textRef.current,
 				clear: () => updateText(""),
+				hasImages: () => holdsImagesRef.current,
 				onStarted: agentId => startedRef.current?.(agentId),
 			}),
 		[client, updateText],
@@ -258,6 +261,7 @@ export const Composer = memo(function Composer({
 	const queued = queuedMessageCount;
 	const hasContent = hasPromptContent(text, attachments.length + rewindImages.length);
 	const canSend = canPrompt && !preparing && checking === 0 && hasContent;
+	holdsImagesRef.current = attachments.length > 0 || rewindImages.length > 0 || preparing || checking > 0;
 
 	useLayoutEffect(() => {
 		autosize(taRef.current);
