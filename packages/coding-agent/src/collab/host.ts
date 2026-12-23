@@ -1564,8 +1564,9 @@ export class CollabHost {
 		)
 			.catch((err: unknown): CollabCommandOutcome => ({ error: err instanceof Error ? err.message : String(err) }))
 			.then(outcome => {
-				if (this.#commandRuns.get(fromPeer) !== run || this.#peers.get(fromPeer) !== peer) return;
+				if (this.#commandRuns.get(fromPeer) !== run) return;
 				this.#commandRuns.delete(fromPeer);
+				if (this.#peers.get(fromPeer) !== peer) return;
 				this.#sendCommandResult({ t: "command-result", reqId, ...outcome }, fromPeer);
 			});
 	}
