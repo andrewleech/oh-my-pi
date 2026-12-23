@@ -1787,7 +1787,7 @@ export class SelectorController {
 				this.ctx.showStatus("Rewind the host's transcript from a prompt that has been sent");
 				return;
 			}
-			guest.rewind(target);
+			guest.rewind(target, turn === "retry");
 			if (guest.canRewind) this.ctx.showStatus("Rewind requested from host");
 			return;
 		}
@@ -2007,6 +2007,11 @@ export class SelectorController {
 			return;
 		}
 		if (turn === "fork") {
+			if (this.ctx.collabGuest) {
+				// The replica is the host's branch: forking it would move this guest off the shared session.
+				this.ctx.showStatus("Fork is not available in a shared session");
+				return;
+			}
 			await this.#forkAt(entry.id);
 			return;
 		}
