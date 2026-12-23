@@ -14,9 +14,15 @@
 ### Changed
 
 - Collab guests now get an `[image <type>, <size> not sent]` placeholder, loadable on demand, where an oversized snapshot or entry drops an image; previously the image was removed or its data clipped ([#13389](https://github.com/can1357/oh-my-pi/pull/13389) by [@andrewleech](https://github.com/andrewleech))
+### Added
+
+- Added Collab guest rewind requests that use the host's transcript rewind path and restore the selected prompt in the guest editor
+- Added forked-session copies that preserve the original session and write to a separate session file
+- Collab guests can rewind to and fork from any assistant message; a rewind to a reply leaves the guest's composer draft untouched, and a fork cut inside a tool-call batch keeps the batch's tool results
 
 ### Fixed
 
+- A fork cut at a Collab guest's request or a skill prompt no longer extends through tool results recorded after that request
 - Collab guests stay on the host's active branch: the host sends its leaf with the snapshot and on every branch change, and guests rebuild their transcript and model context to match
 - Fixed tail-first Collab snapshots and history pages losing earlier transcript entries when a non-replicated record separates visible entries; they now link entries to the nearest replicated ancestor exactly as a full snapshot does, including at a `/clear` boundary and in `activeLeafId`.
 - Collab guests stay current while another guest's snapshot loads: live frames go out ahead of the snapshot's chunks (a snapshot still gets its share of the uplink while the session streams), and a joining guest holds them until its snapshot is complete, then applies them on top of it. A goodbye ends the session as soon as it arrives, and transcript replies no longer wait for a snapshot.
@@ -37,6 +43,11 @@
 
 - Writable Collab browser guests can answer a complete Ask form with its context. Older guests keep field-by-field prompts ([#20344](https://github.com/can1357/oh-my-pi/pull/20344) by [@andrewleech](https://github.com/andrewleech)).
 - Added the `mediaNotices` option to the HTML form parser ([#20344](https://github.com/can1357/oh-my-pi/pull/20344) by [@andrewleech](https://github.com/andrewleech)).
+- Fixed touch prompt action menus closing when releasing a long press
+- Fixed idle native Collab guests ignoring the double-Escape rewind shortcut
+- Collab guests can fork a prior transcript entry while the host turn continues, without interrupting the source session
+- Retrying a turn from a terminal Collab guest sends the prompt again once the host confirms the rewind, and Fork from the transcript menu explains that it is not available in a shared session instead of forking the guest's local copy
+- A Collab host no longer sends the result of a rewind or fork to a guest that rejoined after requesting it, and a rejoined guest's fork is no longer blocked by its earlier connection's fork
 
 ## [19.8.8] - 2026-12-21
 

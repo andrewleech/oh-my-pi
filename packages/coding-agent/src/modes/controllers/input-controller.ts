@@ -1286,13 +1286,12 @@ export class InputController {
 			return; // double-escape backtrack (/tree, /branch) stays main-only
 		}
 		if (this.ctx.collabGuest) {
-			// Guest Esc: ask the host to interrupt its agent; the local replica
-			// session is never streaming, so the native abort path below would
-			// no-op.
+			// Interrupt the host's turn (the local replica never streams, so the native abort below would
+			// no-op); an idle guest falls through to the normal double-Esc rewind action.
 			if (this.ctx.collabGuest.state?.isStreaming || this.ctx.working === "turn") {
 				this.ctx.collabGuest.sendAbort();
+				return;
 			}
-			return;
 		}
 		if (this.ctx.working === "turn" && this.ctx.cancelPendingSubmission()) {
 			this.#restoreYieldCompactionOnStop();

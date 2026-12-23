@@ -4,6 +4,7 @@ import { cfgDefaultThinkingLevel } from "./settings";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type {
+	AssistantMessage,
 	ImageContent,
 	Message,
 	MessageAttribution,
@@ -5596,6 +5597,103 @@ export class SessionManager {
 		this.#rewriteSynchronously();
 		this.#rememberBreadcrumb(this.#cwd, newSessionFile);
 		return newSessionFile;
+	}
+
+	/**
+	 * Extend `entryId` through its tool-call batch's tool results on the selected branch, never
+	 * beyond the active leaf (an entry fork, a navigation onto a non-user entry, a forked-branch
+	 * session file). Off that branch no answer is authoritative: follow the newest recorded result
+	 * rather than replay answered calls as unanswered. Bookkeeping entries are kept
+	 * only when a later matching result follows them.
+	 */
+	resolveCutLeaf(entryId: string): string {
+		// A context reset or a user's request (a message or a custom entry such as a guest prompt) ends a
+		// tool-call batch's cut resolution: results recorded after a request answer calls from before it.
+		const isBatchBoundary = (entry: SessionEntry): boolean =>
+			entry.type === "reset_boundary" ||
+			entry.type === "compaction" ||
+			entry.type === "branch_summary" ||
+			isUserRequestEntry(entry);
+		const answered = new Set<string>();
+		let batch: AssistantMessage | undefined;
+		const path = this.getBranch(entryId);
+		for (let index = path.length - 1; index >= 0; index--) {
+			const entry = path[index];
+			if (isBatchBoundary(entry)) break;
+			if (entry.type !== "message") continue;
+			if (entry.message.role === "toolResult") {
+				answered.add(entry.message.toolCallId);
+				continue;
+			}
+			if (entry.message.role === "assistant") batch = entry.message;
+			break;
+		}
+		const pending = new Set<string>();
+		for (const block of batch?.content ?? []) {
+			if (block.type === "toolCall" && !answered.has(block.id)) pending.add(block.id);
+		}
+
+		if (pending.size === 0) return entryId;
+		const active = this.getBranchView();
+		const onActivePath = active[path.length - 1]?.id === entryId;
+		let index = path.length;
+		let leafId = entryId;
+		let cursor = entryId;
+		while (pending.size > 0) {
+			// The active path, including its leaf, is authoritative: never pick a sibling
+			// answer there. Off it, the newest result beats replaying calls as unanswered.
+			let next: SessionEntry | undefined;
+			if (onActivePath) next = active[index++];
+			else {
+				const children = this.getChildren(cursor);
+				next =
+					children.findLast(
+						child =>
+							child.type === "message" &&
+							child.message.role === "toolResult" &&
+							pending.has(child.message.toolCallId),
+					) ?? (children.length === 1 ? children[0] : undefined);
+			}
+			if (!next) break;
+			if (next.type === "message") {
+				if (next.message.role !== "toolResult" || !pending.delete(next.message.toolCallId)) break;
+				leafId = next.id;
+			} else if (isBatchBoundary(next)) break;
+			cursor = next.id;
+		}
+		return leafId;
+	}
+
+	/**
+	 * Persist the active-branch path through `entryId` in a separate session
+	 * without changing this manager's identity, active branch, writer, or breadcrumb.
+	 * The cut is extended through the tool results of the tool-call batch it sits in
+	 * (see {@link resolveCutLeaf}).
+	 */
+	async createForkedBranchSessionFile(entryId: string, options?: { copyArtifacts?: boolean }): Promise<string> {
+		if (!this.#index.has(entryId)) throw new Error(`Entry ${entryId} not found`);
+		const activeBranch = this.getBranch();
+		if (!activeBranch.some(entry => entry.id === entryId)) {
+			throw new Error(`Entry ${entryId} is not on the active branch`);
+		}
+		const leafId = this.resolveCutLeaf(entryId);
+		if (!activeBranch.some(entry => entry.id === leafId)) {
+			throw new Error(`Entry ${leafId} is not on the active branch`);
+		}
+		if (!this.#persist || !this.#sessionFile) {
+			throw new Error("Cannot create a forked branch from a non-persistent session");
+		}
+
+		const clone = this.cloneCurrentSession();
+		try {
+			const sessionFile = clone.createBranchedSession(leafId, options);
+			if (!sessionFile) throw new Error("Could not persist the forked branch session");
+			await clone.close();
+			return sessionFile;
+		} catch (error) {
+			await clone.close().catch(() => undefined);
+			throw error;
+		}
 	}
 
 	/** Resolve the canonical default session directory for a cwd. */

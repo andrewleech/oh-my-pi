@@ -112,11 +112,15 @@ export function guestContext(over: object = {}): InteractiveModeContext {
 	const ctx: Record<string, unknown> = {
 		collabGuest: undefined,
 		settings: Settings.isolated(),
+		// Leaf restoration after replica activation calls resetLeaf/getEntry/branch on the real SessionManager.
 		sessionManager: {
 			getSessionFile: () => null,
 			ensureOnDisk: resolved,
 			getSessionName: () => "local session",
 			getCwd: () => "/local",
+			getEntry: () => undefined,
+			resetLeaf: noop,
+			branch: noop,
 		},
 		session: {
 			messages: [],

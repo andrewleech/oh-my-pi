@@ -559,6 +559,40 @@ describe("collab guest branch and rewind frames", () => {
 		expect(harness.errors()).toContain("Collab rewind failed: selected prompt unavailable");
 	});
 
+	it("resends a retry only after the host confirms the rewind", async () => {
+		const harness = await branchRoom();
+		const { room } = harness;
+		const sendPrompt = spyOn(room.guest, "sendPrompt");
+		const image = { type: "image", data: "aGVsbG8=", mimeType: "image/png" } as ImageContent;
+		room.guest.rewind("known-entry", true);
+		await room.nextReceived("rewind");
+		expect(sendPrompt).not.toHaveBeenCalled();
+
+		room.send({ t: "rewind-result", reqId: 1, draft: "retry this", images: [image], replaceDraft: true });
+		await room.barrier();
+		expect(sendPrompt).toHaveBeenCalledTimes(1);
+		expect(sendPrompt).toHaveBeenCalledWith("retry this", [image]);
+		expect(harness.drafts).toEqual([]);
+
+		// The request is settled: a repeated result for it does nothing.
+		room.send({ t: "rewind-result", reqId: 1, draft: "retry this", replaceDraft: true });
+		await room.barrier();
+		expect(sendPrompt).toHaveBeenCalledTimes(1);
+		expect(harness.drafts).toEqual([]);
+	});
+
+	it("does not resend a retry when the host refuses the rewind", async () => {
+		const harness = await branchRoom();
+		const { room } = harness;
+		const sendPrompt = spyOn(room.guest, "sendPrompt");
+		room.guest.rewind("known-entry", true);
+		await room.nextReceived("rewind");
+		room.send({ t: "rewind-result", reqId: 1, error: "rewind is unavailable while a turn is running" });
+		await room.barrier();
+		expect(sendPrompt).not.toHaveBeenCalled();
+		expect(harness.errors()).toContain("Collab rewind failed: rewind is unavailable while a turn is running");
+	});
+
 	it("requests a fresh snapshot when the host leaf is missing from the replica", async () => {
 		const harness = await branchRoom();
 		const { room, sessionManager } = harness;

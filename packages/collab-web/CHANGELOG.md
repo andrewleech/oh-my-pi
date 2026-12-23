@@ -10,6 +10,10 @@
 ### Changed
 
 - Collab guests speak protocol version 4 and say hello again as version 3 when an older host refuses the join.
+- Added desktop and touch context menus to rewind from an active prompt or fork it into a separate session
+- Writable guests can fork from prompt or reply menus while the host is busy; rewind remains disabled until the turn ends
+- The rewind and fork menu opens on assistant replies as well as prompts; it keeps the browser's own menu on links, code and selected text, and a touch long press no longer interrupts text selection
+- Added a "Copy reference" item to the message context menu. It copies a reference the session's agent can read with `history://current/entry/<id>`, and is available to view-only guests and while the host is busy. An optional `label` page URL parameter names the session in the reference
 
 ### Fixed
 
@@ -20,6 +24,7 @@
 - A frame sealed across an intentional close is no longer sent on the next connection, and an old connection's frame that fails to decrypt no longer closes its successor.
 - A web guest keeps showing only the host's active branch when it loads a trimmed value or earlier messages, and loads a fresh snapshot when that branch has a missing ancestor or a parent loop instead of showing a partial transcript. A leaf update that arrives ahead of the welcome is ignored.
 - Render whole-form Ask requests for browser guests ([#20344](https://github.com/can1357/oh-my-pi/pull/20344) by [@andrewleech](https://github.com/andrewleech)).
+- A rewind or fork that the host's rejoin interrupts now reports that its result is unknown and asks the user to check the session before retrying
 
 ## [19.5.1] - 2026-12-11
 
