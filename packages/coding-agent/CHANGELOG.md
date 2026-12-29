@@ -55,6 +55,9 @@
 - Writable collab guests can run supported slash commands on the host and receive their text output.
 - Collab hosts start an independent subagent from a snapshot of the session when a full-control guest sends a side request, and answer only that guest with the new subagent's id or the reason it failed.
 - Side request subagents start from the persisted conversation at the request, keep the parent's tool approval mode, and send nothing to the parent.
+### Added
+
+- Added `ctx.models.roles()` and `ctx.models.setRole()` for extension access to role metadata, eligible models, validated assignments, and resets. Role edits follow `modelRoleStorage`, including session-only storage and sessions on a model preset.
 
 ## [19.8.8] - 2026-12-21
 

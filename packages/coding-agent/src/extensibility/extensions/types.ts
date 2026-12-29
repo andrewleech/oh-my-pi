@@ -100,6 +100,7 @@ export type {
 	ComposerShape,
 } from "../../ui/styles/composer/shapes";
 import type { ModelRegistry, ProviderConfigInput } from "../../config/model-registry";
+import type { SessionModelPreset } from "../../config/model-settings";
 import type { PythonResult } from "../../eval/py/executor";
 import type { BashResult } from "../../exec/bash-executor";
 import type { LiveTranscript } from "../../live/controller";
@@ -672,12 +673,32 @@ export interface CompactOptions {
 // surface (model registry, system prompt, shutdown, full session manager
 // access). Field overlap is incidental; merging into a base would require
 // hooks to widen their public contract.
-/**
- * Read-only model query facade exposed at `ctx.models`. Lets an extension select a
- * model the same way core does — list authenticated models, read the session model,
- * resolve a model string or role alias, and compare model families — without reaching
- * into the mutable registry or re-implementing matching/family heuristics.
- */
+/** Model role configuration exposed through `ctx.models`. */
+export interface ModelRolesConfiguration {
+	/** Where role edits land: `session` keeps them in this session only (`modelRoleStorage: session`, or a session on a preset). */
+	storage: "global" | "project" | "session";
+	roles: ModelRoleInfo[];
+}
+
+export interface ModelRoleInfo {
+	id: string;
+	name: string;
+	selector: string | null;
+	provenance: string | null;
+	globalSelector: string | null;
+	projectSelector: string | null;
+	resolvedModel: { provider: string; id: string; name: string } | null;
+	models: RoleModel[];
+}
+
+export interface RoleModel {
+	provider: string;
+	id: string;
+	name: string;
+	thinkingLevels: string[];
+}
+
+/** Model query and role-management facade exposed at `ctx.models`. */
 export interface ExtensionModelQuery {
 	/** Authenticated models available this session (the same set `--model` selection sees). */
 	list(): Model[];
@@ -690,12 +711,28 @@ export interface ExtensionModelQuery {
 	 * to the base model (pass effort separately). Returns undefined when nothing matches.
 	 */
 	resolve(spec: string): Model | undefined;
+	/** Return known built-in and configured roles with their eligible model pools. */
+	roles(): Promise<ModelRolesConfiguration>;
+	/** Assign a canonical provider/id selector or clear the role with `null`. */
+	setRole(role: string, selector: string | null, scope?: "global" | "project"): Promise<ModelRolesConfiguration>;
 	/**
 	 * Opaque lineage token for "are these the same family?" comparisons — every Claude
 	 * point release shares a token, Claude and GPT differ. Backed by catalog canonical
 	 * identity. Compare it; do not persist it (the vocabulary tracks new releases).
 	 */
 	family(model: Model): string;
+}
+
+export interface ExtensionModelRoleActions {
+	setModel(
+		model: Model,
+		role: string,
+		options: { selector?: string; thinkingLevel?: ThinkingLevel; persist: boolean },
+	): Promise<{ switched: boolean }>;
+	setThinkingLevel(level: ConfiguredThinkingLevel, persist?: boolean): void;
+	getAvailableModels(): Model[];
+	getScopedModels(): ReadonlyArray<{ model: Model }>;
+	setModelPreset(preset: SessionModelPreset | undefined): void;
 }
 
 /** Runtime host mode exposed to Pi-compatible extensions. */
@@ -1041,7 +1078,7 @@ export interface ExtensionContext {
 	localProtocolOptions?: LocalProtocolOptions;
 	/** Current model (may be undefined) */
 	model: Model | undefined;
-	/** Read-only model query facade: list / current / resolve / family. */
+	/** Model queries and settings-backed role configuration. */
 	models: ExtensionModelQuery;
 	/** Whether the agent is idle (not streaming) */
 	isIdle(): boolean;
@@ -2873,6 +2910,7 @@ export interface ExtensionContextActions {
 	getSkills: () => readonly Skill[];
 	setSkillHidden: (name: string, hidden: boolean) => Promise<void>;
 	getContextBreakdown?: () => Promise<ContextBreakdown | undefined>;
+	modelRoleActions?: ExtensionModelRoleActions;
 	runEphemeralTurn?: (options: EphemeralTurnOptions) => Promise<EphemeralTurnResult>;
 	startLive?: (options: ExtensionLiveStartOptions) => Promise<ExtensionLiveSession>;
 }
