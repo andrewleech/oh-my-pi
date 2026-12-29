@@ -32,6 +32,9 @@
 - Added `window.ompCollabGuest` with `sideRequests` and `submitSideRequest()` so a page that embeds the guest can start a side request from the composer draft; the new subagent opens in the subagent drawer
 - Side requests started through `window.ompCollabGuest` include the images attached to or restored in the composer.
 - `GuestClient.sendSideRequest` starts an independent subagent on the host from a full-control link, and `GuestSnapshot.sideRequests` tells whether the host offers it.
+- Added up/down prompt history from transcript user messages, with keyboard and swipe navigation that restores an unsent draft.
+- Added browser-persisted composer prompt history so submitted prompts remain available after reconnects or transcript rewinds, with keyboard and swipe navigation that restores an unsent draft.
+- Added browser-persisted prompt history and per-room unsent composer drafts, with keyboard and swipe navigation for submitted prompts.
 
 ## [19.5.1] - 2026-12-11
 
