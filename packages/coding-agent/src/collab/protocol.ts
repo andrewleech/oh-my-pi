@@ -94,6 +94,8 @@ export type CollabFrame =
 			/** Present only when the host honoured `hello.snapshot` (tail mode). */
 			history?: HistoryWindow;
 			snapcompactFrom?: true;
+			/** True when the host accepts `side-request` frames from this (full-control) peer. */
+			sideRequests?: true;
 	  }
 	/**
 	 * Targeted snapshot fragment delivered after `welcome`. Splits a large
@@ -146,6 +148,9 @@ export type CollabFrame =
 	| { t: "commands"; commands: CollabCommand[] }
 	/** Targeted reply to a guest `command`: exactly one per request, `error` on refusal or failure. */
 	| { t: "command-result"; reqId: number; output?: string; error?: string }
+	/** Targeted reply to the `side-request` with the same `reqId`; never broadcast. */
+	| { t: "side-request-result"; reqId: number; ok: true; agentId: string }
+	| { t: "side-request-result"; reqId: number; ok: false; message: string }
 	| { t: "bye"; reason: string }
 	/** `resync`: the host no longer counts this guest as joined; the guest should send `hello` again. */
 	| { t: "error"; message: string; resync?: true };

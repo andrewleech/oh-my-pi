@@ -1377,3 +1377,206 @@ it("advertises commands, runs one, and ignores stale results", () => {
 	welcome();
 	expect(snap().commands).toBeNull();
 });
+
+describe("GuestClient side requests", () => {
+	const IMAGE = { type: "image" as const, data: "iVBORw0K", mimeType: "image/png" };
+
+	function sideWelcome(options: { readOnly?: boolean; sideRequests?: true } = {}): HostFrame {
+		return {
+			...WELCOME,
+			readOnly: options.readOnly,
+			...(options.sideRequests ? { sideRequests: true } : {}),
+		} as HostFrame;
+	}
+
+	/** Records sent frames; `socket()` is the socket the client sent through. */
+	function captureSends() {
+		const sent: GuestFrame[] = [];
+		let socket: CollabSocket | undefined;
+		const spy = vi.spyOn(CollabSocket.prototype, "send").mockImplementation(function (
+			this: CollabSocket,
+			frame: GuestFrame,
+		) {
+			socket = this;
+			sent.push(frame);
+		});
+		return { sent, socket: () => socket, restore: () => spy.mockRestore() };
+	}
+
+	function sideRequestFrames(sent: GuestFrame[]) {
+		return sent.filter((frame): frame is Extract<GuestFrame, { t: "side-request" }> => frame.t === "side-request");
+	}
+
+	it("offers side requests only to a live, writable guest the host advertised them to", () => {
+		const client = guest(false).client;
+		expect(client.getSnapshot().sideRequests).toBe(false);
+		client.applyFrameForTest(sideWelcome({ sideRequests: true }));
+		expect(client.getSnapshot().sideRequests).toBe(true);
+		client.applyFrameForTest(sideWelcome());
+		expect(client.getSnapshot().sideRequests).toBe(false);
+		client.applyFrameForTest(sideWelcome({ readOnly: true, sideRequests: true }));
+		expect(client.getSnapshot().sideRequests).toBe(false);
+	});
+
+	it("is not offered while the snapshot is still loading", () => {
+		const client = guest(false).client;
+		client.applyFrameForTest({ ...WELCOME, entryCount: 1, sideRequests: true } as HostFrame);
+		expect(client.getSnapshot().phase).not.toBe("live");
+		expect(client.getSnapshot().sideRequests).toBe(false);
+	});
+
+	it("rejects at once without sending when the host did not advertise side requests", async () => {
+		const capture = captureSends();
+		try {
+			const client = guest(false).client;
+			client.applyFrameForTest(WELCOME);
+			await expect(client.sendSideRequest("investigate")).rejects.toThrow("does not support side requests");
+			expect(sideRequestFrames(capture.sent)).toHaveLength(0);
+		} finally {
+			capture.restore();
+		}
+	});
+
+	it("rejects at once on a read-only link and before the session is live", async () => {
+		const capture = captureSends();
+		try {
+			const client = guest(false).client;
+			await expect(client.sendSideRequest("early")).rejects.toThrow("not connected");
+			client.applyFrameForTest(sideWelcome({ readOnly: true, sideRequests: true }));
+			await expect(client.sendSideRequest("viewer")).rejects.toThrow("full-control link");
+			expect(sideRequestFrames(capture.sent)).toHaveLength(0);
+		} finally {
+			capture.restore();
+		}
+	});
+
+	it("sends the side-request frame with images and resolves with the child id", async () => {
+		const capture = captureSends();
+		try {
+			const client = guest(false).client;
+			client.applyFrameForTest(sideWelcome({ sideRequests: true }));
+			const pending = client.sendSideRequest("look at this", [IMAGE]);
+			const [frame] = sideRequestFrames(capture.sent);
+			expect(frame).toEqual({ t: "side-request", reqId: frame!.reqId, text: "look at this", images: [IMAGE] });
+			expect(Number.isInteger(frame!.reqId) && frame!.reqId > 0).toBe(true);
+			client.applyFrameForTest({ t: "side-request-result", reqId: frame!.reqId, ok: true, agentId: "0-Side" });
+			expect(await pending).toEqual({ agentId: "0-Side" });
+			void client.sendSideRequest("no images", []).catch(() => {});
+			expect(sideRequestFrames(capture.sent)[1]).not.toHaveProperty("images");
+		} finally {
+			capture.restore();
+		}
+	});
+
+	it("rejects with the host's message on ok:false", async () => {
+		const capture = captureSends();
+		try {
+			const client = guest(false).client;
+			client.applyFrameForTest(sideWelcome({ sideRequests: true }));
+			const pending = client.sendSideRequest("go");
+			const [frame] = sideRequestFrames(capture.sent);
+			client.applyFrameForTest({ t: "side-request-result", reqId: frame!.reqId, ok: false, message: "no model" });
+			await expect(pending).rejects.toThrow("no model");
+		} finally {
+			capture.restore();
+		}
+	});
+
+	it("matches concurrent requests by reqId, in any answer order, and ignores unknown ids", async () => {
+		const capture = captureSends();
+		try {
+			const client = guest(false).client;
+			client.applyFrameForTest(sideWelcome({ sideRequests: true }));
+			const first = client.sendSideRequest("first");
+			const second = client.sendSideRequest("second");
+			const [a, b] = sideRequestFrames(capture.sent);
+			expect(a!.reqId).not.toBe(b!.reqId);
+			client.applyFrameForTest({ t: "side-request-result", reqId: 9999, ok: true, agentId: "stray" });
+			client.applyFrameForTest({ t: "side-request-result", reqId: b!.reqId, ok: false, message: "second failed" });
+			client.applyFrameForTest({ t: "side-request-result", reqId: a!.reqId, ok: true, agentId: "0-First" });
+			await expect(second).rejects.toThrow("second failed");
+			expect(await first).toEqual({ agentId: "0-First" });
+		} finally {
+			capture.restore();
+		}
+	});
+
+	it("rejects pending requests and drops the capability when the connection drops", async () => {
+		const capture = captureSends();
+		try {
+			const client = guest(false).client;
+			client.applyFrameForTest(sideWelcome({ sideRequests: true }));
+			const pending = client.sendSideRequest("go");
+			const rejected = pending.then(
+				() => "resolved",
+				(error: Error) => error.message,
+			);
+			capture.socket()!.onClose!("relay dropped", true);
+			const lost = await rejected;
+			expect(lost).toContain("connection to the host was lost");
+			expect(lost).toContain("check the subagent list");
+			expect(client.getSnapshot().sideRequests).toBe(false);
+			await expect(client.sendSideRequest("again")).rejects.toThrow("not connected");
+			// A late answer for the dropped request changes nothing.
+			const [frame] = sideRequestFrames(capture.sent);
+			client.applyFrameForTest({ t: "side-request-result", reqId: frame!.reqId, ok: true, agentId: "late" });
+		} finally {
+			capture.restore();
+		}
+	});
+
+	it("rejects pending requests on a new welcome and renegotiates the capability", async () => {
+		const capture = captureSends();
+		try {
+			const client = guest(false).client;
+			client.applyFrameForTest(sideWelcome({ sideRequests: true }));
+			const pending = client.sendSideRequest("go");
+			const rejected = pending.then(
+				() => "resolved",
+				(error: Error) => error.message,
+			);
+			client.applyFrameForTest(sideWelcome());
+			const welcomed = await rejected;
+			expect(welcomed).toContain("new welcome");
+			expect(welcomed).toContain("check the subagent list");
+			expect(client.getSnapshot().sideRequests).toBe(false);
+			client.applyFrameForTest(sideWelcome({ sideRequests: true }));
+			expect(client.getSnapshot().sideRequests).toBe(true);
+			// A request id from before the welcome is never reused.
+			void client.sendSideRequest("next").catch(() => {});
+			const [old, next] = sideRequestFrames(capture.sent);
+			expect(next!.reqId).toBeGreaterThan(old!.reqId);
+		} finally {
+			capture.restore();
+		}
+	});
+
+	it("rejects pending requests when the host drops the guest or ends the session", async () => {
+		const capture = captureSends();
+		try {
+			const client = guest(false).client;
+			client.applyFrameForTest(sideWelcome({ sideRequests: true }));
+			const dropped = client.sendSideRequest("one");
+			const droppedRejected = dropped.then(
+				() => "resolved",
+				(error: Error) => error.message,
+			);
+			client.applyFrameForTest({ t: "error", message: "rejoin to resync", resync: true });
+			const droppedMessage = await droppedRejected;
+			expect(droppedMessage).toContain("host dropped this guest");
+			expect(droppedMessage).toContain("check the subagent list");
+			client.applyFrameForTest(sideWelcome({ sideRequests: true }));
+			const ended = client.sendSideRequest("two");
+			const endedRejected = ended.then(
+				() => "resolved",
+				(error: Error) => error.message,
+			);
+			client.applyFrameForTest({ t: "bye", reason: "host left" });
+			const endedMessage = await endedRejected;
+			expect(endedMessage).toContain("session ended");
+			expect(endedMessage).toContain("check the subagent list");
+		} finally {
+			capture.restore();
+		}
+	});
+});
