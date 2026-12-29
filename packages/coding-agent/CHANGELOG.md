@@ -52,6 +52,7 @@
 - Collab hosts accept a Snapcompact-from-here request from a writable guest, archiving the selected user prompt or assistant reply through the active leaf while earlier messages, compaction summaries and context notes leave the model context; failed assistant replies that show text stay in the archive, and the host persists the archive before it reports success
 - Terminal Collab guests redraw their transcript when the host finishes a Snapcompact from a selected entry
 - A Collab host refuses a Snapcompact request while a guest rewind runs, and a rewind request while a Snapcompact runs
+- Writable collab guests can run supported slash commands on the host and receive their text output.
 
 ## [19.8.8] - 2026-12-21
 

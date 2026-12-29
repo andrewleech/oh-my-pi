@@ -43,10 +43,12 @@ import type { SessionHeader, SessionEntry as StoredSessionEntry } from "../sessi
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "../task/types";
 import { generateRoomKey, generateWriteToken, importRoomKey } from "./crypto";
 import { collabDisplayName } from "./display-name";
+import type { CollabCommandOutcome } from "./host-commands";
 import {
 	type AgentSnapshot,
 	COLLAB_PROMPT_MESSAGE_TYPE,
 	COLLAB_PROTO,
+	type CollabCommand,
 	type CollabFrame,
 	type CollabParticipant,
 	type CollabPromptDetails,
@@ -139,6 +141,13 @@ const COLLAB_BUS_CHANNELS = [
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 ] as const satisfies readonly BusChannel[];
+
+let hostCommandsModule: Promise<typeof import("./host-commands")> | undefined;
+
+/** Dispatch depends on the builtin registry, which imports the Collab host. */
+function loadHostCommands(): Promise<typeof import("./host-commands")> {
+	return (hostCommandsModule ??= import("./host-commands"));
+}
 
 function isWireAgentEvent(event: AgentSessionEvent): event is AgentSessionEvent & WireAgentEvent {
 	return event.type in WIRE_AGENT_EVENT_TYPES;
@@ -248,7 +257,8 @@ function* compactionFragments(
 	}
 }
 const MAX_PENDING_UI_REQUESTS = 64;
-const RESYNC_MESSAGE = "the host discarded your backlog; rejoin to resync";
+const RESYNC_MESSAGE =
+	"the host discarded your backlog; rejoin to resync. Pending commands may have run; check before retrying";
 /** What a guest whose welcome the send queue refused is told; it can reconnect for another. */
 const BATCH_LIMIT_ERROR = "Collab transfer backlog is full; reconnect to resync.";
 /** A frame that ends a guest's join: an `error` (the host will not welcome it, or asks it to rejoin) or the terminal `bye`. */
@@ -509,6 +519,19 @@ export class CollabHost {
 	#leafSyncScheduled = false;
 	#rewindRunning = false;
 	#forkingPeers = new Set<{ name: string; canWrite: boolean }>();
+	#commandsUnsubscribe?: () => void;
+	/** Guest-runnable commands; `undefined` until built and again after the set changes. */
+	#commands: CollabCommand[] | undefined;
+	/** Build shared by concurrent callers; dropped when the set changes mid-build. */
+	#commandsBuild: Promise<CollabCommand[] | undefined> | undefined;
+	/** Bumped on every command-set change so a stale build is neither cached nor broadcast. */
+	#commandsVersion = 0;
+	/**
+	 * Guest command running per peer id, one at a time. The token lets a run
+	 * that outlived its peer (left, or room recreated) skip its reply instead of
+	 * answering whoever holds the id now.
+	 */
+	#commandRuns = new Map<number, object>();
 	/** Set the moment `stop()` begins; `#stopped` follows once teardown has run. */
 	#stopping = false;
 	/** The in-flight or finished `stop()`; concurrent callers share it. */
@@ -928,6 +951,7 @@ export class CollabHost {
 			}
 		}
 		this.#registryUnsubscribe = AgentRegistry.global().onChange(() => this.#scheduleAgentsBroadcast());
+		this.#commandsUnsubscribe = this.#ctx.session.subscribeCommandMetadataChanged(() => this.#commandsChanged());
 		this.#ctx.sessionManager.onEntryAppended = entry => {
 			if (isWireSessionEntry(entry) && this.#broadcastAllowed()) {
 				let replicated: ReplicatedEntry;
@@ -1055,6 +1079,9 @@ export class CollabHost {
 		this.#busUnsubscribers = [];
 		this.#registryUnsubscribe?.();
 		this.#registryUnsubscribe = undefined;
+		this.#commandsUnsubscribe?.();
+		this.#commandsUnsubscribe = undefined;
+		this.#commandRuns.clear();
 		clearTimeout(this.#stateDebounce ?? undefined);
 		this.#stateDebounce = null;
 		this.#compactionEndSeen = false;
@@ -1328,6 +1355,9 @@ export class CollabHost {
 			case "fork":
 				void this.#handleFork(frame.reqId, frame.entryId, frame.name, fromPeer);
 				break;
+			case "command":
+				this.#handleCommand(frame.reqId, frame.text, fromPeer);
+				break;
 			default:
 				logger.debug("collab host ignoring unexpected frame", { type: frame.t, fromPeer });
 		}
@@ -1348,8 +1378,8 @@ export class CollabHost {
 
 	/**
 	 * Guests must not drive the session while it is still starting up (an
-	 * auto-started room is live before the session's startup hooks finish):
-	 * refuse with a targeted error instead of running an agent turn beside them.
+	 * auto-started room is live before the session's startup hooks finish).
+	 * Returns the refusal for `action`, or `undefined` once guest actions are allowed.
 	 */
 	#unavailableWhileStarting(action: string): string | undefined {
 		if (this.#guestActionsReady()) return undefined;
@@ -1445,6 +1475,8 @@ export class CollabHost {
 			(peerId, message) => this.#refusePeer(peerId, message, !rejoin),
 		);
 		if (!admitted.has(fromPeer)) return;
+		// A repeated hello replaces the peer identity, so a command the old identity started has no one to answer.
+		this.#commandRuns.delete(fromPeer);
 		// State broadcasts pause while no guest is joined, so the dedupe baseline
 		// may predate this welcome; with no other peer to keep current, the welcome
 		// becomes the baseline.
@@ -1622,6 +1654,7 @@ export class CollabHost {
 					pending.holders.add(peerId);
 					if (pending.kind === "form") pending.formDeliveryChecked = true;
 				}
+				if (peer.canWrite) void this.#advertiseCommands(peerId);
 			} else {
 				refused(peerId);
 			}
@@ -2665,6 +2698,118 @@ export class CollabHost {
 			});
 	}
 
+	/** Send a command result, or force a resync when the peer's queue cannot take it: the guest would wait forever. */
+	#sendCommandResult(frame: Extract<CollabFrame, { t: "command-result" }>, peerId: number): void {
+		const socket = this.#socket;
+		if (!socket || this.#sendSuppressed(frame) || socket.send(frame, peerId)) return;
+		if (!socket.isAdmitting(peerId)) return;
+		socket.dropPeer(peerId);
+		this.#handlePeerOverload(peerId);
+	}
+
+	/**
+	 * Run a guest slash command. Every request gets exactly one `command-result`:
+	 * refusals (starting up, read-only, a command from this peer still running,
+	 * unknown command) and failures carry `error`, success carries the output.
+	 */
+	#handleCommand(reqId: number, text: string, fromPeer: number): void {
+		const reject = (error: string): void => this.#sendCommandResult({ t: "command-result", reqId, error }, fromPeer);
+		const starting = this.#unavailableWhileStarting("running commands");
+		if (starting !== undefined) return reject(starting);
+		const peer = this.#peers.get(fromPeer);
+		if (!peer?.canWrite) return reject("running commands is disabled on a read-only link");
+		if (this.#commandRuns.has(fromPeer)) return reject("another command is still running");
+		const run = {};
+		this.#commandRuns.set(fromPeer, run);
+		void this.#runGuestCommand(
+			text,
+			peer.name,
+			() =>
+				this.#commandRuns.get(fromPeer) === run &&
+				this.#peers.get(fromPeer) === peer &&
+				peer.canWrite &&
+				this.#guestActionsReady(),
+		)
+			.catch((err: unknown): CollabCommandOutcome => ({ error: err instanceof Error ? err.message : String(err) }))
+			.then(outcome => {
+				if (this.#commandRuns.get(fromPeer) !== run) return;
+				this.#commandRuns.delete(fromPeer);
+				if (this.#peers.get(fromPeer) !== peer) return;
+				this.#sendCommandResult({ t: "command-result", reqId, ...outcome }, fromPeer);
+			});
+	}
+
+	async #runGuestCommand(text: string, peerName: string, stillOwed: () => boolean): Promise<CollabCommandOutcome> {
+		const commands = await this.#loadCommands();
+		if (!commands) return { error: "commands are unavailable on the host" };
+		const { resolveCollabCommand, runCollabCommand } = await loadHostCommands();
+		// The peer may have left, or the room ended, while the list was built.
+		if (!stillOwed() || !this.#guestTrafficAllowed()) return { error: "collab room unavailable" };
+		const resolved = resolveCollabCommand(text, commands);
+		if ("error" in resolved) return resolved;
+		const { command } = resolved;
+		this.#ctx.session.emitNotice("info", `${peerName} ran /${command.name}`, "collab");
+		return runCollabCommand(this.#ctx, text, command, { onCommandsChanged: () => this.#commandsChanged() });
+	}
+
+	/** Guest-runnable commands, built on first use and cached until the set changes; `undefined` if the build failed. */
+	#loadCommands(): Promise<CollabCommand[] | undefined> {
+		if (this.#commands) return Promise.resolve(this.#commands);
+		if (this.#commandsBuild) return this.#commandsBuild;
+		const version = this.#commandsVersion;
+		const build: Promise<CollabCommand[] | undefined> = loadHostCommands()
+			.then(({ buildCollabCommands }) => buildCollabCommands(this.#ctx.session))
+			.then(
+				commands => {
+					if (version === this.#commandsVersion) this.#commands = commands;
+					return commands;
+				},
+				err => {
+					logger.warn("collab host could not build the guest command list", { error: String(err) });
+					return undefined;
+				},
+			)
+			.finally(() => {
+				if (this.#commandsBuild === build) this.#commandsBuild = undefined;
+			});
+		this.#commandsBuild = build;
+		return build;
+	}
+
+	/** Send the current command list to a writable peer that just joined. */
+	async #advertiseCommands(peerId: number): Promise<void> {
+		let version: number;
+		let commands: CollabCommand[] | undefined;
+		// A list that went stale while it was built is rebuilt, never sent.
+		do {
+			version = this.#commandsVersion;
+			commands = await this.#loadCommands();
+		} while (version !== this.#commandsVersion && !this.ending);
+		if (!commands || !this.#peers.get(peerId)?.canWrite) return;
+		this.#send({ t: "commands", commands }, peerId);
+	}
+
+	/** The command set changed: drop the cache and re-advertise to every writable peer. */
+	#commandsChanged(): void {
+		this.#commandsVersion++;
+		this.#commands = undefined;
+		this.#commandsBuild = undefined;
+		let anyWriter = false;
+		for (const peer of this.#peers.values()) {
+			if (peer.canWrite) {
+				anyWriter = true;
+				break;
+			}
+		}
+		if (!anyWriter || !this.#guestTrafficAllowed()) return;
+		const version = this.#commandsVersion;
+		void this.#loadCommands().then(commands => {
+			// A later change owns the broadcast of its own list.
+			if (!commands || version !== this.#commandsVersion) return;
+			this.#sendWritablePeers({ t: "commands", commands });
+		});
+	}
+
 	/**
 	 * The relay recreated the room and will reissue peer ids from 1, so every id in
 	 * {@link #peers} is meaningless — and `#peers` is the permission registry, not
@@ -2683,6 +2828,7 @@ export class CollabHost {
 		// Identities first: settle() fans `ui-request-end` out over #peers, and those
 		// ids belong to the room that just went away.
 		this.#peers.clear();
+		this.#commandRuns.clear();
 		// A mirrored local dialog remains open through a transport reconnect. Keep
 		// its request for replay after a new hello verifies the writer again. Bare
 		// guest-only callers still settle rather than wait without a recipient.
@@ -2704,6 +2850,7 @@ export class CollabHost {
 		const name = this.#peers.get(peer)?.name;
 		this.#peers.delete(peer);
 		this.#dropAskRecipient(peer);
+		this.#commandRuns.delete(peer);
 		// Relay controls arrive outside the normal frame handler.
 		if (!this.#guestTrafficAllowed()) return;
 		if (name) this.#ctx.session.emitNotice("info", `${name} left the collab session`, "collab");

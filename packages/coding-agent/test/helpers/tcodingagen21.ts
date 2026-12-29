@@ -94,6 +94,7 @@ export function hostContext(
 			model: undefined,
 			thinkingLevel: undefined,
 			subscribe: () => noop,
+			subscribeCommandMetadataChanged: () => noop,
 			emitNotice: noop,
 			promptCustomMessage: resolved,
 			abort: resolved,
@@ -207,6 +208,7 @@ const BROADCAST: Record<string, true> = {
 	entry: true,
 	event: true,
 	bus: true,
+	commands: true,
 	"snapshot-chunk": true,
 };
 
