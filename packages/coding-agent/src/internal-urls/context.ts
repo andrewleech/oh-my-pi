@@ -3,6 +3,7 @@
  * their {@link ResolveContext}/{@link WriteContext} here instead of assembling
  * per-tool literals, so every handler sees the same caller identity.
  */
+import type { SessionEntry } from "../session/session-entries";
 import type { ToolSession } from "../tools";
 import { owningSessionId } from "../tools/session-id";
 import { getExperimentalContextSession } from "../tools/context-notes";
@@ -39,6 +40,14 @@ export function contextLocalProtocolOptions(session: ToolSession): LocalProtocol
 	return sessionLocalProtocolOptions(session);
 }
 
+/** The caller's own root-to-leaf path; undefined when unbound, disposed, or the leaf is unknown. */
+function sessionBranchTo(session: ToolSession, leafId?: string): readonly SessionEntry[] | undefined {
+	const manager = session.sessionManager;
+	if (!manager || session.isDisposed?.()) return undefined;
+	const branch = manager.getBranch(leafId);
+	return branch.length > 0 ? branch : undefined;
+}
+
 /** The single ResolveContext builder for a tool session; replaces per-tool literal assembly. */
 export function sessionResolveContext(
 	session: ToolSession,
@@ -60,6 +69,7 @@ export function sessionResolveContext(
 		experimentalContextManagement: cfgCompactionExperimentalContextManagement.get(session.settings) === true,
 		getSessionBranch: () => getExperimentalContextSession(session).getBranch(),
 		sessionId: owningSessionId(session),
+		getSessionBranchTo: leafId => sessionBranchTo(session, leafId),
 		agentRegistry: session.agentRegistry,
 		localProtocolOptions: contextLocalProtocolOptions(session),
 		skills: session.skills,
