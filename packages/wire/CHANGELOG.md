@@ -15,6 +15,7 @@
 ### Added
 
 - Added the form-v2 Collab response wire contract ([#20344](https://github.com/can1357/oh-my-pi/pull/20344) by [@andrewleech](https://github.com/andrewleech)).
+- Added `snapcompact-from` and `snapcompact-from-result` frames, and a `snapcompactFrom` capability flag on `welcome`
 
 ## [19.8.7] - 2026-12-21
 

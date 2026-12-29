@@ -187,6 +187,34 @@ function Session({ client, onLeave, onRejoin }: SessionProps): ReactNode {
 		},
 		[client],
 	);
+	const [snapcompactStatus, setSnapcompactStatus] = useState<{
+		entryId: string;
+		state: "pending" | "success" | "error";
+		message: string;
+	} | null>(null);
+	const snapcompactPending = useRef(false);
+	const snapcompactFrom = useCallback(
+		(entryId: string): void => {
+			if (snapcompactPending.current) return;
+			snapcompactPending.current = true;
+			setSnapcompactStatus({ entryId, state: "pending", message: "Snapcompacting from selected prompt…" });
+			void client
+				.snapcompactFrom(entryId)
+				.then(
+					() => setSnapcompactStatus({ entryId, state: "success", message: "Snapcompact complete." }),
+					error =>
+						setSnapcompactStatus({
+							entryId,
+							state: "error",
+							message: `Snapcompact: ${error instanceof Error ? error.message : String(error)}`,
+						}),
+				)
+				.finally(() => {
+					snapcompactPending.current = false;
+				});
+		},
+		[client],
+	);
 
 	const subCount = useMemo(() => snap.agents.filter(a => a.kind === "sub").length, [snap.agents]);
 
@@ -255,8 +283,22 @@ function Session({ client, onLeave, onRejoin }: SessionProps): ReactNode {
 							onRewind={rewind}
 							onFork={fork}
 							onCopyReference={copyReference}
+							onSnapcompactFrom={
+								snap.snapcompactFrom && !snap.readOnly && !snap.working && snap.phase === "live"
+									? snapcompactFrom
+									: undefined
+							}
+							snapcompactPending={snapcompactStatus?.state === "pending"}
 						/>
 					</div>
+					{snapcompactStatus && (
+						<div
+							className="tr-snapcompact-status"
+							role={snapcompactStatus.state === "error" ? "alert" : "status"}
+						>
+							{snapcompactStatus.message}
+						</div>
+					)}
 					<Composer
 						client={client}
 						phase={snap.phase}

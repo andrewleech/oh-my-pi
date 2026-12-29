@@ -487,6 +487,7 @@ export class CollabHost {
 	#uiReqSeq = 0;
 	#pendingUi = new Map<number, PendingCollabUiRequest>();
 	#oversizeForms = new Map<AbortSignal, () => boolean>();
+	#snapcompactInProgress = false;
 	#lastStateJson = "";
 	#stateDebounce: Timer | null = null;
 	/** An end edge was seen whose settled snapshot has not gone out yet; see `#scheduleStateBroadcast`. */
@@ -1175,7 +1176,9 @@ export class CollabHost {
 
 	#sendSuppressed(frame: CollabFrame | EncodedFrame): boolean {
 		return (
-			this.ending || (!this.#sessionStillCurrent() && (typeof frame === "string" || frame.t !== "ui-request-end"))
+			this.ending ||
+			(!this.#sessionStillCurrent() &&
+				(typeof frame === "string" || (frame.t !== "ui-request-end" && frame.t !== "snapcompact-from-result")))
 		);
 	}
 
@@ -1258,6 +1261,10 @@ export class CollabHost {
 		// another session. The response handler owns that bounded deferral.
 		if (frame.t === "ui-response") {
 			this.#handleUiResponse(frame.reqId, frame.value, fromPeer);
+			return;
+		}
+		if (frame.t === "snapcompact-from") {
+			void this.#handleSnapcompactFrom(frame.reqId, frame.entryId, fromPeer);
 			return;
 		}
 		// Inbound frames act on the mirrored session (join snapshots, prompts,
@@ -1589,6 +1596,7 @@ export class CollabHost {
 				history: snapshot.history,
 				leafId,
 				rewind: peer.canWrite ? true : undefined,
+				snapcompactFrom: peer.canWrite ? true : undefined,
 			});
 			const replayed = peer.canWrite ? this.#replayableAsks(peer) : [];
 			const asks = replayed.map(pending => pending.frame);
@@ -2403,6 +2411,62 @@ export class CollabHost {
 		}
 	}
 
+	async #handleSnapcompactFrom(reqId: number, entryId: string, fromPeer: number): Promise<void> {
+		const peer = this.#peers.get(fromPeer);
+		const reply = (error?: string): void => {
+			if (this.#peers.get(fromPeer) === peer) {
+				this.#send({ t: "snapcompact-from-result", reqId, error }, fromPeer);
+			}
+		};
+		if (!peer?.canWrite) {
+			reply("Snapcompact is disabled on a read-only link");
+			return;
+		}
+		const session = this.#ctx.session;
+		if (!this.#guestTrafficAllowed() || !this.#guestActionsReady()) {
+			reply("Host is not ready");
+			return;
+		}
+		if (
+			this.#snapcompactInProgress ||
+			this.#rewindRunning ||
+			session.isStreaming ||
+			session.isCompacting ||
+			session.isAborting ||
+			session.isSessionTransitioning ||
+			session.isRetrying ||
+			session.hasAdmittedSubmission ||
+			session.wakeSources !== undefined
+		) {
+			reply("Session is busy");
+			return;
+		}
+		if (
+			typeof entryId !== "string" ||
+			!this.#ctx.sessionManager.getBranchView().some(entry => entry.id === entryId)
+		) {
+			reply("Entry is not on the active branch");
+			return;
+		}
+		this.#snapcompactInProgress = true;
+		try {
+			await session.snapcompactFrom(entryId);
+			if (this.#guestTrafficAllowed()) {
+				this.#ctx.lastAssistantUsage = undefined;
+				this.#ctx.rebuildChatFromMessages();
+				// Rebuilding resets the transcript's emission ledger.
+				this.#ctx.shell.host?.replayHistory({ preserveDock: true });
+				this.#ctx.statusLine.refresh();
+				this.#scheduleStateBroadcast();
+			}
+			reply();
+		} catch (error) {
+			reply(error instanceof Error ? error.message : String(error));
+		} finally {
+			this.#snapcompactInProgress = false;
+		}
+	}
+
 	#handlePrompt(text: string, images: ImageContent[] | undefined, followUp: boolean, fromPeer: number): void {
 		const peer = this.#peers.get(fromPeer);
 		if (!peer?.canWrite) {
@@ -2517,6 +2581,7 @@ export class CollabHost {
 		if (this.#ctx.session.isSessionTransitioning) return reject("rewind is unavailable during a session transition");
 		if (this.#ctx.focusedAgentId) return reject("rewind is unavailable while viewing a subagent");
 		if (this.#rewindRunning) return reject("another rewind is still running");
+		if (this.#snapcompactInProgress) return reject("Snapcompact is still running");
 		const entry = this.#ctx.sessionManager.getEntry(entryId);
 		if (
 			!entry ||

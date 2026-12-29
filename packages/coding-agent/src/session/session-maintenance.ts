@@ -94,7 +94,8 @@ import type { CompactOptions, ContextUsage } from "../extensibility/extensions/t
 import type { GoalModeState } from "../goals/state";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
 import type { MemoryBackendOperationContext } from "../memory-backend/types";
-import { customMessageEntryMessage } from "./transcript/transcript-entry";
+import { customMessageEntryMessage, isUserRequestEntry } from "./transcript/transcript-entry";
+import { CONTEXT_NOTES_ENTRY_TYPE } from "./context-notes";
 import { computeNonMessageTokens, type NonMessageTokenSource } from "./context-usage";
 import { createPlanReadMatcher } from "../plan-mode/plan-protection";
 import { isCompleteReadResult } from "../tools/read-supersede";
@@ -987,6 +988,177 @@ export class SessionMaintenance {
 	/** Whether a manual compaction is preparing or waiting to apply without blocking turns. */
 	get isBackgroundCompacting(): boolean {
 		return this.#compactionAbortController !== undefined && this.#manualCompactionCleanup === undefined;
+	}
+
+	/**
+	 * Archive the active context from a selected user request or assistant message through the current
+	 * leaf. `becameBusy` reports work that started after the caller's idle check (a turn, user bash/eval, retry).
+	 */
+	async snapcompactFrom(entryId: string, becameBusy: () => boolean): Promise<CompactionResult> {
+		if (this.isCompacting || this.isBackgroundCompacting || becameBusy() || this.#host.isDisposed()) {
+			throw new Error("Session must be idle to snapcompact from a message");
+		}
+		const model = this.#model;
+		if (!model || !sendsImageInputOnWire(model)) {
+			throw new Error("snapcompact needs a vision-capable model");
+		}
+		const manager = this.#host.sessionManager;
+		const branch = manager.getBranch();
+		const leafId = manager.getLeafId();
+		const sessionId = this.#host.sessionId();
+		const index = branch.findIndex(entry => entry.id === entryId);
+		const selected = branch[index];
+		const eligible =
+			selected?.type === "message"
+				? isUserRequestEntry(selected) || selected.message.role === "assistant"
+				: selected?.type === "custom_message" &&
+					isUserRequestEntry(selected) &&
+					!!customMessageEntryMessage(selected);
+		if (!leafId || !eligible || !selected) {
+			throw new Error("Selected message is not on the active branch");
+		}
+		// Rebuild only the selected journal suffix. Compaction summaries may include
+		// older history, and reset markers must not hide selected journal messages.
+		const suffix: SessionEntry[] = [];
+		for (const entry of branch.slice(index)) {
+			if (
+				entry.type === "compaction" ||
+				entry.type === "reset_boundary" ||
+				(entry.type === "custom" && entry.customType === CONTEXT_NOTES_ENTRY_TYPE)
+			)
+				continue;
+			const parentId = suffix.at(-1)?.id ?? null;
+			if (
+				entry.type === "message" &&
+				entry.message.role === "assistant" &&
+				!entry.message.retryRecovery &&
+				(entry.message.stopReason === "error" || entry.message.stopReason === "aborted") &&
+				entry.message.content.some(block => block.type === "text" && block.text.trim())
+			) {
+				// A failed turn with visible text is part of the transcript the selection archives.
+				suffix.push({ ...entry, parentId, message: { ...entry.message, stopReason: "stop" } });
+			} else {
+				suffix.push({ ...entry, parentId });
+			}
+		}
+		// Mark only the selected entry so equal requests cannot be confused.
+		const marker = Symbol("selected-entry");
+		const first = suffix[0];
+		if (first?.type === "message") {
+			suffix[0] = { ...first, message: Object.assign({ ...first.message }, { [marker]: true }) };
+		} else if (selected.type === "custom_message") {
+			suffix[0] = { ...selected, parentId: null, details: marker };
+		}
+		const rebuilt = buildSessionContext(suffix, suffix.at(-1)?.id, undefined, this.#contextBuildOptions).messages;
+		const selectedIndex = rebuilt.findIndex(
+			message => marker in message || (message.role === "custom" && message.details === marker),
+		);
+		let messages: AgentMessage[];
+		if (selectedIndex >= 0) {
+			messages = rebuilt.slice(selectedIndex);
+		} else if (
+			selected.type === "message" &&
+			selected.message.role === "assistant" &&
+			!selected.message.retryRecovery
+		) {
+			// Failed or empty assistant turns are filtered from model replay, but
+			// remain selectable transcript rows.
+			messages = [selected.message, ...rebuilt];
+		} else {
+			throw new Error("Selected message cannot be represented in the archive");
+		}
+		const settings = resolveMethodSettings(this.#compactionSettings, "snapcompact");
+		const preparation: CompactionPreparation = {
+			firstKeptEntryId: entryId,
+			messagesToSummarize: messages,
+			turnPrefixMessages: [],
+			recentMessages: [],
+			isSplitTurn: false,
+			tokensBefore: this.#tokenizer.countMessages(messages),
+			fileOps: snapcompact.createFileOps(),
+			settings,
+		};
+		const includeThinking = snapcompact.readerIncludesThinking(model);
+		const shapeSetting = cfgSnapcompactShape.get(this.#host.settings);
+
+		const controller = new AbortController();
+		const cleanup = Promise.withResolvers<void>();
+		this.#compactionAbortController = controller;
+		this.#manualCompactionCleanup = cleanup.promise;
+		try {
+			const renderScan = await this.#snapcompactPreflight(preparation, includeThinking, shapeSetting);
+			if (!renderScan.isSafe) {
+				throw new Error("snapcompact cannot render this conversation with the selected font");
+			}
+			const maxFrames = this.#computeSnapcompactMaxFrames(preparation, settings, 0);
+			if (maxFrames < 1) throw new Error("snapcompact cannot fit the archive in the context budget");
+			const rendered = await this.#renderSnapcompactArchive(
+				preparation,
+				{
+					convertToLlm,
+					model,
+					shape: renderScan.shape,
+					maxFrames,
+					includeThinking,
+				},
+				settings,
+				0,
+			);
+			if (!rendered) throw new Error("snapcompact archive exceeds the image payload budget");
+			// No room is saved for earlier prompts: the selection excludes them from the context.
+			const result: snapcompact.CompactionResult = {
+				...rendered,
+				preserveData: { ...rendered.preserveData, [RETAINED_PROMPT_BUDGET_KEY]: 0 },
+			};
+			const archive = snapcompact.getPreservedArchive(result.preserveData);
+			if (!archive || archive.truncatedChars > 0 || !snapcompact.archiveSourceText(archive)) {
+				throw new Error("snapcompact cannot retain the entire selected conversation");
+			}
+			if (this.#projectSnapcompactContextTokens(preparation, result) > this.#contextTokenBudget(settings)) {
+				throw new Error("snapcompact archive exceeds the context budget");
+			}
+			const assertUnchanged = () => {
+				if (
+					controller.signal.aborted ||
+					becameBusy() ||
+					this.#host.isDisposed() ||
+					this.#host.sessionManager !== manager ||
+					this.#host.sessionId() !== sessionId ||
+					manager.getLeafId() !== leafId ||
+					this.#model !== model
+				) {
+					throw new Error("Session changed while preparing the snapcompact archive");
+				}
+			};
+			assertUnchanged();
+			await manager.ensureOnDisk();
+			assertUnchanged();
+			this.cancelSpeculation();
+			await this.#commitCompactionEntry({
+				summary: result.summary,
+				shortSummary: result.shortSummary,
+				firstKeptEntryId: "",
+				tokensBefore: result.tokensBefore,
+				details: { ...result.details, selectedRange: true },
+				fromExtension: false,
+				preserveData: result.preserveData,
+				method: "snapcompact",
+				codexCompaction: undefined,
+				advisorResetReason: "snapcompact-from",
+				detachExtensionEmit: true,
+			});
+			await manager.flush();
+			return {
+				...result,
+				firstKeptEntryId: "",
+				preserveData: snapcompact.stripPreservedArchive(result.preserveData),
+			};
+		} finally {
+			if (this.#compactionAbortController === controller) this.#compactionAbortController = undefined;
+			if (this.#manualCompactionCleanup === cleanup.promise) this.#manualCompactionCleanup = undefined;
+			cleanup.resolve();
+			this.#host.drainStrandedQueuedMessages();
+		}
 	}
 
 	/** Background speculative-compaction state, for UI indicators. */
@@ -6078,6 +6250,21 @@ export class SessionMaintenance {
 		// A text-only rebuild is safe only if the full source fits the recovery target, as is one a reader of the
 		// archive's text reads; an unknown window cannot show that.
 		if ((rebuilt.frames.length === 0 || readsText) && (band === undefined || tokensAfter > band)) return undefined;
+		if (staleEntry.firstKeptEntryId === "" && branchEntries.at(-1)?.id === staleEntry.id) {
+			result = {
+				...result,
+				firstKeptEntryId: "",
+				// A selected-range archive saved no room for earlier prompts; keep them out.
+				...(staleEntry.preserveData?.[RETAINED_PROMPT_BUDGET_KEY] === 0
+					? { preserveData: { ...result.preserveData, [RETAINED_PROMPT_BUDGET_KEY]: 0 } }
+					: {}),
+			};
+		}
+		// A selected-range archive also keeps its notebook boundary.
+		const rebuiltDetails: unknown =
+			isRecord(staleEntry.details) && staleEntry.details.selectedRange === true
+				? { ...result.details, selectedRange: true }
+				: result.details;
 
 		const rebuiltEntryId = this.#host.sessionManager.appendCompaction(
 			result.summary,
@@ -6085,7 +6272,7 @@ export class SessionMaintenance {
 			result.firstKeptEntryId,
 			result.tokensBefore,
 			{
-				details: result.details,
+				details: rebuiltDetails,
 				preserveData: result.preserveData,
 				method: "snapcompact",
 				idle: staleEntry.idle,
@@ -6143,7 +6330,7 @@ export class SessionMaintenance {
 		const shapeSetting = cfgSnapcompactShape.get(this.#host.settings);
 		return await snapcompact.compact(
 			{
-				firstKeptEntryId: entry.firstKeptEntryId,
+				firstKeptEntryId: entry.firstKeptEntryId || entry.id,
 				messagesToSummarize: [],
 				turnPrefixMessages: [],
 				tokensBefore: entry.tokensBefore,

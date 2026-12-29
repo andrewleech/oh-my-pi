@@ -49,6 +49,10 @@ export interface TranscriptProps {
 	onFork?: (entryId: string, name: string) => Promise<void>;
 	/** Copies a reference to the entry; read-only, so it is offered regardless of `canRewind` and host activity. */
 	onCopyReference?: (entryId: string) => void;
+	/** Adds "Snapcompact from here" to the menu of user prompts; absent when the host or guest cannot run it now. */
+	onSnapcompactFrom?: (entryId: string) => void;
+	/** A snapcompact request is in flight; the menu item is disabled meanwhile. */
+	snapcompactPending?: boolean;
 }
 
 export function transcriptActionAvailability(
@@ -654,7 +658,8 @@ export function Transcript(props: TranscriptProps): ReactNode {
 	const lastPointerType = useRef("");
 	const { rewind: rewindEnabled, fork: forkEnabled } = transcriptActionAvailability(props);
 	const copyEnabled = props.onCopyReference !== undefined;
-	const actionsEnabled = rewindEnabled || forkEnabled || copyEnabled;
+	const snapcompactEnabled = props.onSnapcompactFrom !== undefined;
+	const actionsEnabled = rewindEnabled || forkEnabled || copyEnabled || snapcompactEnabled;
 	const menuActions =
 		promptMenu === null ? null : promptMenuActions(promptMenu, { rewindEnabled, forkEnabled, copyEnabled });
 	const openPromptMenu = (entryId: string, x: number, y: number): void => {
@@ -981,6 +986,19 @@ export function Transcript(props: TranscriptProps): ReactNode {
 							}}
 						>
 							Copy reference
+						</button>
+					)}
+					{snapcompactEnabled && (
+						<button
+							type="button"
+							role="menuitem"
+							disabled={props.snapcompactPending === true}
+							onClick={() => {
+								setPromptMenu(null);
+								props.onSnapcompactFrom?.(promptMenu.entryId);
+							}}
+						>
+							Snapcompact from here
 						</button>
 					)}
 				</div>
