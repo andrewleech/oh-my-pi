@@ -23,7 +23,7 @@ import * as path from "node:path";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, ImageContent } from "@oh-my-pi/pi-ai";
 import { getConfigRootDir, logger, toError } from "@oh-my-pi/pi-utils";
-import { takeAutoRejoin } from "@oh-my-pi/pi-wire";
+import { type CompactionFragment, CompactionFragmentAssembler, takeAutoRejoin } from "@oh-my-pi/pi-wire";
 import type { AgentHubRemote, AgentHubRemoteTranscript } from "../modes/view-model/overlays/agent-hub";
 import type { GuestHostActivity } from "../modes/controllers/event-controller";
 import type { InteractiveModeContext } from "../modes/types";
@@ -43,8 +43,10 @@ import {
 	type AgentSnapshot,
 	COLLAB_PROTO,
 	type CollabFrame,
+	collabProtoFallback,
 	type CollabSessionState,
 	type CollabUiRequest,
+	mergeMessageUpdates,
 	parseCollabLink,
 } from "./protocol";
 import { CollabSocket } from "./relay-client";
@@ -84,15 +86,36 @@ const TRANSCRIPT_TIMEOUT_MS = 20_000;
 type WelcomeFrame = Extract<CollabFrame, { t: "welcome" }>;
 type SnapshotChunkFrame = Extract<CollabFrame, { t: "snapshot-chunk" }>;
 
+/** A compaction entry arriving as fragments; its place in {@link CollabGuestLink}'s live queue until it completes. */
+interface LiveTransfer {
+	transferId: string;
+	entry?: SessionEntry;
+}
+
+/** Live frames (and unfinished transfers) held behind the snapshot or an earlier transfer. */
+type LiveItem = CollabFrame | LiveTransfer;
+
+/** Whether a held live item is a transfer's place, not a frame (frames carry `t`). */
+function isLiveTransfer(item: LiveItem): item is LiveTransfer {
+	return !("t" in item);
+}
+
+/** Most live items held behind an unfinished compaction transfer. */
+const MAX_HELD_LIVE_ITEMS = 4096;
+/** Most abandoned transfers whose remaining fragments are still ignored. */
+const MAX_STALE_TRANSFERS = 128;
+
 /** Accumulator for an in-flight chunked welcome — see {@link CollabGuestLink}. */
 interface PendingSnapshot {
 	header: WelcomeFrame["header"];
 	state: WelcomeFrame["state"];
 	agents: AgentSnapshot[];
 	readOnly: boolean;
+	canRewind: boolean;
 	entryCount: number;
 	entries: SessionEntry[];
 	isResync: boolean;
+	leafId?: string | null;
 }
 
 /** Minimal context surface the idle-state reconciler mutates. */
@@ -100,6 +123,24 @@ export interface GuestIdleReconcilerCtx {
 	statusLine: { markActivityEnd: () => void };
 	clearWorking: InteractiveModeContext["clearWorking"];
 	eventController: Pick<InteractiveModeContext["eventController"], "reconcileMainRun" | "reconcileHostViewActivity">;
+}
+
+/**
+ * Why `leafId` does not lead through `entries` to the root: an entry on the way is `missing`, or the
+ * parent links loop (`cycle`). `undefined` when the whole branch is held.
+ */
+function snapshotBranchFault(entries: readonly SessionEntry[], leafId: string): "missing" | "cycle" | undefined {
+	const byId = new Map(entries.map(entry => [entry.id, entry]));
+	const seen = new Set<string>();
+	let id: string | null = leafId;
+	while (id !== null) {
+		const entry = byId.get(id);
+		if (!entry) return "missing";
+		if (seen.has(id)) return "cycle";
+		seen.add(id);
+		id = entry.parentId;
+	}
+	return undefined;
 }
 
 /**
@@ -236,6 +277,19 @@ export class CollabGuestLink {
 	 * chunk lands (or the snapshot-progress timer fires).
 	 */
 	#pendingSnapshot: PendingSnapshot | null = null;
+	/** Reassembles compaction entries the host sent as `compaction-fragment` frames. */
+	readonly #fragments = new CompactionFragmentAssembler();
+	/** Snapshot-scope transfers still arriving; snapshot chunks may not interleave with them. */
+	#snapshotTransfers = new Map<string, true>();
+	/**
+	 * Live frames held behind the snapshot, in arrival order, and behind an unfinished live
+	 * transfer, which holds its place until its last fragment lands.
+	 */
+	#liveQueue: LiveItem[] = [];
+	#liveTransfers = new Map<string, LiveTransfer>();
+	/** Transfers dropped mid-way, whose remaining fragments are ignored on arrival. */
+	#staleTransfers = new Set<string>();
+	#fragmentProgressTimer: Timer | null = null;
 	/**
 	 * Fires `firstWelcome.reject` from a stalled welcome/snapshot during the
 	 * initial join. Set in {@link join}, cleared on resolve/reject; a stall after
@@ -246,10 +300,20 @@ export class CollabGuestLink {
 	#snapshotProgressTimer: Timer | null = null;
 	/** Set in {@link join}: fails the first join, or rejoins once joined. */
 	#onSnapshotTimeout: (() => void) | null = null;
+	/** Say hello again from outside the frame handler; set while {@link join} runs. */
+	#requestRejoin: ((message: string) => void) | null = null;
+	/** Bumped when a connection closes: work begun on an earlier connection must not touch the replica. */
+	#connectionGeneration = 0;
+	/** Bumped by every hello: frames and snapshot work of an earlier sync no longer describe the replica. */
+	#syncGeneration = 0;
+	/** Frames at the start of a welcome (replayed host questions) that still count as snapshot progress. */
+	#snapshotPrefixRemaining = 0;
 	/** base64url write token from a full link; absent when joined via a view link. */
 	#writeToken: string | undefined;
 	/** True when the host marked this peer read-only (view link). */
 	#readOnly = false;
+	/** True when the host advertises writable transcript rewind. */
+	#canRewind = false;
 	/** False until the first assistant message_start (real or synthesized) since (re)sync. */
 	#assistantStreamSynced = false;
 	/** Last snapshot received for the streaming assistant message; diffed against the next update. */
@@ -265,6 +329,9 @@ export class CollabGuestLink {
 	/** Host `ui-request`s presented (or queued) locally, keyed by reqId; aborting dismisses. */
 	#pendingUiRequests = new Map<number, AbortController>();
 	#nextReqId = 1;
+	/** Rewind requests awaiting their targeted host result. */
+	#pendingRewinds = new Set<number>();
+	#nextRewindReqId = 1;
 	readonly #hubRemote: AgentHubRemote = {
 		chat: (id, text) => {
 			if (this.#rejectReadOnly()) return;
@@ -314,6 +381,10 @@ export class CollabGuestLink {
 	get readOnly(): boolean {
 		return this.#readOnly;
 	}
+	/** True when the host supports writable transcript rewind for this guest. */
+	get canRewind(): boolean {
+		return this.#canRewind && !this.#readOnly;
+	}
 
 	/** Shows the read-only status hint when applicable; true when the action must be dropped. */
 	#rejectReadOnly(): boolean {
@@ -349,6 +420,7 @@ export class CollabGuestLink {
 
 		const firstWelcome = Promise.withResolvers<void>();
 		let joined = false;
+		let connectionOpen = false;
 		this.#joinReject = err => firstWelcome.reject(err);
 
 		const finishJoin = (): void => {
@@ -357,27 +429,39 @@ export class CollabGuestLink {
 			firstWelcome.resolve();
 		};
 
-		// Re-introduce ourselves; the host answers with a fresh welcome which
-		// (re)syncs the replica. Discard any partially-streamed snapshot: the host
-		// will resend the full chunk train.
-		const introduce = (): void => {
-			this.#welcomed = false;
-			this.#pendingSnapshot = null;
-			this.#clearSnapshotProgressTimer();
-			this.#armWelcomeTimer(onWelcomeTimeout);
+		let helloProto = COLLAB_PROTO;
+		const sendHello = (): void => {
 			socket.send({
 				t: "hello",
-				proto: COLLAB_PROTO,
+				proto: helloProto,
 				name: collabDisplayName(this.#ctx),
+				compactionFragments: true,
 				writeToken: this.#writeToken,
 			});
 		};
+		const introduce = (): void => {
+			this.#syncGeneration++;
+			this.#welcomed = false;
+			this.#pendingSnapshot = null;
+			this.#resetFragments();
+			this.#clearSnapshotProgressTimer();
+			this.#armWelcomeTimer(onWelcomeTimeout);
+			sendHello();
+		};
 		// The host dropped us (or never answered) while the relay link stayed up: say
 		// hello again, within the auto-rejoin budget.
-		const rejoin = (message: string): void => {
+		const rejoin = (message: string, preserveOnLimit = false): void => {
 			if (this.#left) return;
 			if (!takeAutoRejoin(this.#autoRejoins)) {
-				this.#ctx.showError(`Collab host: ${message}`);
+				// Out of rejoins: a replica that never finished loading is no use, so
+				// go back to the local session. One that did stays readable when the
+				// host asked for the resync (`preserveOnLimit`).
+				if (joined) {
+					this.#ctx.showError(`Collab host: ${message}`);
+					if (!preserveOnLimit || !this.#welcomed) this.#restoreAfterDisconnect();
+				} else {
+					firstWelcome.reject(new Error(message));
+				}
 				return;
 			}
 			this.#ctx.showStatus(`Collab host: ${message}; rejoining…`, { dim: true });
@@ -385,6 +469,7 @@ export class CollabGuestLink {
 			this.#clearUiRequests();
 			introduce();
 		};
+		this.#requestRejoin = rejoin;
 		this.#onSnapshotTimeout = () => {
 			const message = "timed out waiting for the host's session snapshot";
 			if (joined) rejoin(message);
@@ -397,32 +482,64 @@ export class CollabGuestLink {
 		};
 		socket.onOpen = () => {
 			if (this.#left) return;
+			connectionOpen = true;
+			helloProto = COLLAB_PROTO;
 			introduce();
 		};
 		socket.onFrame = frame => {
+			// A transcript reply changes nothing in the replica, so it need not wait
+			// for the snapshot to load or its replica to activate.
+			if (frame.t === "transcript") {
+				if (!this.#left && connectionOpen) this.#applyFrame(frame);
+				return;
+			}
+			const connection = this.#connectionGeneration;
+			const sync = this.#syncGeneration;
 			this.#applyChain = this.#applyChain
 				.then(async () => {
 					if (this.#left) return;
+					// The host's goodbye can arrive ahead of the snapshot's chunks, and it ends the session
+					// whatever the snapshot's state. One queued behind a connection that has just closed still
+					// counts; one from a connection since replaced does not.
+					if (frame.t === "bye") {
+						const closed = !connectionOpen && connection + 1 === this.#connectionGeneration;
+						if (connection === this.#connectionGeneration || closed) this.#applyFrame(frame);
+						return;
+					}
+					// A frame of a closed connection, or one answering an earlier hello, describes a replica
+					// this guest has already replaced.
+					if (this.#isStale(connection, sync)) return;
 					if (frame.t === "welcome") {
 						this.#clearWelcomeTimer();
 						this.#beginWelcome(frame, joined);
 						if (frame.entryCount === 0) {
-							await this.#finalizeSnapshot();
-							finishJoin();
+							if (await this.#finalizeSnapshot()) finishJoin();
 						}
 						return;
 					}
 					if (frame.t === "snapshot-chunk") {
+						// The host sends a fragmented entry's fragments back to back, so a chunk
+						// that arrives between them is out of order.
+						if (this.#snapshotTransfers.size > 0)
+							throw new Error("Snapshot chunk interleaved with a compaction transfer");
 						const ready = this.#accumulateSnapshotChunk(frame);
 						if (ready) {
-							await this.#finalizeSnapshot();
-							finishJoin();
+							if (await this.#finalizeSnapshot()) finishJoin();
 						}
+						return;
+					}
+					if (frame.t === "compaction-fragment") {
+						if (await this.#applyFragment(frame)) finishJoin();
 						return;
 					}
 					if (frame.t === "error" && frame.resync) {
 						// A hello still awaiting its welcome is retried by the welcome timer.
-						if (this.#welcomeTimer === null) rejoin(frame.message);
+						if (this.#welcomeTimer === null) rejoin(frame.message, true);
+						return;
+					}
+					if (frame.t === "error" && joined && this.#pendingSnapshot) {
+						// An error is about now, not about the snapshot behind it.
+						this.#applyFrame(frame);
 						return;
 					}
 					if (frame.t === "error" && !this.#welcomed && !this.#left) {
@@ -431,24 +548,67 @@ export class CollabGuestLink {
 						// Fail the join with the host's message instead of hanging
 						// until the welcome timeout.
 						this.#clearWelcomeTimer();
-						if (joined) this.#ctx.showError(`Collab host: ${frame.message}`);
-						else firstWelcome.reject(new Error(frame.message));
+						const fallback = collabProtoFallback(frame.message, helloProto);
+						if (fallback !== undefined) {
+							helloProto = fallback;
+							this.#armWelcomeTimer(onWelcomeTimeout);
+							sendHello();
+							return;
+						}
+						if (joined) {
+							// A host that refuses the hello of a joined guest has no replica to offer it any more.
+							this.#ctx.showError(`Collab host: ${frame.message}`);
+							this.#restoreAfterDisconnect();
+						} else firstWelcome.reject(new Error(frame.message));
 						return;
 					}
-					if (!this.#welcomed || this.#left) return;
-					this.#applyFrame(frame);
+					// The host sends live traffic alongside the chunks, and all of it
+					// follows the snapshot; it also follows a live compaction transfer
+					// still arriving.
+					if (this.#pendingSnapshot || this.#liveQueue.length > 0) {
+						// Replayed host questions precede the chunks; each one is progress, within a bound.
+						if (this.#pendingSnapshot && frame.t === "ui-request" && this.#snapshotPrefixRemaining > 0) {
+							this.#snapshotPrefixRemaining--;
+							this.#armSnapshotProgressTimer();
+						}
+						this.#holdLive(frame);
+						return;
+					}
+					if (!this.#welcomed) return;
+					const result = this.#applyFrame(frame);
+					if (result) await result;
 				})
 				.catch(err => {
+					if (this.#isStale(connection, sync)) return;
 					logger.warn("collab guest frame apply failed", { type: frame.t, error: String(err) });
-					if (frame.t === "welcome" || frame.t === "snapshot-chunk") {
-						if (!joined) firstWelcome.reject(toError(err));
-						else this.#restoreAfterDisconnect();
+					if (!joined) {
+						firstWelcome.reject(toError(err));
+						return;
+					}
+					if (frame.t === "compaction-fragment") this.#resetFragments();
+					this.#ctx.showError(`Collab replication failed: ${String(err)}`);
+					if (
+						frame.t === "welcome" ||
+						frame.t === "snapshot-chunk" ||
+						(frame.t === "compaction-fragment" && frame.scope === "snapshot") ||
+						!this.#welcomed
+					) {
+						// The replica never loaded, so there is nothing to keep.
+						this.#restoreAfterDisconnect();
+					} else {
+						// A replica that missed or mangled a frame no longer matches the host's; load it again.
+						rejoin(frame.t === "leaf" ? "its active branch is not in the replica" : "replication failed");
 					}
 				});
 		};
 		socket.onClose = (reason, willReconnect) => {
+			connectionOpen = false;
+			this.#connectionGeneration++;
+			this.#welcomed = false;
+			this.#pendingSnapshot = null;
 			this.#clearWelcomeTimer();
 			this.#clearSnapshotProgressTimer();
+			this.#resetFragments();
 			this.#flushPendingTranscripts();
 			if (this.#left) return;
 			if (!joined) {
@@ -493,6 +653,20 @@ export class CollabGuestLink {
 		this.#socket?.send({ t: "prompt", text, images: images && images.length > 0 ? images : undefined });
 	}
 
+	/** Ask the host to rewind its active branch to a transcript entry. */
+	rewind(entryId: string): void {
+		if (this.#rejectReadOnly()) return;
+		if (!this.canRewind) {
+			this.#ctx.showStatus("This collab host does not support rewind");
+			return;
+		}
+		const socket = this.#socket;
+		if (!socket) return;
+		const reqId = this.#nextRewindReqId++;
+		this.#pendingRewinds.add(reqId);
+		socket.send({ t: "rewind", reqId, entryId });
+	}
+
 	sendAbort(): void {
 		if (this.#rejectReadOnly()) return;
 		this.#socket?.send({ t: "abort" });
@@ -506,15 +680,23 @@ export class CollabGuestLink {
 	 */
 	#beginWelcome(frame: WelcomeFrame, isResync: boolean): void {
 		if (this.#left) return;
+		// The welcome replays every dialog the host still has open to this guest,
+		// whether it answers our hello or a resync the host started itself.
+		this.#clearUiRequests();
+		// It also supersedes whatever the previous one had in flight.
+		this.#resetFragments();
 		this.#pendingSnapshot = {
 			header: frame.header,
 			state: frame.state,
 			agents: frame.agents,
 			readOnly: frame.readOnly === true,
+			canRewind: frame.rewind === true,
 			entryCount: frame.entryCount,
 			entries: [],
 			isResync,
+			leafId: frame.leafId,
 		};
+		this.#snapshotPrefixRemaining = 64;
 		this.#armSnapshotProgressTimer();
 	}
 
@@ -531,7 +713,14 @@ export class CollabGuestLink {
 			return false;
 		}
 		pending.entries.push(...frame.entries);
-		const complete = frame.final || pending.entries.length >= pending.entryCount;
+		if (
+			pending.entries.length > pending.entryCount ||
+			(frame.final && pending.entries.length !== pending.entryCount)
+		) {
+			throw new Error("Snapshot entry count does not match the welcome");
+		}
+		this.#snapshotPrefixRemaining = 0;
+		const complete = pending.entries.length === pending.entryCount;
 		if (complete) {
 			this.#clearSnapshotProgressTimer();
 		} else {
@@ -540,12 +729,30 @@ export class CollabGuestLink {
 		return complete;
 	}
 
-	/** Write the accumulated welcome snapshot to the replica file and (re)load it through the resume machinery. */
-	async #finalizeSnapshot(): Promise<void> {
+	/**
+	 * Write the accumulated welcome snapshot to the replica file, (re)load it
+	 * through the resume machinery, then apply the live frames that arrived
+	 * behind the welcome.
+	 *
+	 * @returns whether the replica loaded and the guest is welcomed. A snapshot that cannot be
+	 * used (its leaf is missing, a newer hello overtook it) returns false: the guest has not joined.
+	 */
+	async #finalizeSnapshot(): Promise<boolean> {
 		const pending = this.#pendingSnapshot;
 		this.#pendingSnapshot = null;
 		this.#clearSnapshotProgressTimer();
-		if (!pending || this.#left) return;
+		if (!pending || this.#left) return false;
+		const fault = pending.leafId ? snapshotBranchFault(pending.entries, pending.leafId) : undefined;
+		if (fault) {
+			logger.warn("collab guest snapshot does not hold the host's active branch; requesting a fresh snapshot", {
+				leafId: pending.leafId,
+				fault,
+			});
+			this.#requestRejoin?.("its active branch is not in the snapshot");
+			return false;
+		}
+		const connection = this.#connectionGeneration;
+		const sync = this.#syncGeneration;
 		const replicaPath = path.join(getConfigRootDir(), "collab", `${this.#roomId}-${this.#replicaId}.jsonl`);
 		// A child of the host's session, as a sibling move is.
 		const header = {
@@ -568,7 +775,13 @@ export class CollabGuestLink {
 			await fs.unlink(tempPath).catch(() => {});
 			throw err;
 		}
-		if (this.#left) return;
+		if (this.#isStale(connection, sync)) return false;
+		if (!this.#replicaActivated && this.#returnSessionFile) {
+			// The local session becomes the return point only once it is on disk; an unwritten one would be lost.
+			await this.#ctx.sessionManager.ensureOnDisk();
+			this.#returnSessionFile = this.#ctx.sessionManager.getSessionFile() ?? null;
+			if (this.#isStale(connection, sync)) return false;
+		}
 
 		// Resume through AgentSession without adopting the host's cwd. The replica
 		// keeps its model: #applyHostState mirrors the host's, which runs inference.
@@ -577,25 +790,17 @@ export class CollabGuestLink {
 			throw new Error("Collab replica activation was cancelled");
 		}
 		this.#replicaActivated = true;
-		if (this.#left) return;
-		const orphanedLiveBlocks = [
-			...this.#ctx.pendingTools.values(),
-			...this.#ctx.eventController.takeDisplaceableComponents(),
-		];
-		// Drop turn-scoped controller state (coalesced message_update timer,
-		// in-flight anchors) so a pending pre-boundary snapshot cannot flush
-		// into the replacement transcript.
+		if (pending.leafId === null) this.#ctx.sessionManager.resetLeaf();
+		else if (pending.leafId && this.#ctx.sessionManager.getEntry(pending.leafId))
+			this.#ctx.sessionManager.branch(pending.leafId);
+		if (this.#isStale(connection, sync)) return false;
+		// The replica loads with the context of its last entry; the host's leaf can name an earlier branch.
+		if (pending.leafId !== undefined) {
+			this.#ctx.session.agent.replaceMessages(this.#ctx.session.buildDisplaySessionContext().messages);
+		}
 		this.#ctx.eventController.resetTranscriptAnchors();
-		this.#clearTransientUi();
 		this.#clearAgentMirror();
 		this.state = pending.state;
-		// #clearTransientUi() already cleared working rows; at the welcome/resync boundary,
-		// absent host flags default to false so a reconnect to an older host clears stale
-		// mirrored compaction/retry latches.
-		reconcileGuestSnapshotHostState(this.#ctx, pending.state.isStreaming, {
-			isCompacting: pending.state.isCompacting ?? false,
-			isRetrying: pending.state.isRetrying ?? false,
-		});
 		this.#reconcileLifecycle(pending.state.isStreaming);
 		this.#applyHostState(pending.state);
 		this.#ctx.resetObserverRegistry();
@@ -604,44 +809,200 @@ export class CollabGuestLink {
 		this.#assistantStreamSynced = false;
 		this.#streamedSnapshot = undefined;
 		setSessionTerminalTitle(pending.state.sessionName ?? pending.header.title, pending.state.cwd);
-		// No eager teardown here: renderInitialMessages() stages the replacement
-		// transcript and disposes the visible children only when the staged tree
-		// commits (ui-helpers), which both preserves its atomicity/rollback
-		// behavior and unregisters live tool blocks from the shared spinner
-		// ticker via ToolExecutionComponent.dispose().
-		try {
-			await this.#ctx.renderInitialMessages({ clearTerminalHistory: true });
-		} catch (err) {
-			// #clearTransientUi() above already dropped the pendingTools blocks,
-			// and #handleToolExecutionEnd settles a displaceable wait/todo result out
-			// of pendingTools into EventController's own trackers instead (Codex
-			// review on #9377): orphanedLiveBlocks folds both in via
-			// takeDisplaceableComponents() above, or a still-animated "waiting" card
-			// would survive the resync with no remaining reference to stop it. A
-			// failed renderInitialMessages() restores the untouched visible
-			// container without disposing its children (its own rollback only tears
-			// down the staged tree that never committed), so every orphaned block
-			// here is still a live, rendered row. dispose() would be wrong: it
-			// propagates teardown to a component's own renderer children
-			// (Container.dispose()), releasing resources that row's still-visible
-			// children may use (Codex review on #9377). seal() only unregisters the
-			// shared-ticker registration and stops the animation, leaving the
-			// rendered row and its children intact.
-			for (const handle of orphanedLiveBlocks) {
-				handle.seal();
-			}
-			throw err;
-		}
-		if (this.#left) return;
+		// #clearTransientUi() already cleared working rows; at the welcome/resync boundary,
+		// absent host flags default to false so a reconnect to an older host clears stale
+		// mirrored compaction/retry latches.
+		await this.#renderReplicaTranscript({
+			isCompacting: pending.state.isCompacting ?? false,
+			isRetrying: pending.state.isRetrying ?? false,
+		});
+		if (this.#isStale(connection, sync)) return false;
 		await this.#ctx.reloadTodos();
-		if (this.#left) return;
+		if (this.#isStale(connection, sync)) return false;
 		this.#updateStatusSegment();
 		this.#readOnly = pending.readOnly;
+		this.#canRewind = pending.canRewind;
 		this.#welcomed = true;
 		const suffix = this.#readOnly ? " (read-only)" : "";
 		this.#ctx.showStatus(
 			pending.isResync ? `Reconnected to collab session${suffix}` : `Joined collab session${suffix}`,
 		);
+		await this.#drainLive(connection, sync);
+		return this.#welcomed;
+	}
+
+	/**
+	 * Apply held live items in arrival order, up to the first transfer still arriving.
+	 * A replayed frame can start a fresh hello, which empties the queue: the remaining
+	 * frames belong to the old snapshot. A frame that fails to apply ends the drain and
+	 * loads the replica again.
+	 */
+	async #drainLive(connection: number, sync: number): Promise<void> {
+		while (!this.#isStale(connection, sync) && this.#welcomed && !this.#pendingSnapshot) {
+			const item = this.#liveQueue[0];
+			if (!item) return;
+			let frame: CollabFrame;
+			if (isLiveTransfer(item)) {
+				if (!item.entry) return;
+				frame = { t: "entry", entry: item.entry };
+			} else {
+				frame = item;
+			}
+			this.#liveQueue.shift();
+			try {
+				await this.#applyFrame(frame);
+			} catch (err) {
+				logger.warn("collab guest frame apply failed", { type: frame.t, error: String(err) });
+				this.#ctx.showError(`Collab replication failed: ${String(err)}`);
+				this.#requestRejoin?.("replication failed");
+				return;
+			}
+		}
+	}
+
+	/** Render the replica's current branch without abandoning visible rows on render failure. */
+	async #renderReplicaTranscript(activity: GuestHostActivity = {}): Promise<void> {
+		const orphanedLiveBlocks = [
+			...this.#ctx.pendingTools.values(),
+			...this.#ctx.eventController.takeDisplaceableComponents(),
+		];
+		this.#clearTransientUi();
+		try {
+			await this.#ctx.renderInitialMessages({ clearTerminalHistory: true });
+		} catch (err) {
+			// The render rollback leaves old rows visible; seal their ticker handles
+			// instead of disposing resources those rows still use.
+			for (const handle of orphanedLiveBlocks) handle.seal();
+			throw err;
+		}
+		reconcileGuestSnapshotHostState(this.#ctx, this.state?.isStreaming ?? false, activity);
+	}
+
+	/**
+	 * Hold a live frame behind the snapshot or an unfinished compaction transfer. Consecutive
+	 * updates of one message merge into the latest, keeping every streamed delta; another
+	 * session event in between, or a transfer, ends the run.
+	 */
+	#holdLive(frame: CollabFrame): void {
+		const live = this.#liveQueue;
+		let held = frame;
+		if (frame.t === "event" && frame.event.type === "message_update") {
+			for (let i = live.length - 1; i >= 0; i--) {
+				const prior = live[i];
+				if (!prior || isLiveTransfer(prior)) break;
+				if (prior.t !== "event") continue;
+				const merged =
+					prior.event.type === "message_update" ? mergeMessageUpdates(prior.event, frame.event) : undefined;
+				if (merged) {
+					live.splice(i, 1);
+					held = { t: "event", event: merged };
+				}
+				break;
+			}
+		}
+		if (live.length >= MAX_HELD_LIVE_ITEMS) throw new Error("Collab live frame backlog exceeded its limit");
+		live.push(held);
+	}
+
+	/**
+	 * Take one `compaction-fragment`. A finished snapshot transfer joins the snapshot as an
+	 * entry of its own; a finished live transfer applies as an `entry`, in the order its first
+	 * fragment arrived relative to other live frames.
+	 *
+	 * @returns whether this completed the snapshot and the guest is welcomed, so the join is finished.
+	 * @throws when the fragment is malformed or out of order; the caller discards every transfer.
+	 */
+	async #applyFragment(frame: CompactionFragment): Promise<boolean> {
+		const connection = this.#connectionGeneration;
+		const sync = this.#syncGeneration;
+		// This guest never asks for history pages.
+		if (frame.scope === "history") return false;
+		if (this.#staleTransfers.has(frame.transferId)) {
+			if (frame.part === frame.parts - 1) this.#staleTransfers.delete(frame.transferId);
+			return false;
+		}
+		const pending = this.#pendingSnapshot;
+		if ((!this.#welcomed && !pending) || (frame.scope === "snapshot" && !pending)) {
+			// Left over from a welcome this guest has since replaced.
+			if (frame.part < frame.parts - 1) this.#rememberStaleTransfer(frame.transferId);
+			return false;
+		}
+		// The wire entry type is the stored one without its closed unions; the host sent a stored entry.
+		const entry = this.#fragments.accept(frame) as SessionEntry | undefined;
+		if (frame.scope === "snapshot") {
+			if (!entry) {
+				this.#snapshotTransfers.set(frame.transferId, true);
+				this.#armSnapshotProgressTimer();
+				return false;
+			}
+			this.#snapshotTransfers.delete(frame.transferId);
+			if (!this.#accumulateSnapshotChunk({ t: "snapshot-chunk", entries: [entry], final: false })) return false;
+			return this.#finalizeSnapshot();
+		}
+		let transfer = this.#liveTransfers.get(frame.transferId);
+		if (!transfer) {
+			if (this.#liveQueue.length >= MAX_HELD_LIVE_ITEMS)
+				throw new Error("Collab live frame backlog exceeded its limit");
+			transfer = { transferId: frame.transferId };
+			this.#liveTransfers.set(frame.transferId, transfer);
+			this.#liveQueue.push(transfer);
+		}
+		if (entry) {
+			transfer.entry = entry;
+			this.#liveTransfers.delete(frame.transferId);
+		}
+		if (this.#liveTransfers.size > 0) this.#armFragmentProgressTimer();
+		else this.#clearFragmentProgressTimer();
+		await this.#drainLive(connection, sync);
+		return false;
+	}
+
+	#rememberStaleTransfer(transferId: string): void {
+		this.#staleTransfers.delete(transferId);
+		this.#staleTransfers.add(transferId);
+		for (const id of this.#staleTransfers) {
+			if (this.#staleTransfers.size <= MAX_STALE_TRANSFERS) break;
+			this.#staleTransfers.delete(id);
+		}
+	}
+
+	/**
+	 * Drop every compaction transfer and live frame held behind them. The fragments of a
+	 * transfer that had not finished may still be on their way, and are ignored when they
+	 * arrive instead of being taken for a protocol error.
+	 */
+	#resetFragments(): void {
+		for (const id of this.#snapshotTransfers.keys()) this.#rememberStaleTransfer(id);
+		for (const id of this.#liveTransfers.keys()) this.#rememberStaleTransfer(id);
+		this.#snapshotTransfers.clear();
+		this.#liveTransfers.clear();
+		this.#liveQueue = [];
+		this.#fragments.reset();
+		this.#clearFragmentProgressTimer();
+	}
+
+	/** A live transfer that stops making progress ends in a fresh join, like a stalled snapshot. */
+	#armFragmentProgressTimer(): void {
+		this.#clearFragmentProgressTimer();
+		this.#fragmentProgressTimer = setTimeout(() => {
+			this.#fragmentProgressTimer = null;
+			this.#applyChain = this.#applyChain.then(() => {
+				if (this.#left || this.#liveTransfers.size === 0) return;
+				this.#requestRejoin?.("timed out waiting for a compaction transfer");
+			});
+		}, SNAPSHOT_PROGRESS_TIMEOUT_MS);
+	}
+
+	#clearFragmentProgressTimer(): void {
+		if (this.#fragmentProgressTimer !== null) {
+			clearTimeout(this.#fragmentProgressTimer);
+			this.#fragmentProgressTimer = null;
+		}
+	}
+
+	/** Whether the work begun at these generations was overtaken by a close, a newer hello or leaving. */
+	#isStale(connection: number, sync: number): boolean {
+		return this.#left || connection !== this.#connectionGeneration || sync !== this.#syncGeneration;
 	}
 
 	#armWelcomeTimer(onTimeout: () => void): void {
@@ -676,8 +1037,39 @@ export class CollabGuestLink {
 		}
 	}
 
-	#applyFrame(frame: CollabFrame): void {
+	async #applyLeafFrame(leafId: string | null): Promise<void> {
+		const previousLeafId = this.#ctx.sessionManager.getLeafId();
+		if (leafId === null) this.#ctx.sessionManager.resetLeaf();
+		else if (this.#ctx.sessionManager.getEntry(leafId)) this.#ctx.sessionManager.branch(leafId);
+		else {
+			logger.warn("collab guest leaf was not held; requesting a fresh snapshot", { leafId });
+			this.#requestRejoin?.("its active branch is not in the replica");
+			return;
+		}
+		if (this.#ctx.sessionManager.getLeafId() === previousLeafId) return;
+		this.#ctx.session.agent.replaceMessages(this.#ctx.session.buildDisplaySessionContext().messages);
+		await this.#renderReplicaTranscript();
+		if (this.#left) return;
+		await this.#ctx.reloadTodos();
+		if (this.#left) return;
+		this.#updateStatusSegment();
+	}
+
+	#applyFrame(frame: CollabFrame): void | Promise<void> {
 		switch (frame.t) {
+			case "leaf":
+				return this.#applyLeafFrame(frame.leafId);
+			case "rewind-result":
+				if (!this.#pendingRewinds.delete(frame.reqId)) break;
+				if (frame.error) {
+					this.#ctx.showError(`Collab rewind failed: ${frame.error}`);
+					break;
+				}
+				if (frame.replaceDraft === true) {
+					this.#ctx.composer.setDraft(frame.draft ?? "", frame.images);
+					this.#ctx.updateEditorBorderColor();
+				}
+				break;
 			case "entry": {
 				// Entries are never rendered directly — rendering is events-only
 				// (prevents double-render). They keep the replica file, the agent's
@@ -992,9 +1384,10 @@ export class CollabGuestLink {
 		if (this.#restoration) return this.#restoration;
 		this.#left = true;
 		this.#joinReject?.(new Error("Collab join cancelled"));
-		this.#clearWelcomeTimer();
 		this.#clearSnapshotProgressTimer();
+		this.#resetFragments();
 		this.#pendingSnapshot = null;
+		this.#pendingRewinds.clear();
 		this.#socket?.close();
 		this.#socket = null;
 		// The host's terminal `agent_end` may never arrive (leave mid-run,

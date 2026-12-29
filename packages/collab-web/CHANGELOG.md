@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added tail-first joining: the web guest loads the latest turns first, earlier messages as you scroll up, and trimmed images, tool output and entries in full when you tap them ([#9469](https://github.com/can1357/oh-my-pi/issues/9469), [#9328](https://github.com/can1357/oh-my-pi/issues/9328), [#11859](https://github.com/can1357/oh-my-pi/issues/11859), [#13389](https://github.com/can1357/oh-my-pi/pull/13389) by [@andrewleech](https://github.com/andrewleech)).
+- Added compaction fragment support: the web guest advertises it in every hello and reassembles oversized Snapcompact archive entries the host sends in fragments, in the snapshot, in history pages and as live entries, so hosts holding a large archive no longer refuse the guest.
+
+### Changed
+
+- Collab guests speak protocol version 4 and say hello again as version 3 when an older host refuses the join.
+
+### Fixed
+
+- Collab web guests now render only the host's active session branch and follow later leaf changes
+- A live replica whose resync snapshot stops arriving says hello again instead of ending the session.
+- A web guest whose reconnect attempt never opens now ends after the welcome timeout instead of waiting for ever, and a host that refuses the hello of a reconnect ends the session at once. Entries that arrive ahead of a connection's welcome are ignored, as the welcome's snapshot covers them.
+- A web guest rejects a snapshot that holds more or fewer entries than its welcome promised and loads a fresh one, counts the host questions replayed behind a welcome as snapshot progress, and loads a fresh snapshot when applying a snapshot chunk or an entry fails.
+- A frame sealed across an intentional close is no longer sent on the next connection, and an old connection's frame that fails to decrypt no longer closes its successor.
+- A web guest keeps showing only the host's active branch when it loads a trimmed value or earlier messages, and loads a fresh snapshot when that branch has a missing ancestor or a parent loop instead of showing a partial transcript. A leaf update that arrives ahead of the welcome is ignored.
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed
