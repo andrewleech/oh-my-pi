@@ -1,19 +1,37 @@
-import type { CollabUiRequest, ImageContent } from "@oh-my-pi/pi-wire";
+import type { CollabUiRequest, ImageContent, SessionEntry } from "@oh-my-pi/pi-wire";
 import { ImagePlus, SendHorizontal, Square, X } from "lucide-react";
-import type { ClipboardEvent, DragEvent, KeyboardEvent, ReactNode, RefObject } from "react";
+import type { ClipboardEvent, DragEvent, KeyboardEvent, ReactNode, RefObject, TouchEvent } from "react";
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ConnectionPhase, GuestClient, GuestSnapshot } from "../../lib/client";
 import { type CommandSuggestion, commandSuggestions, matchCommand } from "../../lib/commands";
 import { createGuestSideRequestSource, useCollabGuestEmbed } from "../../lib/guest-embed";
+import { parseCollabLink } from "../../lib/link";
 import { canDecodeImage, decidePromptSend, type PrepareResult, prepareImageFiles } from "../../lib/prompt-images";
 import { AskForm } from "./AskForm";
 import { AskOptions } from "./AskOptions";
 import { CommandResultPanel, CommandSuggestionList } from "./CommandUi";
+import {
+	mergePromptHistory,
+	navigatePromptHistory,
+	type PromptHistoryCursor,
+	type PromptHistoryItem,
+	promptHistorySwipeDirection,
+	transcriptPrompts,
+} from "./prompt-history";
+import {
+	clearPromptDraft,
+	loadPromptDraft,
+	loadPromptHistory,
+	savePromptDraft,
+	savePromptHistory,
+} from "./prompt-history-store";
 
 export interface ComposerProps {
 	client: GuestClient;
 	phase: ConnectionPhase;
 	readOnly: boolean;
+	/** Transcript entries the prompt history is read from; none until the guest has joined. */
+	entries?: readonly SessionEntry[];
 	/** Pending host-side UI request this guest can answer. */
 	uiRequest: CollabUiRequest | null;
 	uiFormStatus?: "idle" | "pending" | "rejected";
@@ -34,6 +52,14 @@ export interface ComposerProps {
 const LINE_PX = 20;
 const PAD_Y = 16;
 const MAX_ROWS = 8;
+function mergeStoredHistory(
+	current: readonly PromptHistoryItem[],
+	incoming: readonly PromptHistoryItem[],
+): PromptHistoryItem[] {
+	const byId = new Map(current.map(item => [item.id, item]));
+	for (const item of incoming) byId.set(item.id, item);
+	return [...byId.values()].sort((a, b) => a.createdAt - b.createdAt);
+}
 
 function autosize(el: HTMLTextAreaElement | null): void {
 	if (!el) return;
@@ -204,11 +230,14 @@ function AskEditor({ prefill, onSubmit }: AskEditorProps): ReactNode {
 	);
 }
 
+const NO_ENTRIES: readonly SessionEntry[] = [];
+
 /** Memoized on its snapshot fields, so streaming frames that leave them untouched skip it. */
 export const Composer = memo(function Composer({
 	client,
 	phase,
 	readOnly,
+	entries = NO_ENTRIES,
 	uiRequest,
 	uiFormStatus = "idle",
 	working,
@@ -232,37 +261,51 @@ export const Composer = memo(function Composer({
 	const [preparing, setPreparing] = useState(false);
 	const [checking, setChecking] = useState(0);
 	const [dragging, setDragging] = useState(false);
+	const [submittedHistory, setSubmittedHistory] = useState<PromptHistoryItem[]>([]);
+	const [historyError, setHistoryError] = useState<string | null>(null);
+	const [savingHistory, setSavingHistory] = useState(false);
 	const taRef = useRef<HTMLTextAreaElement | null>(null);
-	const restoredDraftId = useRef<number | null>(null);
-	const [rewindImages, setRewindImages] = useState<readonly ImageContent[]>([]);
-
-	useEffect(() => {
-		if (rewindDraft === undefined || restoredDraftId.current === rewindDraft.id) return;
-		restoredDraftId.current = rewindDraft.id;
-		setText(rewindDraft.text ?? "");
-		setRewindImages(rewindDraft.images ?? []);
-		taRef.current?.focus();
-	}, [rewindDraft, setText]);
 	const listId = useId();
 	const fileRef = useRef<HTMLInputElement | null>(null);
 	const attachmentSeq = useRef(0);
 	const liveUrls = useRef(new Set<string>());
+	const sendingPrompt = useRef(false);
+	const draftTouched = useRef(false);
 	const mounted = useRef(false);
+	const restoredDraftId = useRef<number | null>(null);
+	const [rewindImages, setRewindImages] = useState<readonly ImageContent[]>([]);
 	const { composingRef, onCompositionStart, onCompositionEnd } = useCompositionGuard();
+	const roomId = useMemo(() => {
+		if (typeof window === "undefined") return null;
+		const link = window.location.hash.slice(1);
+		if (!link) return null;
+		const parsed = parseCollabLink(link);
+		return "error" in parsed ? null : parsed.roomId;
+	}, []);
+	const promptHistory = useMemo(
+		() => mergePromptHistory(transcriptPrompts(entries), submittedHistory),
+		[entries, submittedHistory],
+	);
+	const historyCursor = useRef<PromptHistoryCursor>({ index: -1, draft: "" });
+	const touchStart = useRef<{ x: number; y: number } | null>(null);
 	const startedRef = useRef(onSideRequestStarted);
 	startedRef.current = onSideRequestStarted;
-	// Refreshed on every render once the images are known; the embed API reads it on demand.
+	// Refreshed below once the attachments are known; the embed API reads it on demand.
 	const sendSideRequestRef = useRef<(text: string) => Promise<{ agentId: string }>>(undefined!);
 
 	const sideSource = useMemo(
 		() =>
 			createGuestSideRequestSource(client, {
 				read: () => textRef.current,
-				clear: () => setText(""),
+				clear: () => {
+					setText("");
+					historyCursor.current = { index: -1, draft: "" };
+					if (roomId) void clearPromptDraft(roomId).catch(() => {});
+				},
 				send: text => sendSideRequestRef.current(text),
 				onStarted: agentId => startedRef.current?.(agentId),
 			}),
-		[client, setText],
+		[client, roomId, setText],
 	);
 	useCollabGuestEmbed(sideSource);
 
@@ -273,13 +316,17 @@ export const Composer = memo(function Composer({
 	const busy = working;
 	const queued = queuedMessageCount;
 	const trimmed = text.trim();
+	const hasText = trimmed.length > 0;
 	const hasImages = attachments.length > 0 || rewindImages.length > 0;
 	sendSideRequestRef.current = async (message: string) => {
-		if (preparing || checking > 0) throw new Error("Wait for the composer to finish preparing images");
+		if (sendingPrompt.current || preparing || checking > 0 || savingHistory) {
+			throw new Error("Wait for the composer to finish preparing images");
+		}
 		const sent = attachments;
 		const restored = rewindImages;
 		let images: ImageContent[] | undefined;
 		if (sent.length > 0 || restored.length > 0) {
+			sendingPrompt.current = true;
 			setPreparing(true);
 			try {
 				const decision = await decidePromptSend(
@@ -291,6 +338,7 @@ export const Composer = memo(function Composer({
 				if (!decision.ok) throw new Error(decision.notice);
 				images = decision.images;
 			} finally {
+				sendingPrompt.current = false;
 				if (mounted.current) setPreparing(false);
 			}
 		}
@@ -313,13 +361,36 @@ export const Composer = memo(function Composer({
 		!preparing &&
 		checking === 0 &&
 		hasPromptContent(text, attachments.length + rewindImages.length) &&
-		!(matched && commandRunning);
+		!(matched && commandRunning) &&
+		!savingHistory;
 	const suggestions = useMemo(
 		() => (!hasImages && commands && text.startsWith("/") ? commandSuggestions(commands, text) : []),
-		[commands, hasImages, text],
+		[hasImages, commands, text],
 	);
 	const listOpen = canPrompt && suggestions.length > 0 && dismissedAt !== text;
 	const active = Math.min(highlight ?? 0, suggestions.length - 1);
+
+	useEffect(() => {
+		let loading = true;
+		setSubmittedHistory([]);
+		setHistoryError(null);
+		if (!roomId) return;
+		void loadPromptHistory(roomId)
+			.then(items => {
+				if (loading) setSubmittedHistory(current => mergeStoredHistory(current, items));
+			})
+			.catch(() => {
+				if (loading) setHistoryError("Previously saved prompt history could not be loaded.");
+			});
+		void loadPromptDraft(roomId)
+			.then(draft => {
+				if (loading && !draftTouched.current && draft !== null) setText(draft);
+			})
+			.catch(() => {});
+		return () => {
+			loading = false;
+		};
+	}, [roomId]);
 
 	useLayoutEffect(() => {
 		autosize(taRef.current);
@@ -330,10 +401,31 @@ export const Composer = memo(function Composer({
 		setDismissedAt(null);
 	};
 
+	const changeText = (value: string): void => {
+		updateText(value);
+		setHistoryError(null);
+		draftTouched.current = true;
+		if (historyCursor.current.index === -1) historyCursor.current = { ...historyCursor.current, draft: value };
+		if (roomId) void savePromptDraft(roomId, value).catch(() => {});
+	};
+
+	const onTextChange = (value: string): void => {
+		if (sendingPrompt.current) return;
+		changeText(value);
+	};
+
 	const applySuggestion = (suggestion: CommandSuggestion): void => {
-		updateText(suggestion.replacement);
+		changeText(suggestion.replacement);
 		taRef.current?.focus();
 	};
+
+	useEffect(() => {
+		if (rewindDraft === undefined || restoredDraftId.current === rewindDraft.id) return;
+		restoredDraftId.current = rewindDraft.id;
+		changeText(rewindDraft.text ?? "");
+		setRewindImages(rewindDraft.images ?? []);
+		taRef.current?.focus();
+	}, [rewindDraft]);
 
 	useEffect(() => {
 		const urls = liveUrls.current;
@@ -384,41 +476,107 @@ export const Composer = memo(function Composer({
 	}, []);
 
 	const send = useCallback(async (): Promise<void> => {
-		if (!canSend) return;
-		if (matched) {
-			client.sendCommand(trimmed);
-			setText("");
+		if (!canSend || sendingPrompt.current) return;
+		if (!roomId) {
+			setHistoryError("This session link is unavailable, so the prompt was not sent.");
 			return;
 		}
+		sendingPrompt.current = true;
+		setSavingHistory(true);
+		setHistoryError(null);
 		const sent = attachments;
 		const restored = rewindImages;
-		let images: ImageContent[] | undefined;
-		if (sent.length > 0 || restored.length > 0) {
-			setPreparing(true);
-			const decision = await decidePromptSend(
-				trimmed,
-				sent.map(a => a.file),
-				prepareWithRestored(restored),
-				() => client.getSnapshot(),
-			);
-			if (!mounted.current) return;
-			setPreparing(false);
-			if (!decision.ok) {
-				setAttachNotice(decision.notice);
+		try {
+			let images: ImageContent[] | undefined;
+			if (!matched && (sent.length > 0 || restored.length > 0)) {
+				setPreparing(true);
+				const decision = await decidePromptSend(
+					trimmed,
+					sent.map(a => a.file),
+					prepareWithRestored(restored),
+					() => client.getSnapshot(),
+				);
+				if (!mounted.current) return;
+				setPreparing(false);
+				if (!decision.ok) {
+					setAttachNotice(decision.notice);
+					return;
+				}
+				images = decision.images;
+			}
+			if (hasText) {
+				const item: PromptHistoryItem = { id: crypto.randomUUID(), text: trimmed, createdAt: Date.now() };
+				try {
+					await savePromptHistory(roomId, item);
+				} catch {
+					if (mounted.current) {
+						setHistoryError(
+							"The prompt was not sent because it could not be saved in browser history. The text is still in the composer.",
+						);
+					}
+					return;
+				}
+				if (mounted.current) setSubmittedHistory(current => [...current, item]);
+			}
+			try {
+				if (matched) client.sendCommand(trimmed);
+				else client.sendPrompt(trimmed, images);
+			} catch {
+				if (mounted.current) setHistoryError("The prompt could not be sent. The text is still in the composer.");
 				return;
 			}
-			images = decision.images;
+			await clearPromptDraft(roomId).catch(() => {});
+			if (mounted.current) {
+				setText("");
+				historyCursor.current = { index: -1, draft: "" };
+				for (const attachment of sent) {
+					URL.revokeObjectURL(attachment.url);
+					liveUrls.current.delete(attachment.url);
+				}
+				setAttachments([]);
+				setRewindImages([]);
+				setAttachNotice(null);
+			}
+		} finally {
+			sendingPrompt.current = false;
+			if (mounted.current) {
+				setPreparing(false);
+				setSavingHistory(false);
+			}
 		}
-		client.sendPrompt(trimmed, images);
-		setText("");
-		setRewindImages([]);
-		for (const attachment of sent) {
-			URL.revokeObjectURL(attachment.url);
-			liveUrls.current.delete(attachment.url);
-		}
-		setAttachments([]);
-		setAttachNotice(null);
-	}, [attachments, canSend, client, matched, rewindImages, setText, trimmed]);
+	}, [attachments, canSend, client, hasText, matched, rewindImages, roomId, trimmed]);
+
+	const navigateHistory = (direction: "up" | "down"): boolean => {
+		const next = navigatePromptHistory(historyCursor.current, direction, promptHistory, text);
+		if (next === null) return false;
+		historyCursor.current = next.cursor;
+		draftTouched.current = true;
+		updateText(next.text);
+		if (roomId) void savePromptDraft(roomId, next.text).catch(() => {});
+		return true;
+	};
+
+	const onTouchStart = (event: TouchEvent<HTMLTextAreaElement>): void => {
+		const touch = event.touches[0];
+		touchStart.current = touch ? { x: touch.clientX, y: touch.clientY } : null;
+	};
+
+	const onTouchMove = (event: TouchEvent<HTMLTextAreaElement>): void => {
+		const start = touchStart.current;
+		const touch = event.touches[0];
+		if (!start || !touch) return;
+		const direction = promptHistorySwipeDirection(start.x, start.y, touch.clientX, touch.clientY);
+		if (direction && navigateHistory(direction)) touchStart.current = null;
+	};
+
+	const onTouchEnd = (event: TouchEvent<HTMLTextAreaElement>): void => {
+		const start = touchStart.current;
+		touchStart.current = null;
+		const touch = event.changedTouches[0];
+		if (!start || !touch) return;
+		const direction = promptHistorySwipeDirection(start.x, start.y, touch.clientX, touch.clientY);
+		if (direction) navigateHistory(direction);
+	};
 
 	const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>): void => {
 		const composing = e.nativeEvent.isComposing || composingRef.current;
@@ -454,6 +612,36 @@ export const Composer = memo(function Composer({
 					break;
 				}
 			}
+		}
+		if (
+			e.key === "ArrowUp" &&
+			!composing &&
+			!e.shiftKey &&
+			!e.altKey &&
+			!e.ctrlKey &&
+			!e.metaKey &&
+			(historyCursor.current.index !== -1 ||
+				!e.currentTarget.value.includes("\n") ||
+				e.currentTarget.selectionStart === 0) &&
+			navigateHistory("up")
+		) {
+			e.preventDefault();
+			return;
+		}
+		if (
+			e.key === "ArrowDown" &&
+			!composing &&
+			!e.shiftKey &&
+			!e.altKey &&
+			!e.ctrlKey &&
+			!e.metaKey &&
+			(historyCursor.current.index !== -1 ||
+				!e.currentTarget.value.includes("\n") ||
+				e.currentTarget.selectionEnd === e.currentTarget.value.length) &&
+			navigateHistory("down")
+		) {
+			e.preventDefault();
+			return;
 		}
 		if (shouldSubmitOnEnter(e, composingRef.current)) {
 			e.preventDefault();
@@ -601,9 +789,15 @@ export const Composer = memo(function Composer({
 						ref={taRef}
 						className="sh-composer-input"
 						value={text}
-						onChange={e => updateText(e.target.value)}
+						onChange={e => onTextChange(e.target.value)}
 						onKeyDown={onKeyDown}
 						onPaste={onPaste}
+						onTouchStart={onTouchStart}
+						onTouchMove={onTouchMove}
+						onTouchEnd={onTouchEnd}
+						onTouchCancel={() => {
+							touchStart.current = null;
+						}}
 						onCompositionStart={onCompositionStart}
 						onCompositionEnd={onCompositionEnd}
 						placeholder={
@@ -618,7 +812,7 @@ export const Composer = memo(function Composer({
 									: "Waiting for the session…"
 						}
 						disabled={!canPrompt}
-						readOnly={preparing}
+						readOnly={preparing || savingHistory}
 						rows={1}
 						spellCheck={false}
 						aria-autocomplete={commands && !hasImages ? "list" : undefined}
@@ -679,6 +873,11 @@ export const Composer = memo(function Composer({
 					</div>
 				</div>
 			</div>
+			{historyError && (
+				<div className="sh-history-error" role="alert">
+					{historyError}
+				</div>
+			)}
 		</div>
 	);
 });
