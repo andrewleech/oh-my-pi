@@ -14,6 +14,8 @@
 - Writable guests can fork from prompt or reply menus while the host is busy; rewind remains disabled until the turn ends
 - The rewind and fork menu opens on assistant replies as well as prompts; it keeps the browser's own menu on links, code and selected text, and a touch long press no longer interrupts text selection
 - Added a "Copy reference" item to the message context menu. It copies a reference the session's agent can read with `history://current/entry/<id>`, and is available to view-only guests and while the host is busy. An optional `label` page URL parameter names the session in the reference
+- Added image attachments to the browser guest prompt: paste, drop or pick images, which are downscaled and re-encoded to fit the relay frame before sending; a prompt can be sent with images alone.
+- Writable guests can use slash command autocomplete and see command results from the host.
 
 ### Fixed
 
@@ -26,6 +28,7 @@
 - Render whole-form Ask requests for browser guests ([#20344](https://github.com/can1357/oh-my-pi/pull/20344) by [@andrewleech](https://github.com/andrewleech)).
 - A rewind or fork that the host's rejoin interrupts now reports that its result is unknown and asks the user to check the session before retrying
 - Web guests with write access can choose "Snapcompact from here" on a prompt in the transcript when the host supports it
+- The guest prompt size check now counts images restored by a rewind together with newly attached images, and a prompt that only restores images is checked before it is sent
 
 ## [19.5.1] - 2026-12-11
 
