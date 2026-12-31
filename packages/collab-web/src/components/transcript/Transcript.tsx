@@ -376,11 +376,26 @@ const EntryRow = memo(function EntryRow({
 const WINDOW = 100;
 /** Distance from the top (px) at which scrolling up mounts the previous window. */
 const EARLIER_TRIGGER_PX = 200;
+export function clampPromptMenuPosition(
+	x: number,
+	y: number,
+	width: number,
+	height: number,
+	viewport: { left: number; top: number; width: number; height: number },
+): { x: number; y: number } {
+	const margin = 8;
+	return {
+		x: Math.max(viewport.left + margin, Math.min(x, viewport.left + viewport.width - width - margin)),
+		y: Math.max(viewport.top + margin, Math.min(y, viewport.top + viewport.height - height - margin)),
+	};
+}
+
 
 export function Transcript(props: TranscriptProps): ReactNode {
 	const { entries, stream, streamDone, activeTools, working, compact, host, phase } = props;
 	const [promptMenu, setPromptMenu] = useState<(PromptMenuTarget & { x: number; y: number }) | null>(null);
 	const touchTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+	const promptMenuRef = useRef<HTMLDivElement | null>(null);
 	const touchOrigin = useRef<{ x: number; y: number } | null>(null);
 	const lastPointerType = useRef("");
 	const { rewind: rewindEnabled, fork: forkEnabled } = transcriptActionAvailability(props);
@@ -457,6 +472,38 @@ export function Transcript(props: TranscriptProps): ReactNode {
 	useEffect(() => {
 		if (promptMenu !== null) rootRef.current?.querySelector<HTMLButtonElement>(".tr-prompt-menu button")?.focus();
 	}, [promptMenu]);
+	useLayoutEffect(() => {
+		if (promptMenu === null) return;
+		const placeMenu = (): void => {
+			const menu = promptMenuRef.current;
+			if (menu === null) return;
+			const visual = window.visualViewport;
+			const viewport = visual
+				? { left: visual.offsetLeft, top: visual.offsetTop, width: visual.width, height: visual.height }
+				: { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
+			const position = clampPromptMenuPosition(
+				promptMenu.x,
+				promptMenu.y,
+				menu.offsetWidth,
+				menu.offsetHeight,
+				viewport,
+			);
+			if (position.x !== promptMenu.x || position.y !== promptMenu.y) {
+				setPromptMenu({ ...promptMenu, ...position });
+			}
+		};
+		placeMenu();
+		const visual = window.visualViewport;
+		visual?.addEventListener("resize", placeMenu);
+		visual?.addEventListener("scroll", placeMenu);
+		window.addEventListener("resize", placeMenu);
+		return () => {
+			visual?.removeEventListener("resize", placeMenu);
+			visual?.removeEventListener("scroll", placeMenu);
+			window.removeEventListener("resize", placeMenu);
+		};
+	}, [promptMenu]);
+
 
 	useEffect(() => {
 		if (!actionsEnabled) setPromptMenu(null);
@@ -613,6 +660,7 @@ export function Transcript(props: TranscriptProps): ReactNode {
 			)}
 			{promptMenu !== null && menuActions !== null && (
 				<div
+					ref={promptMenuRef}
 					className="tr-prompt-menu"
 					role="menu"
 					aria-label="Message actions"

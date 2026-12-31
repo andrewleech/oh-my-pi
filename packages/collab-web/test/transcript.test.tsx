@@ -5,6 +5,7 @@ import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE } from "../../coding-agent/src/sess
 import { SHAKE_DELTA_TYPE } from "../../coding-agent/src/session/compaction/types";
 import "./transcript-dom-shim";
 import {
+	clampPromptMenuPosition,
 	followTranscriptTail,
 	Transcript,
 	transcriptActionAvailability,
@@ -12,6 +13,17 @@ import {
 } from "../src/components/transcript/Transcript";
 import type { ActiveTool } from "../src/lib/client";
 import { assistant, message, TIMESTAMP, userEntry } from "./helpers/Ucollabweb1";
+it("clamps prompt menus to the visible viewport", () => {
+	expect(clampPromptMenuPosition(390, 120, 180, 80, { left: 0, top: 0, width: 400, height: 800 })).toEqual({
+		x: 212,
+		y: 120,
+	});
+	expect(clampPromptMenuPosition(40, 760, 180, 80, { left: 0, top: 20, width: 400, height: 600 })).toEqual({
+		x: 40,
+		y: 532,
+	});
+});
+
 
 function render(props: Partial<React.ComponentProps<typeof Transcript>> = {}): string {
 	return renderToStaticMarkup(
