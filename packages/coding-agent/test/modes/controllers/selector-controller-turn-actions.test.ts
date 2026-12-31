@@ -78,7 +78,7 @@ function harness(draft = "") {
 		},
 		showError: vi.fn(),
 	} as unknown as InteractiveModeContext;
-	return { controller: new SelectorController(ctx), navigateTree, editor, statuses };
+	return { controller: new SelectorController(ctx), ctx, navigateTree, editor, statuses };
 }
 
 describe("SelectorController turn actions", () => {
@@ -90,6 +90,30 @@ describe("SelectorController turn actions", () => {
 		expect(h.navigateTree).toHaveBeenCalledWith("u2", REWIND);
 		expect(h.editor.submitted).toEqual(["second prompt"]);
 		expect(h.statuses).toEqual([]);
+	});
+
+	it("requests a guest retry from the host", async () => {
+		const h = harness();
+		const rewind = vi.fn();
+		Object.assign(h.ctx, { collabGuest: { canRewind: true, rewind } });
+
+		await h.controller.runTurnAction("retry", { role: "assistant", at: 21 });
+
+		expect(rewind).toHaveBeenCalledWith("u2", true);
+		expect(h.navigateTree).not.toHaveBeenCalled();
+		expect(h.editor.submitted).toEqual([]);
+	});
+
+	it("does not fork the local replica in a shared session", async () => {
+		const h = harness();
+		const fork = vi.fn();
+		Object.assign(h.ctx, { collabGuest: { canRewind: true } });
+		Object.assign(h.ctx.session, { fork });
+
+		await h.controller.runTurnAction("fork", { role: "assistant", at: 21 });
+
+		expect(fork).not.toHaveBeenCalled();
+		expect(h.statuses).toEqual(["Fork is not available in a shared session"]);
 	});
 
 	it("keeps an unsent draft: retry refuses instead of sending over it", async () => {
