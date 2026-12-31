@@ -548,6 +548,33 @@ describe("collab guest branch and rewind frames", () => {
 		expect(room.guest.state?.isStreaming).toBe(false);
 	});
 
+	it("redraws the transcript for a selected-range Snapcompact entry only", async () => {
+		const harness = await branchRoom();
+		const { room, sessionManager } = harness;
+		const promptId = sessionManager.appendMessage(userMessage("selected prompt"));
+		const compaction = (id: string, parentId: string, details: unknown) =>
+			({
+				type: "compaction",
+				id,
+				parentId,
+				timestamp: new Date().toISOString(),
+				summary: "archive",
+				firstKeptEntryId: promptId,
+				tokensBefore: 10,
+				details,
+			}) as Extract<CollabFrame, { t: "entry" }>["entry"];
+		const renderBefore = harness.renderInitialMessages.mock.calls.length;
+
+		room.send({ t: "entry", entry: compaction("plain-compaction", promptId, undefined) });
+		await room.barrier();
+		expect(harness.renderInitialMessages).toHaveBeenCalledTimes(renderBefore);
+
+		room.send({ t: "entry", entry: compaction("range-compaction", "plain-compaction", { selectedRange: true }) });
+		await room.barrier();
+		expect(harness.renderInitialMessages).toHaveBeenCalledTimes(renderBefore + 1);
+		expect(harness.errors()).toEqual([]);
+	});
+
 	it("surfaces rewind errors without changing the draft", async () => {
 		const harness = await branchRoom();
 		const { room } = harness;
