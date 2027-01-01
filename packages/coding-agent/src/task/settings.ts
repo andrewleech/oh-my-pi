@@ -560,6 +560,16 @@ export const cfgTaskMaxRecursionDepth = register({
 	},
 });
 
+/**
+ * `task.maxRecursionDepth` for a side request child. The child sits one generation below its parent
+ * but must hold the parent's tool set, so it gets one more level: it spawns exactly when the parent
+ * does, and its own subagents stay capped below it as the parent's are. Negative stays unlimited.
+ */
+export function sideRequestMaxRecursionDepth(settings: Settings): number {
+	const configured = cfgTaskMaxRecursionDepth.get(settings);
+	return configured < 0 ? configured : configured + 1;
+}
+
 export const cfgTaskMaxRuntimeMs = register({
 	id: "task.maxRuntimeMs",
 	type: "number",

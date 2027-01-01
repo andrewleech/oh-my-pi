@@ -23,12 +23,19 @@ import type { PreparedExtension } from "../extensibility/extensions/types";
 import { cfgDisabledExtensions, cfgSkills } from "../extensibility/settings";
 import { loadSkills, type Skill } from "../extensibility/skills";
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry, agentTranscriptStorage, MAIN_AGENT_ID } from "../registry/agent-registry";
+import {
+	type AgentRef,
+	AgentRegistry,
+	agentTranscriptStorage,
+	MAIN_AGENT_ID,
+	subagentTaskDepth,
+} from "../registry/agent-registry";
 import { createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { ArtifactManagerApi } from "../session/artifacts";
 import type { CostGateApi } from "../session/cost-gate";
+import { isApprovalMode } from "../tools/approval";
 import { installRetryFallbackRole } from "../session/retry-fallback-chains";
 import type { AuthStorage } from "../session/auth-storage";
 import { revivePersistedPlaced } from "../thread/executor-routing";
@@ -61,7 +68,12 @@ import {
 	PerCallModelUnavailableError,
 	type PerCallModelGrants,
 } from "./model-approval";
-import { cfgTaskAgentAccountPools, cfgTaskCapEffortAtParent, taskEffortCeiling } from "./settings";
+import {
+	cfgTaskAgentAccountPools,
+	cfgTaskCapEffortAtParent,
+	sideRequestMaxRecursionDepth,
+	taskEffortCeiling,
+} from "./settings";
 import type { AgentDefinition } from "./types";
 
 /**
@@ -210,14 +222,7 @@ export function createPersistedSubagentReviverFactory(
 		// taskDepth drives real capability gating (task-spawn allowance, memory
 		// startup, …); derive it from the persisted parent chain rather than
 		// assuming a fixed level.
-		let taskDepth = 1;
-		let parentId = ref.parentId;
-		const seen = new Set<string>();
-		while (parentId && parentId !== MAIN_AGENT_ID && !seen.has(parentId)) {
-			seen.add(parentId);
-			taskDepth++;
-			parentId = registry.get(parentId)?.parentId;
-		}
+		const taskDepth = subagentTaskDepth(registry, ref.parentId);
 		return async (expectedRef, wait) => {
 			// Live root state is read per revive, so a later `/new` or cwd move is followed.
 			const root = ctx.session;
@@ -407,6 +412,12 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		...subagentLspWritethroughSettings(spec.settings),
 		...(init.readSummarize === false ? { "read.summarize.enabled": false } : undefined),
 		...(init.memory === false ? MEMORY_OFF_SETTINGS : undefined),
+		// A recorded mode is the one the agent started under; never fall back to the headless yolo default.
+		...(isApprovalMode(init.approvalMode) ? { "tools.approvalMode": init.approvalMode } : undefined),
+		// A side request child keeps the tool set of its parent, as when it started.
+		...(init.reportToOwner === false
+			? { "task.maxRecursionDepth": sideRequestMaxRecursionDepth(spec.settings) }
+			: undefined),
 		...(init.advisor
 			? {
 					"advisor.enabled": true,
@@ -454,7 +465,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	const restrictToolNames = init.restrictToolNames === true;
 	// A subagent limited to no MCP server revives without one, as it spawned.
 	const mcpServers = init.mcpServers;
-	const mcpManager = restrictToolNames || mcpServers?.length === 0 ? undefined : MCPManager.instance();
+	const mcpManager = restrictToolNames || mcpServers?.length === 0 || init.sideRequestMcp === false ? undefined : MCPManager.instance();
 	// Subscribe before minting proxies so a manager change during startup is replayed on bind.
 	// The revived session reopens its own view from the grants its record kept. A record restored from
 	// its transcript has none, so that view opens from the owner's, as in a new process.
@@ -508,6 +519,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			backgroundLifecycle: spec.backgroundLifecycle,
 			timedPromotion: spec.timedPromotion,
 			parentAgentId: ref.parentId,
+			reportToOwner: init.reportToOwner,
 			rootSessionId: spec.rootSessionId,
 			oauthAccountPools,
 			...(thinkingLevelCeiling !== undefined ? { thinkingLevelCeiling } : {}),
@@ -554,7 +566,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 					}
 				: {
 						// Own discovery would connect every configured server; a scoped subagent only reuses the process manager.
-						enableMCP: !mcpManager && mcpServers === undefined,
+						enableMCP: init.sideRequestMcp === false ? false : !mcpManager && mcpServers === undefined,
 						mcpManager,
 						mcpServers,
 						mcpTools: mcpProxyTools.length > 0 ? mcpProxyTools : undefined,
@@ -627,6 +639,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		eventBus: spec.eventBus,
 		subagentEventBus: spec.subagentEventBus,
 		sessionFile,
+		reportToOwner: init.reportToOwner,
 		outputSchema: init.outputSchema,
 		outputSchemaMode: init.outputSchemaMode,
 		// Anchor artifacts to the revived ref's own dir (its parent's children

@@ -91,6 +91,8 @@ export interface AgentRef {
 	parentId?: string;
 	/** Identity of the live spawner, independent of its registry name. */
 	parentSessionKey?: string;
+	/** `false` when the parent's run never waits on this agent; its running state is no wake source for the parent. */
+	reportToOwner?: boolean;
 	status: AgentStatus;
 	/** Null exactly when parked/aborted. */
 	session: AgentSessionHandle | null;
@@ -132,6 +134,21 @@ function setTranscriptStorage(ref: AgentRef, storage: SessionStorage | undefined
 	}
 }
 
+/**
+ * Task depth of a subagent whose registry parent is `parentId`: 1 under the main agent, one more per
+ * subagent ancestor. A live start and a cold revival of the same agent must agree on it.
+ */
+export function subagentTaskDepth(registry: AgentRegistryApi, parentId: string | undefined): number {
+	let depth = 1;
+	const seen = new Set<string>();
+	while (parentId && parentId !== MAIN_AGENT_ID && !seen.has(parentId)) {
+		seen.add(parentId);
+		depth++;
+		parentId = registry.get(parentId)?.parentId;
+	}
+	return depth;
+}
+
 export type AgentRefExpectation = AgentRef | AgentSessionHandle;
 
 const kMintedRef = Symbol("agent-registry.ref");
@@ -167,6 +184,7 @@ export interface RegisterInput {
 	parentId?: string;
 	/** Live identity of the session that spawned this agent. */
 	parentSessionKey?: string;
+	reportToOwner?: boolean;
 	session: AgentSessionHandle | null;
 	sessionFile?: string | null;
 	/** Backend of a restored transcript without an attached session. */
@@ -293,6 +311,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			kind: input.kind,
 			parentId: input.parentId,
 			parentSessionKey: input.parentSessionKey,
+			reportToOwner: input.reportToOwner,
 			status: input.status ?? "running",
 			session: input.session,
 			sessionFile: input.sessionFile ?? null,
@@ -322,7 +341,9 @@ export class AgentRegistry implements AgentRegistryApi {
 	registerIfAvailable(input: RegisterInput, expected: AgentRef | null): AgentRef | undefined {
 		const current = this.#refs.get(input.id);
 		if (expected === null) return current ? undefined : this.register(input);
-		return current === expected && current.status === "parked" && !current.session ? current : undefined;
+		if (current !== expected || current.status !== "parked" || current.session) return undefined;
+		current.reportToOwner = input.reportToOwner;
+		return current;
 	}
 
 	reserveLaunch(id: string, token?: string): string | undefined {
@@ -356,6 +377,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			kind: current.kind,
 			parentId: current.parentId,
 			parentSessionKey: current.parentSessionKey,
+			reportToOwner: current.reportToOwner,
 			session: null,
 			sessionFile: current.sessionFile,
 			sessionStorage: agentTranscriptStorage(current),
