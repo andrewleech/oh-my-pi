@@ -1619,6 +1619,7 @@ function mapOptionsForApi<TApi extends Api>(
 		anthropicCacheKeepalive: options?.anthropicCacheKeepalive,
 		streamFunctionCallArguments: options?.streamFunctionCallArguments,
 		userProfileId: options?.userProfileId,
+		attributionProject: options?.attributionProject,
 		prewarm: options?.prewarm,
 		...simpleProviderOptions,
 	};

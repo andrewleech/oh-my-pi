@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `attributionProject` stream option: a first-party Anthropic OAuth request names the claude.ai Project in the Claude Code billing header (`cc_project`, `cc_project_src`). `configureAttributionProject` sets a process-wide default for requests without one, and `encodeAttributionProject` turns a Project UUID into its `claude_proj_01…` wire ID.
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed
