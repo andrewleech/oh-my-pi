@@ -9,12 +9,12 @@
  * units. The helper never throws, always returns something under
  * {@link MAX_REPLICATED_PAYLOAD_BYTES}, and keeps the entry's id/parentId.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import type { CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
+import type { CollabElided, CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import { rewriteEnvelopePeer, unpackEnvelope } from "@oh-my-pi/pi-coding-agent/collab/protocol";
+import { placeholdImagesForReplication } from "@oh-my-pi/pi-coding-agent/collab/replication-images";
 import {
-	COLLAB_ENTRY_OMITTED_CUSTOM_TYPE,
 	copyForReplication,
 	MAX_REPLICATED_PAYLOAD_BYTES,
 	type ReplicatedEntry,
@@ -25,8 +25,11 @@ import {
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { COLLAB_ENTRY_OMITTED_CUSTOM_TYPE } from "@oh-my-pi/pi-wire";
 import { hostContext, joinRawGuest, runDeferred, sessionHeader, startHost } from "../helpers/tcodingagen21";
+import { expectFetchable, valueAtPath } from "./helpers/collab-elided";
 import { installTestCollabHome, uninstallTestCollabHome } from "./helpers/in-memory-relay";
+import { buildTailFixture, type TailFixture } from "./helpers/tail-fixture";
 
 /** Tighter than Bun's 16 MB default, like real proxies, so oversized frames hit the relay's close path. */
 const RELAY_MAX_PAYLOAD = 8 * 1024 * 1024;
@@ -139,9 +142,11 @@ async function snapshotTrain(source: SessionManager | readonly SessionEntry[]) {
 			: {
 					getSessionId: () => "sess-big",
 					getCwd: () => "/tmp",
+					getLeafId: () => source.at(-1)?.id ?? null,
 					getEntry: (id: string) => source.find(entry => entry.id === id),
 					snapshotForReplication: () => ({ header: sessionHeader("sess-big"), entries: source }),
 					onEntryAppended: undefined,
+					onLeafChanged: undefined,
 				};
 	const host = await startHost(
 		hostContext({ sessionManager, showStatus: (msg: string) => statusMessages.push(msg) }),
@@ -214,7 +219,7 @@ describe("collab snapshot trains over a real relay", () => {
 		expect(replicaBranch(entries)).toEqual(["small-1", "deep-1"]);
 	});
 
-	it("strips images from the guest's snapshot without touching the host's live entry", async () => {
+	it("replaces images in the guest's snapshot without touching the host's live entry", async () => {
 		// 25 MB of filler pushes the snapshot past the host's 24 MB welcome threshold.
 		const manager = SessionManager.inMemory();
 		manager.ingestReplicatedEntry(userMessage("filler-1", null, "x".repeat(25 * MiB)));
@@ -227,12 +232,28 @@ describe("collab snapshot trains over a real relay", () => {
 			timestamp: "2026-09-13T00:00:01Z",
 			message: { role: "user", content, timestamp: 0 },
 		});
+		const liveEntry = manager.getEntry("image-1");
+		const original = structuredClone(liveEntry);
 
 		const { entries, entry } = await snapshotTrain(manager);
 		expect(entries.map(e => e.id)).toEqual(["filler-1", "image-1"]);
-		expect(entry("image-1")).toMatchObject({ message: { content: [{ type: "text", text: "look" }] } });
-		// The host reads live entries without a copy: an in-place strip would edit its own transcript.
-		expect(manager.getEntry("image-1")).toMatchObject({ message: { content } });
+		const shipped = entry("image-1") as ReplicatedEntry;
+		expect(shipped).toMatchObject({
+			message: {
+				content: [
+					{ type: "text", text: "look" },
+					{ type: "text", text: expect.stringMatching(/^\[image image\/png, .+ not sent\]$/) },
+				],
+			},
+		});
+		const [record, ...rest] = shipped.collabElided ?? [];
+		if (!record) throw new Error("expected an image record");
+		expect(rest).toEqual([]);
+		expect(record).toMatchObject({ kind: "image", path: ["message", "content", 1], mimeType: "image/png" });
+		expect(record.removed).toBeUndefined();
+		expect(expectFetchable(original, record)).toEqual(image);
+		// Snapshot preparation must not mutate the host's live entry.
+		expect(manager.getEntry("image-1")).toEqual(original);
 	});
 });
 
@@ -241,6 +262,15 @@ describe("serializeReplicatedEntry (#11433)", () => {
 		const serialized = JSON.stringify(bound(userMessage("m1", null, "hi")));
 		expect(serialized).toBe(JSON.stringify(userMessage("m1", null, "hi")));
 		expect(serialized).not.toContain(COLLAB_ENTRY_OMITTED_CUSTOM_TYPE);
+	});
+
+	it("clamps a single giant string under the ceiling with an elision marker", () => {
+		const entry = userMessage("m1", null, "x".repeat(5 * MiB));
+		const shrunk = bound(entry);
+		expect(shrunk).not.toBe(entry);
+		expectBounded(shrunk);
+		if (shrunk.type !== "message" || shrunk.message.role !== "user") throw new Error("expected user message");
+		expect(shrunk.message.content).toContain("chars elided for collab session");
 	});
 
 	it("clips a payload of many short strings by eliding array items", () => {
@@ -301,6 +331,14 @@ describe("serializeReplicatedEntry (#11433)", () => {
 			message: { blob: { id: "m5", self: expect.stringContaining("cyclic reference elided for collab session") } },
 		});
 	});
+
+	it("keeps the guest's branch connected across an omitted entry", () => {
+		const manager = SessionManager.inMemory();
+		manager.ingestReplicatedEntry(userMessage("prior", null, "before"));
+		manager.ingestReplicatedEntry(bound(blobEntry("omitted", "prior", giantKeyBlob())));
+		manager.ingestReplicatedEntry(userMessage("successor", "omitted", "after"));
+		expect(manager.getBranch().map(entry => entry.id)).toEqual(["prior", "omitted", "successor"]);
+	});
 });
 
 describe("serializeReplicatedEvent (#11433)", () => {
@@ -352,5 +390,242 @@ describe("copyForReplication JSON contract (PR #11999 review)", () => {
 		const copy = copyForReplication({ details: { at: new Date("2026-09-13T12:00:00.000Z"), label: "x" } });
 		expect(JSON.stringify(copy)).toBe('{"details":{"at":"2026-09-13T12:00:00.000Z","label":"x"}}');
 		expect(replicationByteLength(copy)).not.toBe(null);
+	});
+});
+
+/** A tool-result entry over `content` (and optional `details`), as the host holds it. */
+function toolResultEntry(id: string, content: unknown[], details?: unknown): ReplicatedEntry {
+	return {
+		type: "message",
+		id,
+		parentId: null,
+		timestamp: "2026-09-24T00:00:00Z",
+		message: {
+			role: "toolResult",
+			toolCallId: "call-1",
+			toolName: "read",
+			content,
+			details,
+			isError: false,
+			timestamp: 0,
+		},
+	} as unknown as ReplicatedEntry;
+}
+
+/** An image block whose base64 payload is `bytes` long; `seed` keeps blocks distinct. */
+function imageBlock(bytes: number, seed = 0): ImageContent {
+	return { type: "image", data: String.fromCharCode(65 + (seed % 26)).repeat(bytes), mimeType: "image/png" };
+}
+
+describe("collabElided: every trimmed value stays fetchable (#9469)", () => {
+	let fixture: TailFixture;
+	beforeAll(() => {
+		fixture = buildTailFixture();
+	});
+
+	it("lists every clipped fixture string at its path in the original entry", () => {
+		const entry = fixture.sessionManager.getEntry(fixture.ids.clippedString) as ReplicatedEntry;
+		const before = JSON.stringify(entry);
+		const shrunk = serializeReplicatedEntry(entry).value;
+		expectBounded(shrunk);
+		const records = shrunk.collabElided ?? [];
+		expect(records.map(r => [r.kind, r.path])).toEqual(
+			[0, 1, 2].map(i => ["string", ["message", "content", i, "text"]]),
+		);
+		for (const record of records) {
+			expect(expectFetchable(entry, record)).toHaveLength(450 * 1024);
+			expect(valueAtPath(shrunk, record.path)).toContain("chars elided for collab session");
+		}
+		// The live path hands over the session's own entry: it must come back untouched.
+		expect(JSON.stringify(entry)).toBe(before);
+	});
+
+	it("sizes a clipped string by the UTF-8 bytes of its JSON", () => {
+		const text = 'é"'.repeat(400_000);
+		const entry = toolResultEntry("utf8", [
+			{ type: "text", text: "ok" },
+			{ type: "text", text },
+		]);
+		const shrunk = serializeReplicatedEntry(entry).value;
+		expectBounded(shrunk);
+		const [record, ...rest] = shrunk.collabElided ?? [];
+		if (!record) throw new Error("expected a string record");
+		expect(rest).toEqual([]);
+		expect(record.path).toEqual(["message", "content", 1, "text"]);
+		// `é` is two bytes and `"` escapes to two: four per pair, plus the JSON quotes.
+		expect(record.bytes).toBe(400_000 * 4 + 2);
+		expect(expectFetchable(entry, record)).toBe(text);
+	});
+
+	it("lists a clipped array by its path, keeping the original's indices", () => {
+		const items = Array.from({ length: 200_000 }, (_, i) => i);
+		const entry = toolResultEntry("array", [
+			{ type: "text", text: "a" },
+			{ type: "text", text: "b" },
+			{ type: "text", text: "c", items },
+		]);
+		const shrunk = serializeReplicatedEntry(entry).value;
+		expectBounded(shrunk);
+		const records = shrunk.collabElided ?? [];
+		expect(records.map(r => [r.kind, r.path])).toEqual([["array", ["message", "content", 2, "items"]]]);
+		const [record] = records;
+		if (!record) throw new Error("expected an array record");
+		expect(expectFetchable(entry, record)).toBe(items);
+		expect(valueAtPath(shrunk, [...record.path, 256])).toContain("items elided for collab session");
+	});
+
+	it("gives the whole-entry placeholder one entry-level record of the original", () => {
+		const entry = fixture.sessionManager.getEntry(fixture.ids.keyHeavy) as ReplicatedEntry;
+		const shrunk = serializeReplicatedEntry(entry).value;
+		expectBounded(shrunk);
+		if (shrunk.type !== "custom_message") throw new Error("expected the typed placeholder");
+		expect(shrunk.customType).toBe(COLLAB_ENTRY_OMITTED_CUSTOM_TYPE);
+		const records = shrunk.collabElided ?? [];
+		expect(records.map(r => [r.kind, r.path])).toEqual([["entry", []]]);
+		const [record] = records;
+		if (!record) throw new Error("expected an entry record");
+		expect(expectFetchable(entry, record)).toBe(entry);
+		expect(shrunk.details).toEqual({ omittedType: "message", bytes: record.bytes });
+	});
+
+	it("returns an entry that already fits by reference, without metadata", () => {
+		const entry = userMessage("fits", null, "hi");
+		const shrunk = serializeReplicatedEntry(entry).value;
+		expect(shrunk).toBe(entry);
+		expect(shrunk.collabElided).toBeUndefined();
+	});
+
+	it("ships an oversized screenshot as an image record, not as clipped base64", () => {
+		const entry = fixture.sessionManager.getEntry(fixture.ids.toolImage) as ReplicatedEntry;
+		const shrunk = serializeReplicatedEntry(entry).value;
+		expectBounded(shrunk);
+		expect(valueAtPath(shrunk, ["message", "content", 1])).toEqual({
+			type: "text",
+			text: expect.stringMatching(/^\[image image\/png, .+ not sent\]$/),
+		});
+		const records = shrunk.collabElided ?? [];
+		expect(records.map(r => [r.kind, r.path, r.mimeType])).toEqual([
+			["image", ["message", "content", 1], "image/png"],
+		]);
+		const [record] = records;
+		if (!record) throw new Error("expected an image record");
+		expect(expectFetchable(entry, record)).toMatchObject({ type: "image", mimeType: "image/png" });
+	});
+
+	it("keeps records the entry already carries ahead of its own, once each", () => {
+		// The host placeholders a whole oversized snapshot's images itself, then
+		// shrinks each entry: those records must survive verbatim and not repeat.
+		const original = toolResultEntry("prior", [imageBlock(2_000), { type: "text", text: "x".repeat(1_500_000) }]);
+		const copy = structuredClone(original);
+		expect(placeholdImagesForReplication(copy)).toBe(1);
+		const imageRecords = structuredClone(copy.collabElided);
+		const shrunk = serializeReplicatedEntry(copy).value;
+		expectBounded(shrunk);
+		const records = shrunk.collabElided ?? [];
+		expect(records.map(r => [r.kind, r.path])).toEqual([
+			["image", ["message", "content", 0]],
+			["string", ["message", "content", 1, "text"]],
+		]);
+		expect(records[0]).toEqual(imageRecords?.[0] as CollabElided);
+		for (const record of records) expectFetchable(original, record);
+	});
+
+	it("hashes a clipped array holding an image placeholder as the original array", () => {
+		// The array record is fetched from the host's original, which still has
+		// the image — hashing the placeholder copy would make it forever stale.
+		const original = toolResultEntry(
+			"mixed",
+			Array.from({ length: 300 }, (_, i) =>
+				i === 3 ? imageBlock(2_000) : { type: "text", text: "t".repeat(5_000) },
+			),
+		);
+		const hostPlaceholdered = structuredClone(original);
+		placeholdImagesForReplication(hostPlaceholdered);
+		for (const input of [original, hostPlaceholdered]) {
+			const shrunk = serializeReplicatedEntry(input).value;
+			expectBounded(shrunk);
+			const records = shrunk.collabElided ?? [];
+			expect(records.map(r => [r.kind, r.path])).toEqual([
+				["image", ["message", "content", 3]],
+				["array", ["message", "content"]],
+			]);
+			for (const record of records) expectFetchable(original, record);
+		}
+	});
+
+	it("addresses the original across an image-only array that lost its image", () => {
+		// `details.images` loses its image outright, shifting later elements down.
+		// Records inside, of, or around that array must still resolve on the
+		// host's original, whoever removed the image.
+		const figures = [{ type: "text", text: "figures" }];
+		const chart = (text: string) => ({ type: "chart", text });
+		const files: Record<string, number> = {};
+		for (let i = 0; i < 20_000; i++) files[`src/generated/module-${i}/index.generated.ts`] = i;
+		const cases: { entry: ReplicatedEntry; expected: [CollabElided["kind"], (string | number)[]][] }[] = [
+			{
+				entry: toolResultEntry("inside", figures, { images: [imageBlock(2_000), chart("c".repeat(1_500_000))] }),
+				expected: [
+					["image", ["message", "details", "images", 0]],
+					["string", ["message", "details", "images", 1, "text"]],
+				],
+			},
+			{
+				entry: toolResultEntry("of", figures, {
+					images: [imageBlock(2_000), ...Array.from({ length: 400 }, (_, i) => chart(`${i}`.padEnd(5_000, "c")))],
+				}),
+				expected: [
+					["image", ["message", "details", "images", 0]],
+					["array", ["message", "details", "images"]],
+				],
+			},
+			{
+				entry: toolResultEntry("around", figures, { images: [imageBlock(2_000)], files }),
+				expected: [["entry", []]],
+			},
+		];
+		for (const { entry: original, expected } of cases) {
+			const hostPlaceholdered = structuredClone(original);
+			expect(placeholdImagesForReplication(hostPlaceholdered)).toBe(1);
+			for (const input of [original, hostPlaceholdered]) {
+				const shrunk = serializeReplicatedEntry(input).value;
+				expectBounded(shrunk);
+				const records = shrunk.collabElided ?? [];
+				expect(records.map(r => [r.kind, r.path])).toEqual(expected);
+				for (const record of records) expectFetchable(original, record);
+			}
+		}
+	});
+
+	it("collapses more than 64 records into one entry-level record", () => {
+		const entry = toolResultEntry(
+			"many",
+			Array.from({ length: 70 }, (_, i) => ({ type: "text", text: `${i}`.padEnd(20_000, "s") })),
+		);
+		const shrunk = serializeReplicatedEntry(entry).value;
+		expectBounded(shrunk);
+		expect(shrunk.type).toBe("message");
+		const records = shrunk.collabElided ?? [];
+		expect(records.map(r => [r.kind, r.path])).toEqual([["entry", []]]);
+		const [record] = records;
+		if (!record) throw new Error("expected an entry record");
+		expect(expectFetchable(entry, record)).toBe(entry);
+	});
+
+	it("collapses image records with the rest, hashing the entry with its images", () => {
+		const original = toolResultEntry("many-images", [
+			...Array.from({ length: 70 }, (_, i) => imageBlock(1_000, i)),
+			{ type: "text", text: "x".repeat(2_000_000) },
+		]);
+		const hostPlaceholdered = structuredClone(original);
+		expect(placeholdImagesForReplication(hostPlaceholdered)).toBe(70);
+		for (const input of [original, hostPlaceholdered]) {
+			const shrunk = serializeReplicatedEntry(input).value;
+			expectBounded(shrunk);
+			const records = shrunk.collabElided ?? [];
+			expect(records.map(r => [r.kind, r.path])).toEqual([["entry", []]]);
+			const [record] = records;
+			if (!record) throw new Error("expected an entry record");
+			expectFetchable(original, record);
+		}
 	});
 });

@@ -179,7 +179,8 @@ describe("InteractiveMode.showStatus", () => {
 			session: {
 				switchSession: async () => true,
 				newSession: async () => true,
-				agent: { setThinkingLevel: () => {}, setDisableReasoning: () => {} },
+				buildDisplaySessionContext: () => buildSessionContext([]),
+				agent: { setThinkingLevel: () => {}, setDisableReasoning: () => {}, replaceMessages: () => {} },
 			},
 			eventController: {
 				resetTranscriptAnchors: () => {},
