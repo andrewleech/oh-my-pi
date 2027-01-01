@@ -45,7 +45,6 @@ import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from 
 import { MAX_IMAGE_INPUT_BYTES } from "../utils/image-input";
 import { generateRoomKey, generateWriteToken, importRoomKey } from "./crypto";
 import { collabDisplayName } from "./display-name";
-import { ForkBoundaryIndex } from "./fork-boundary";
 import type { CollabCommandOutcome } from "./host-commands";
 import {
 	type AgentSnapshot,
@@ -256,10 +255,6 @@ const CONNECT_TIMEOUT_MS = 15_000;
 /** Max bytes served per fetch-transcript reply (guest re-requests from `newSize`). */
 export const TRANSCRIPT_READ_CAP = 4 * 1024 * 1024;
 const TRANSCRIPT_ENTRY_TOO_LARGE_ERROR = `transcript entry exceeds transcript fetch cap (${TRANSCRIPT_READ_CAP} bytes)`;
-/** One string for a transcript file's identity: equal for the same file, whatever values the file system reports. */
-function identityKey(identity: TranscriptFileIdentity): string {
-	return `${identity.dev ?? ""}:${identity.ino ?? ""}:${identity.birthtimeNs ?? ""}`;
-}
 /**
  * Soft byte cap per `snapshot-chunk` frame. The first MB of a snapshot takes
  * ~3s through the default relay, so a 512 KB chunk lands well under the
@@ -546,8 +541,6 @@ export class CollabHost {
 	#oversizeForms = new Map<AbortSignal, () => boolean>();
 	#snapcompactInProgress = false;
 	#lastStateJson = "";
-	/** Where each forked agent's own transcript starts in its session file. */
-	readonly #forkBoundaries = new ForkBoundaryIndex();
 	#stateDebounce: Timer | null = null;
 	/** An end edge was seen whose settled snapshot has not gone out yet; see `#scheduleStateBroadcast`. */
 	#compactionEndSeen = false;
@@ -3256,23 +3249,15 @@ export class CollabHost {
 					reply("", 0);
 					return;
 				}
-				// A forked agent's file starts with a copy of its parent's history: a read from inside the copy goes on
-				// from the record after the fork boundary, which ends in a newline like every record start.
-				const boundaryEnd =
-					fromByte < size
-						? await this.#forkBoundaries.startOf(file, handle, identityKey(identity), size, fromByte)
-						: 0;
-				const skipsCopy = fromByte < boundaryEnd;
-				const from = skipsCopy ? boundaryEnd : fromByte;
-				// A guest at a record start gets the byte before `from` read too, to check a record still ends there.
-				const lead = (atRecordStart || skipsCopy) && from > 0 && from <= size ? 1 : 0;
-				if (lead === 0 && size <= from) {
+				// A guest at a record start gets the byte before `fromByte` read too, to check a record still ends there.
+				const lead = atRecordStart && fromByte > 0 && fromByte <= size ? 1 : 0;
+				if (lead === 0 && size <= fromByte) {
 					reply("", size, undefined, identity);
 					return;
 				}
-				const want = lead + Math.min(size - from, TRANSCRIPT_READ_CAP);
+				const want = lead + Math.min(size - fromByte, TRANSCRIPT_READ_CAP);
 				const buf = Buffer.allocUnsafe(want);
-				const { bytesRead } = await handle.read(buf, 0, want, from - lead);
+				const { bytesRead } = await handle.read(buf, 0, want, fromByte - lead);
 				let slice = buf.subarray(0, bytesRead);
 				if (lead > 0) {
 					// No record ends there now: the transcript was rewritten, so the guest starts over.
@@ -3282,17 +3267,17 @@ export class CollabHost {
 					}
 					slice = slice.subarray(1);
 				}
-				const reachedEof = from + slice.byteLength >= size;
+				const reachedEof = fromByte + slice.byteLength >= size;
 				if (!reachedEof) {
 					// Trim to the last complete JSONL line so no line or UTF-8 char is split.
 					const lastNewline = slice.lastIndexOf(0x0a);
 					if (lastNewline < 0) {
-						reply("", from, TRANSCRIPT_ENTRY_TOO_LARGE_ERROR);
+						reply("", fromByte, TRANSCRIPT_ENTRY_TOO_LARGE_ERROR);
 						return;
 					}
 					slice = slice.subarray(0, lastNewline + 1);
 				}
-				reply(slice.toString("utf-8"), reachedEof ? size : from + slice.byteLength, undefined, identity);
+				reply(slice.toString("utf-8"), reachedEof ? size : fromByte + slice.byteLength, undefined, identity);
 			} finally {
 				await handle.close();
 			}
