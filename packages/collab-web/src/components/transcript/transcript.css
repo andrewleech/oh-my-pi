@@ -81,6 +81,11 @@
 	box-shadow: var(--shadow-card);
 }
 
+.tr-snapcompact-status {
+	padding: 6px 12px;
+	color: var(--fg-muted);
+}
+
 .tr-body {
 	min-width: 0;
 	display: flex;

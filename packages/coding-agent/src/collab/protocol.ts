@@ -90,6 +90,7 @@ export type CollabFrame =
 			rewind?: true;
 			/** Present only when the host honoured `hello.snapshot` (tail mode). */
 			history?: HistoryWindow;
+			snapcompactFrom?: true;
 	  }
 	/**
 	 * Targeted snapshot fragment delivered after `welcome`. Splits a large
@@ -137,6 +138,7 @@ export type CollabFrame =
 			error?: string;
 	  }
 	| { t: "value"; reqId: number; offset: number; data: string; total: number; final: boolean; error?: string }
+	| { t: "snapcompact-from-result"; reqId: number; error?: string }
 	| { t: "bye"; reason: string }
 	/** `resync`: the host no longer counts this guest as joined; the guest should send `hello` again. */
 	| { t: "error"; message: string; resync?: true };
